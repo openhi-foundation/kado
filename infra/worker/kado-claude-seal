@@ -1,0 +1,34 @@
+#!/bin/sh
+# Puts a Claude Code install the worker (node) made in a temporary folder
+# onto the worker's own disk as root's, so the agent user can read and run
+# it but never change it. The worker runs this through sudo and nothing
+# else as root. It takes the staging folder (under /tmp, node's) and the
+# target, which must be a version folder directly under /usr/local/lib/kado-claude.
+set -eu
+die() {
+  echo "kado: $1" >&2
+  exit 2
+}
+[ $# -eq 2 ] || die "kado-claude-seal takes a staging folder and a target"
+root=/usr/local/lib/kado-claude
+staging=$(realpath -e -- "$1" 2>/dev/null) || die "no such folder"
+case "$staging" in
+  /tmp/kado-claude-?*) ;;
+  *) die "staging must be a kado-claude-* folder in /tmp" ;;
+esac
+[ "$(stat -c %U -- "$staging")" = node ] || die "staging is not node's"
+case "$2" in
+  "$root"/*/* | "$root"/*..* | "$root"/) die "target must be one version folder" ;;
+  "$root"/?*) ;;
+  *) die "target must be inside $root" ;;
+esac
+target=$2
+[ ! -e "$target" ] || die "$target already exists"
+install -d -o root -g root -m 0755 "$root"
+tmp=$(mktemp -d "$root/.seal-XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+cp -a --no-preserve=ownership -- "$staging/." "$tmp/"
+chown -R -h root:root -- "$tmp"
+chmod -R go-w,a+rX -- "$tmp"
+chmod 0755 -- "$tmp"
+mv -T -- "$tmp" "$target"

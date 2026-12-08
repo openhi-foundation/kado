@@ -1,0 +1,6 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Kado egress proxy refused %H</title></head>
+<body>
+<p>Kado egress proxy refused %H: it isn't on the Kado org's egress list.</p>
+<p>An owner of the Kado org can add it with <code>kado org egress add &lt;org&gt; %H</code>, then reply on the run so it carries on.</p>
+</body></html>

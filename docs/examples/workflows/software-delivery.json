@@ -1,0 +1,100 @@
+{
+  "workflows": [
+    {
+      "name": "software-delivery",
+      "title": "Software delivery",
+      "current": "1",
+      "holders": {
+        "reviewer": []
+      },
+      "versions": [
+        {
+          "version": "1",
+          "workflow": {
+            "type": "blueprint",
+            "key": "software-delivery",
+            "title": "Software delivery",
+            "swimlanes": [
+              { "name": "PM" },
+              { "name": "Engineer" },
+              { "name": "Lead" },
+              { "name": "Reviewer" },
+              { "name": "Delivery System" },
+              { "name": "Acceptance Owner" }
+            ],
+            "outputs": { ".code": ":change" },
+            "variables": {
+              ".engine": ":kado",
+              ".lead-max-rounds": 3,
+              ".lead-handles-stops": true,
+              ".pm-grooms": true
+            },
+            "model": [
+              {
+                "id": "1",
+                "type": "wait",
+                "title": "Card is ready for work",
+                "lane": "pm",
+                "edges": [{ "target": "2" }]
+              },
+              {
+                "id": "2",
+                "type": "task",
+                "title": "Implement the card and open or update its pull request",
+                "lane": "engineer",
+                "edges": [{ "target": "3" }]
+              },
+              {
+                "id": "3",
+                "type": "decision",
+                "title": "Lead reviews the pull request before asking a person",
+                "lane": "lead",
+                "yes-label": "ready",
+                "no-label": "findings",
+                "maybe-label": "escalate",
+                "edges": [
+                  { "target": "4", "label": "yes" },
+                  { "target": "2", "label": "no" },
+                  { "target": "4", "label": "maybe" }
+                ]
+              },
+              {
+                "id": "4",
+                "type": "decision",
+                "title": "Approve this revision?",
+                "lane": "reviewer",
+                "edges": [
+                  { "target": "5", "label": "yes" },
+                  { "target": "2", "label": "no" }
+                ]
+              },
+              {
+                "id": "5",
+                "type": "wait",
+                "title": "Await authorized merge",
+                "lane": "delivery-system",
+                "edges": [{ "target": "6" }]
+              },
+              {
+                "id": "6",
+                "type": "decision",
+                "title": "Test the merged change in Testing",
+                "lane": "acceptance-owner",
+                "edges": [
+                  { "target": "7", "label": "yes" },
+                  { "target": "2", "label": "no" }
+                ]
+              },
+              {
+                "id": "7",
+                "type": "milestone",
+                "title": "Card closed",
+                "lane": "pm"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

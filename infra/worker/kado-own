@@ -1,0 +1,26 @@
+#!/bin/sh
+# Hands a checked-out worktree to the agent user, so tools that change a
+# file's mode (projen's chmod) work: only an owner can chmod. The worker
+# (node) runs this through sudo and nothing else as root; the agent can't.
+# It takes one folder, inside /work, and only changes files node owns, so
+# nothing outside /work and nothing the agent already owns is touched.
+# Links are not followed.
+set -eu
+die() {
+  echo "kado: $1" >&2
+  exit 2
+}
+[ $# -eq 1 ] || die "kado-own takes one folder"
+[ -d "$1" ] || die "no such folder"
+# realpath is missing on macOS before 13, so fall back to a physical cd
+# (CDPATH cleared: it would make cd search elsewhere and print the result).
+if command -v realpath >/dev/null 2>&1; then
+  dir=$(realpath -- "$1" 2>/dev/null) || die "no such folder"
+else
+  dir=$(CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P) || die "no such folder"
+fi
+case "$dir" in
+  /work/?*) ;;
+  *) die "only a folder inside /work can be handed over" ;;
+esac
+exec /usr/bin/chown -R -h --from=node agent -- "$dir"

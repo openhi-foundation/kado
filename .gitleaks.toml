@@ -1,0 +1,13 @@
+# Settings for the secret scan that scripts/export-public.sh runs on the public tree.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "A CDK context key with the made-up account 111111111111 and domain api.example.com; no secret"
+regexTarget = "line"
+regexes = ['''hosted-zone:account=111111111111:domainName=api\.example\.com''']
+
+[[allowlists]]
+description = "The made-up bearer value abcdef0123456789abcdef0123456789 in two coordinator spec fixtures (guard-stop-notice.spec.ts and lead.spec.ts); no secret"
+regexTarget = "line"
+regexes = ['''Bearer abcdef0123456789abcdef0123456789''']
