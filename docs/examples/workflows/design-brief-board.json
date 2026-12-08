@@ -1,0 +1,10 @@
+{
+  "workflow": {
+    "name": "design-brief",
+    "columns": {
+      "Design": "1",
+      "Review": "2",
+      "Done": "3"
+    }
+  }
+}

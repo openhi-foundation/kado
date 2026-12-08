@@ -1,0 +1,9 @@
+**/node_modules
+**/lib
+**/cdk.out
+**/coverage
+**/test-reports
+**/*.tsbuildinfo
+.git
+.kado
+docs
