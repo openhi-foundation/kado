@@ -1,0 +1,71 @@
+#!/bin/sh
+# `sudo apt-get` for the agent: install packages from the image's own
+# sources, and nothing else as root. apt's -o options, config files and
+# local .deb files would each hand the agent a root shell, and root could
+# read the worker's environment, config and journal, so they're refused.
+# Only the harmless flags scripts commonly pass (-y, -q, -qq,
+# --no-install-recommends) are taken, before or after the command.
+set -eu
+die() {
+  echo "kado: $1" >&2
+  exit 2
+}
+command=""
+quiet=""
+for arg in "$@"; do
+  case "$arg" in
+    -y | --yes | --assume-yes | --no-install-recommends) ;;
+    -q | --quiet) [ -n "$quiet" ] || quiet="-q" ;;
+    -qq) quiet="-qq" ;;
+    -*) die "apt-get takes only -y, -q, -qq and --no-install-recommends here, not $arg" ;;
+    *)
+      if [ -z "$command" ]; then
+        case "$arg" in
+          update | install) command="$arg" ;;
+          *) die "only 'apt-get update' and 'apt-get install <package>...' are allowed" ;;
+        esac
+      fi
+      ;;
+  esac
+done
+case "$command" in
+  update)
+    for arg in "$@"; do
+      case "$arg" in
+        -*) ;;
+        update) ;;
+        *) die "apt-get update takes no arguments here" ;;
+      esac
+    done
+    exec /usr/bin/apt-get ${quiet:+"$quiet"} update
+    ;;
+  install) ;;
+  *) die "only 'apt-get update' and 'apt-get install <package>...' are allowed" ;;
+esac
+# The packages: every argument but the flags and the command itself.
+count=$#
+seen=""
+for arg in "$@"; do
+  case "$arg" in
+    -*) ;;
+    *)
+      if [ -z "$seen" ]; then
+        seen=1
+      else
+        set -- "$@" "$arg"
+      fi
+      ;;
+  esac
+done
+shift "$count"
+[ "$#" -gt 0 ] || die "name the packages to install"
+for arg in "$@"; do
+  case "$arg" in
+    *.deb | */*) die "only packages by name, not files: $arg" ;;
+    *)
+      printf '%s\n' "$arg" | grep -Eq '^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?(=[A-Za-z0-9.+:~-]+)?$' ||
+        die "not a package name: $arg"
+      ;;
+  esac
+done
+exec /usr/bin/apt-get ${quiet:+"$quiet"} install -y --no-install-recommends "$@"

@@ -1,0 +1,11 @@
+{
+  "runId": "run-1",
+  "status": "waiting_for_approval",
+  "version": "2",
+  "sequence": 0,
+  "step": "2",
+  "artifacts": [
+    { "id": "main", "kind": "design-brief", "title": "Onboarding brief", "format": "markdown", "content": "# Brief\n..." }
+  ],
+  "evidence": [{ "id": "source", "summary": "Built from the card and its comments" }]
+}

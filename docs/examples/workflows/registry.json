@@ -1,0 +1,101 @@
+{
+  "workflows": [
+    {
+      "name": "design-brief",
+      "title": "Design brief",
+      "current": "2",
+      "holders": { "reviewer": ["alice"] },
+      "versions": [
+        {
+          "version": "2",
+          "workflow": {
+            "type": "blueprint",
+            "key": "design-brief",
+            "title": "Design brief",
+            "swimlanes": [
+              { "name": "Designer" },
+              { "name": "Reviewer" }
+            ],
+            "inputs": { ".audience": ":string" },
+            "outputs": { ".design-brief": ":markdown" },
+            "variables": {
+              ".engine": ":provider",
+              ".provider": ":acme",
+              ".provider-workflow": ":design-brief",
+              ".input-audience": "operations"
+            },
+            "model": [
+              {
+                "id": "1",
+                "type": "task",
+                "title": "Draft the brief",
+                "lane": "designer",
+                "edges": [{ "target": "2" }]
+              },
+              {
+                "id": "2",
+                "type": "decision",
+                "title": "Approve this brief?",
+                "lane": "reviewer",
+                "edges": [
+                  { "target": "3", "label": "yes" },
+                  { "target": "1", "label": "no" }
+                ],
+                "no-label": "revise"
+              },
+              {
+                "id": "3",
+                "type": "milestone",
+                "title": "Brief accepted",
+                "lane": "reviewer"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "ops-checklist",
+      "title": "Operations checklist",
+      "versions": [
+        {
+          "version": "1",
+          "workflow": {
+            "type": "blueprint",
+            "key": "ops-checklist",
+            "swimlanes": [{ "name": "Operations Owner" }],
+            "outputs": { ".operations-checklist": ":markdown" },
+            "variables": { ".provider": ":acme" },
+            "model": [
+              {
+                "id": "1",
+                "type": "task",
+                "title": "Write the checklist",
+                "lane": "operations-owner",
+                "edges": [{ "target": "2" }]
+              },
+              {
+                "id": "2",
+                "type": "decision",
+                "title": "Sign off the checklist?",
+                "lane": "operations-owner",
+                "edges": [
+                  { "target": "3", "label": "yes" },
+                  { "target": "1", "label": "no" }
+                ],
+                "yes-label": "approved",
+                "no-label": "rework"
+              },
+              {
+                "id": "3",
+                "type": "milestone",
+                "title": "Checklist signed off",
+                "lane": "operations-owner"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
