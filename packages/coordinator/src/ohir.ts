@@ -66,7 +66,7 @@ export interface StatementResources {
   readonly organization: Organization;
 }
 
-const personId = (login: string) => `gh-${login.toLowerCase()}`;
+export const personId = (login: string) => `gh-${login.toLowerCase()}`;
 const organizationId = (owner: string) => `gh-${owner.toLowerCase()}`;
 
 const text = (url: string, value: string | undefined): Array<Extension> =>
@@ -134,18 +134,16 @@ export const toResources = (note: OrgNote): StatementResources => {
   const lifecycle = note.status === "active" ? "active" : "proposed";
   const mentioned = kind === "owner" ? peopleIn(note.text) : [];
   const teams = kind === "owner" ? teamsIn(note.text) : [];
-  const party: Reference | undefined =
-    teams.length && !mentioned.length
-      ? teamRef(teams[0])
-      : mentioned.length
-        ? personRef(mentioned[0])
-        : undefined;
+  const parties: Array<Reference> = [
+    ...mentioned.map(personRef),
+    ...teams.map(teamRef),
+  ];
 
   const extension: Array<Extension> = [
     ...text(EXTENSION.subject, note.subject),
     ...text(EXTENSION.repository, note.repository),
-    ...text(EXTENSION.text, note.text),
-    ...text(EXTENSION.status, note.status),
+    ...(kind === "goal" ? [] : text(EXTENSION.text, note.text)),
+    ...(kind === "goal" ? [] : text(EXTENSION.status, note.status)),
     ...text(EXTENSION.supersedes, note.supersedes),
     ...text(EXTENSION.link, note.link),
     ...text(EXTENSION.lastRef, note.lastRef),
@@ -154,13 +152,14 @@ export const toResources = (note: OrgNote): StatementResources => {
     ...text(EXTENSION.lastSeenAt, note.lastSeenAt),
     ...(kind === "owner"
       ? [
-          ...(party ? [{ url: EXTENSION.party, valueReference: party }] : []),
+          ...parties.map((valueReference) => ({
+            url: EXTENSION.party,
+            valueReference,
+          })),
           ...text(EXTENSION.scope, note.subject),
           ...text(
             EXTENSION.role,
-            /\b(approv\w*|review\w*)\b/i.test(note.text)
-              ? "approver"
-              : "owner",
+            /\b(approv\w*|review\w*)\b/i.test(note.text) ? "approver" : "owner",
           ),
         ]
       : []),
@@ -227,15 +226,12 @@ export const toResources = (note: OrgNote): StatementResources => {
     ...(note.run ? { extension: text(EXTENSION.run, note.run) } : {}),
   };
 
-  const logins = unique([
-    ...(note.by ? [note.by] : []),
-    ...(party?.type === "Person" ? mentioned.slice(0, 1) : []),
-  ]);
+  const logins = unique([...(note.by ? [note.by] : []), ...mentioned]);
   const resources: StatementResources = {
     statement,
     provenance,
     people: logins.map(person),
-    teams: party?.type === "Group" ? [team(teams[0])] : [],
+    teams: teams.map(team),
     organization: {
       resourceType: "Organization",
       id: organizationId(note.owner),
@@ -251,8 +247,14 @@ const SCHEMAS = {
   Basic: basicSchema,
 } as const;
 
+interface ResourcesInput {
+  readonly statement?: { readonly resourceType?: string };
+}
+
 /** Checks a statement's resources against the OHIR schemas. */
-export const validate = (resources: unknown): StatementResources => {
+export const validate = (
+  resources: ResourcesInput | undefined,
+): StatementResources => {
   const found = resources as Partial<StatementResources> | undefined;
   const type = found?.statement?.resourceType as keyof typeof SCHEMAS;
   const schema = SCHEMAS[type];
@@ -293,8 +295,7 @@ export const fromResources = (resources: StatementResources): OrgNote => {
   const author = provenance.agent.find(
     (a) => a.type?.coding?.[0]?.code === "author",
   )?.who;
-  const by =
-    author?.type === "Person" ? author.identifier?.value : undefined;
+  const by = author?.type === "Person" ? author.identifier?.value : undefined;
   const source = provenance.activity?.coding?.[0]?.code as OrgNote["source"];
   const said = provenance.entity?.find((e) => e.role === "source")?.what
     .reference;
@@ -309,9 +310,17 @@ export const fromResources = (resources: StatementResources): OrgNote => {
     kind,
     subject: str(EXTENSION.subject)!,
     ...(repository ? { repository } : {}),
-    text: str(EXTENSION.text)!,
+    text:
+      statement.resourceType === "Goal"
+        ? (statement.description?.text ?? str(EXTENSION.text)!)
+        : str(EXTENSION.text)!,
     source,
-    status: str(EXTENSION.status) === "proposed" ? "proposed" : "active",
+    status:
+      (statement.resourceType === "Goal"
+        ? statement.lifecycleStatus
+        : str(EXTENSION.status)) === "proposed"
+        ? "proposed"
+        : "active",
     ...(by ? { by } : {}),
     ...(said ? { said } : {}),
     ...(run ? { run } : {}),
@@ -323,3 +332,9 @@ export const fromResources = (resources: StatementResources): OrgNote => {
     lastSeenAt: str(EXTENSION.lastSeenAt)!,
   };
 };
+
+/** The same statement's resources, kept by another owner. */
+export const withOwner = (
+  resources: StatementResources,
+  owner: string,
+): StatementResources => toResources({ ...fromResources(resources), owner });

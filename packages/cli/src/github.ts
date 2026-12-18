@@ -1,13 +1,14 @@
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   GetSecretValueCommand,
   PutSecretValueCommand,
   SecretsManagerClient,
 } from "@aws-sdk/client-secrets-manager";
-import type { AccountSecret, GitHubAppSettings } from "@kado/coordinator";
+import { AccountSecret, GitHubAppSettings } from "@kado/coordinator";
 import { kadoHome } from "@kado/worker";
 import type { Installation } from "./installation";
+import { writePrivate } from "./profiles";
 
 export const localGitHubPath = (home = kadoHome()) => join(home, "github.json");
 
@@ -15,9 +16,9 @@ export const readLocalGitHub = async (
   home = kadoHome(),
 ): Promise<GitHubAppSettings | undefined> => {
   try {
-    return JSON.parse(
-      await readFile(localGitHubPath(home), "utf8"),
-    ) as GitHubAppSettings;
+    return GitHubAppSettings.parse(
+      JSON.parse(await readFile(localGitHubPath(home), "utf8")),
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
@@ -46,11 +47,7 @@ export const storeGitHubSettings = async (
     return installation.gitHubSecretArn;
   }
   const path = localGitHubPath();
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, `${JSON.stringify(settings, null, 2)}\n`, {
-    mode: 0o600,
-  });
-  await chmod(path, 0o600);
+  await writePrivate(path, settings);
   return path;
 };
 
@@ -68,9 +65,9 @@ export const loadGitHubSettings = async (
   const { SecretString } = await client.send(
     new GetSecretValueCommand({ SecretId: installation.gitHubSecretArn }),
   );
-  const parsed = JSON.parse(SecretString ?? "{}") as Partial<GitHubAppSettings>;
-  return parsed.appId && parsed.privateKey
-    ? (parsed as GitHubAppSettings)
+  const parsed = GitHubAppSettings.safeParse(JSON.parse(SecretString ?? "{}"));
+  return parsed.success && parsed.data.appId && parsed.data.privateKey
+    ? parsed.data
     : undefined;
 };
 
@@ -96,8 +93,8 @@ export const loadAccountSecret = async (
       SecretId: installation.gitHubAccountSecretArn,
     }),
   );
-  const parsed = JSON.parse(SecretString ?? "{}") as Partial<AccountSecret>;
-  return parsed.refreshToken ? (parsed as AccountSecret) : undefined;
+  const parsed = AccountSecret.safeParse(JSON.parse(SecretString ?? "{}"));
+  return parsed.success && parsed.data.refreshToken ? parsed.data : undefined;
 };
 
 /** Store the account's token, or `{}` to disconnect it. */

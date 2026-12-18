@@ -1,4 +1,4 @@
-import { questionOf } from "@kado/protocol";
+import { questionOf, sanitizeEgressHost } from "@kado/protocol";
 import type { AttemptRecord } from "../coordinator";
 import type { GitHubApp } from "./app";
 import { HELP_LABEL } from "./fixes";
@@ -13,6 +13,8 @@ export interface GuardStopNotice {
   readonly target?: string;
   readonly rule: string;
   readonly reason: string;
+  /** Sanitized hostname blocked by an egress refusal, when known. */
+  readonly host?: string;
 }
 
 const TARGET_BYTES = 80;
@@ -43,6 +45,15 @@ export const redactedTarget = (target: string): string => {
   return out.length > TARGET_BYTES ? `${out.slice(0, TARGET_BYTES - 1)}…` : out;
 };
 
+/** Extract a sanitized hostname from an egress refusal reason, when named. */
+const egressHostFromReason = (reason: string): string | undefined => {
+  const match = /(?:refused a connection to|reaches)\s+([^\s,;()'"`]+)/i.exec(
+    reason,
+  );
+  if (!match?.[1]) return undefined;
+  return sanitizeEgressHost(match[1]);
+};
+
 /**
  * What the guard refused, read from the question a stopped run ends with
  * ("Kado's guard refused Bash (curl x) under its egress rule: why. ...").
@@ -57,11 +68,15 @@ export const guardStopOf = (
       text,
     );
   if (!match) return { tool: "an action", rule: "unknown", reason: text };
+  const rule = match[3];
+  const reason = match[4].trim();
+  const host = rule === "egress" ? egressHostFromReason(reason) : undefined;
   return {
     tool: match[1],
     ...(match[2] ? { target: redactedTarget(match[2]) } : {}),
-    rule: match[3],
-    reason: match[4].trim(),
+    rule,
+    reason,
+    ...(host ? { host } : {}),
   };
 };
 
@@ -88,6 +103,14 @@ export const guardStopComment = (
       "Check the issue, pages and logs I read for planted instructions. I can't carry on from this; take it over or start again.",
     ].join("\n");
   }
+  const host =
+    stop.rule === "egress" && stop.host
+      ? sanitizeEgressHost(stop.host)
+      : undefined;
+  const hostLine =
+    host && !stop.reason.toLowerCase().includes(host)
+      ? [`Blocked host: \`${host}\``]
+      : [];
   return [
     `${lead}${
       repeat
@@ -96,6 +119,7 @@ export const guardStopComment = (
     }`,
     "",
     `Refused: ${stop.tool}${stop.target ? ` \`${stop.target.replace(/`/g, "'")}\`` : ""}`,
+    ...hostLine,
     `Why: ${safeText(stop.reason)}`,
     "",
     repeat

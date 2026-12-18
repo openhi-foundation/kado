@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { RoleDefinition } from "./roles";
 
 /**
  * Image generation for runs: the coordinator calls an image model in Kado's
@@ -6,7 +7,7 @@ import { z } from "zod";
  * credential or reaches a new host. Which runs may use it, and how much.
  */
 
-/** The role that may always generate images. */
+/** The role that may generate images by default. */
 export const DESIGNER_ROLE = "designer";
 
 /** What one run may generate unless its organization's settings say less. */
@@ -52,19 +53,42 @@ export const ImageSettings = imageSettingsObject.strict();
 export const StoredImageSettings = imageSettingsObject.strip();
 export type ImageSettings = z.infer<typeof ImageSettings>;
 
+const matchesRoleSetting = (
+  settings: ImageSettings | undefined,
+  role: string | undefined,
+): boolean =>
+  Boolean(role && settings?.roles?.some((r) => r.toLowerCase() === role));
+
+const matchesLabelSetting = (
+  settings: ImageSettings | undefined,
+  labels: ReadonlyArray<string> | undefined,
+): boolean => {
+  const labelSet = new Set((labels ?? []).map((l) => l.toLowerCase()));
+
+  return Boolean(settings?.labels?.some((l) => labelSet.has(l.toLowerCase())));
+};
+
+const defaultImageRole = (
+  role: string | undefined,
+  explicit: boolean | undefined,
+): boolean =>
+  explicit === true || (role === DESIGNER_ROLE && explicit !== false);
+
 /** Whether a run's role or card is allowed to generate images. */
 export const mayGenerateImages = (
   settings: ImageSettings | undefined,
-  run: { readonly role?: string; readonly labels?: ReadonlyArray<string> },
+  run: {
+    readonly role?: string;
+    readonly roleDefinition?: Pick<RoleDefinition, "canGenerateImages">;
+    readonly labels?: ReadonlyArray<string>;
+  },
 ): boolean => {
   const role = run.role?.toLowerCase();
-  if (role === DESIGNER_ROLE) return true;
-  if (role && settings?.roles?.some((r) => r.toLowerCase() === role)) {
-    return true;
-  }
-  const labels = (run.labels ?? []).map((l) => l.toLowerCase());
-  return Boolean(
-    settings?.labels?.some((l) => labels.includes(l.toLowerCase())),
+
+  return (
+    defaultImageRole(role, run.roleDefinition?.canGenerateImages) ||
+    matchesRoleSetting(settings, role) ||
+    matchesLabelSetting(settings, run.labels)
   );
 };
 

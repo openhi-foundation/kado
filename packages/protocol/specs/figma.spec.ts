@@ -33,9 +33,17 @@ describe("FigmaWriteScope", () => {
 });
 
 describe("mayWriteFigma", () => {
-  it("is the Designer's alone", () => {
+  it("is the Designer's alone by default and honors explicit role capabilities", () => {
     expect(mayWriteFigma("Designer")).toBe(true);
     expect(mayWriteFigma("sr-engineer")).toBe(false);
     expect(mayWriteFigma(undefined)).toBe(false);
+    expect(mayWriteFigma({ name: "illustrator", canWriteFigma: true })).toBe(
+      true,
+    );
+    expect(mayWriteFigma({ name: "designer", canWriteFigma: false })).toBe(
+      false,
+    );
+    expect(mayWriteFigma({ name: "designer" })).toBe(true);
+    expect(mayWriteFigma({ name: "sr-engineer" })).toBe(false);
   });
 });

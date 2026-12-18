@@ -1,5 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,7 +17,12 @@ import {
   type AgentAdapter,
   type RunContext,
 } from "@kado/agents";
-import { PROTOCOL_VERSION, type ClaimRequest } from "@kado/protocol";
+import {
+  MAX_SCREENSHOT_BYTES,
+  MAX_SCREENSHOTS,
+  PROTOCOL_VERSION,
+  type ClaimRequest,
+} from "@kado/protocol";
 import { afterEach, describe, expect, it } from "bun:test";
 import { holdLock, lockCommand, ownerOf, probeLock } from "../src/accelerator";
 import type { WorkerConfig } from "../src/config";
@@ -134,11 +146,16 @@ describe("local models", () => {
       model: "qwen3.8:27b",
     };
     expect(openCodeLocalConfig(local)).toMatchObject({
-      provider: {
+      providers: {
         "kado-local": {
-          npm: "@ai-sdk/openai-compatible",
-          options: { baseURL: "http://localhost:11434/v1" },
-          models: { "qwen3.8:27b": { name: "qwen3.8:27b" } },
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: "http://localhost:11434/v1" },
+          models: {
+            "qwen3.8:27b": {
+              name: "qwen3.8:27b",
+              capabilities: { tools: true },
+            },
+          },
         },
       },
       model: "kado-local/qwen3.8:27b",
@@ -181,16 +198,24 @@ describe("local models", () => {
 const fakeCoordinator = (assignment?: Record<string, unknown>) => {
   const claims: Array<ClaimRequest> = [];
   const results: Array<Record<string, unknown>> = [];
+  const uploads: Array<string> = [];
   let handed = false;
-  const server = Bun.serve({
+  const server: ReturnType<typeof Bun.serve> = Bun.serve({
     port: 0,
     fetch: async (req) => {
       const path = new URL(req.url).pathname;
+      if (path.startsWith("/put/")) {
+        uploads.push(await req.text());
+        return new Response("ok");
+      }
       const body = (await req.json().catch(() => ({}))) as Record<
         string,
         unknown
       >;
       const expiresAt = new Date(Date.now() + 120_000).toISOString();
+      if (path.endsWith("/skills")) {
+        return Response.json({ skills: [] });
+      }
       if (path === "/v1/claim") {
         claims.push(body as ClaimRequest);
         if (assignment && !handed && !body.paused) {
@@ -209,11 +234,19 @@ const fakeCoordinator = (assignment?: Record<string, unknown>) => {
           member: { pool: "mercury", levels: ["small"], local: true },
         });
       }
-      if (path.endsWith("/heartbeat")) {
+      // Starting a run answers as a heartbeat does.
+      if (path.endsWith("/heartbeat") || path.endsWith("/start")) {
         return Response.json({ expiresAt, cancelRequested: false });
       }
       if (path.endsWith("/events")) {
         return Response.json({ accepted: 1, duplicates: 0 });
+      }
+      if (path.endsWith("/uploads")) {
+        const n = uploads.length + 1;
+        return Response.json({
+          url: `http://localhost:${server.port}/put/${n}`,
+          ref: `/uploads/asg_1/${n}`,
+        });
       }
       if (path.endsWith("/result")) {
         results.push(body);
@@ -226,7 +259,12 @@ const fakeCoordinator = (assignment?: Record<string, unknown>) => {
     },
   });
   servers.push(server);
-  return { url: `http://localhost:${server.port}`, claims, results };
+  return {
+    url: `http://localhost:${server.port}`,
+    claims,
+    results,
+    uploads,
+  };
 };
 
 /** An "opencode" that notes, mid-run, whether the accelerator is held and what model it was given. */
@@ -540,5 +578,126 @@ describe("containers on self-hosted workers", () => {
       available: false,
       runtime: "kado-no-such-runtime",
     });
+  });
+});
+
+/** An adapter that saves the given files in the screenshots folder it was given. */
+class ScreenshotAgent implements AgentAdapter {
+  public readonly capabilities = {
+    coding: true,
+    resume: false,
+    inputRequests: false,
+    cancellation: true,
+  };
+  public dir: string | undefined;
+  public constructor(
+    private readonly files: (dir: string) => Promise<void>,
+    public readonly id = "claude",
+  ) {}
+  public discover() {
+    return Promise.resolve({ installed: true, version: "1.0.0" });
+  }
+  public validateConfig() {
+    return { ok: true, problems: [] };
+  }
+  public async run(context: RunContext) {
+    this.dir = context.screenshotsDir;
+    if (context.screenshotsDir) await this.files(context.screenshotsDir);
+    return { status: "completed" as const, summary: "nothing to change" };
+  }
+}
+
+describe("a build run's screenshots, without qa.origins or a browser label", () => {
+  const buildWork = {
+    assignmentId: "asg_1",
+    taskId: "tsk_1",
+    title: "Render the preview",
+    instructions: "screenshot it",
+    repository: "mercuryco/web",
+    baseRef: "main",
+    requiredCapabilities: [],
+    kind: "code",
+    tier: "small",
+  };
+  const run = async (
+    files: (dir: string) => Promise<void>,
+    work: Record<string, unknown> = buildWork,
+    adapterId = "claude",
+  ) => {
+    const coordinator = fakeCoordinator(work);
+    const agent = new ScreenshotAgent(files, adapterId);
+    const { worker } = await memberWorker(
+      coordinator.url,
+      await tempLock(),
+      agent,
+    );
+    await worker.runOnce();
+    const outcome = coordinator.results[0] as {
+      screenshots?: Array<{ name: string; ref: string }>;
+    };
+    return { agent, coordinator, screenshots: outcome?.screenshots ?? [] };
+  };
+
+  it("uploads PNG, JPEG and WebP files from the folder the agent was given and reports their refs", async () => {
+    const { agent, coordinator, screenshots } = await run(async (dir) => {
+      await writeFile(join(dir, "a.png"), "png");
+      await writeFile(join(dir, "b.jpg"), "jpeg");
+      await writeFile(join(dir, "c.webp"), "webp");
+      await writeFile(join(dir, "notes.txt"), "not an image");
+    });
+    expect(agent.dir).toMatch(/scratch\/att_1\/screenshots$/);
+    expect(screenshots.map((s) => s.name)).toEqual([
+      "a.png",
+      "b.jpg",
+      "c.webp",
+    ]);
+    expect(screenshots.every((s) => s.ref.startsWith("/uploads/asg_1/"))).toBe(
+      true,
+    );
+    expect(coordinator.uploads).toEqual(["png", "jpeg", "webp"]);
+  });
+
+  it("gives a non-Claude adapter's code run the folder, and a review run none", async () => {
+    const save = async (dir: string) => {
+      await writeFile(join(dir, "a.png"), "png");
+    };
+    for (const id of ["codex", "opencode"]) {
+      const code = await run(save, buildWork, id);
+      expect(code.agent.dir).toMatch(/scratch\/att_1\/screenshots$/);
+      expect(code.screenshots.map((s) => s.name)).toEqual(["a.png"]);
+    }
+    const review = await run(save, { ...buildWork, kind: "review" }, "codex");
+    expect(review.agent.dir).toBeUndefined();
+  });
+
+  it("skips symlinks, files over the size cap and files beyond the count cap", async () => {
+    const outside = join(
+      await mkdtemp(join(tmpdir(), "kado-outside-")),
+      "x.png",
+    );
+    await writeFile(outside, "secret");
+    const { screenshots, coordinator } = await run(async (dir) => {
+      await symlink(outside, join(dir, "0-link.png"));
+      await writeFile(join(dir, "1-big.png"), "");
+      await truncate(join(dir, "1-big.png"), MAX_SCREENSHOT_BYTES + 1);
+      for (let i = 0; i < MAX_SCREENSHOTS + 3; i++) {
+        await writeFile(join(dir, `2-${String(i).padStart(3, "0")}.png`), "ok");
+      }
+    });
+    expect(screenshots).toHaveLength(MAX_SCREENSHOTS);
+    expect(screenshots.map((s) => s.name)).not.toContain("0-link.png");
+    expect(screenshots.map((s) => s.name)).not.toContain("1-big.png");
+    expect(coordinator.uploads).not.toContain("secret");
+  });
+
+  it("uploads nothing when the agent replaces the folder with a symlink to an outside directory", async () => {
+    const outsideDir = await mkdtemp(join(tmpdir(), "kado-outside-"));
+    await writeFile(join(outsideDir, "leak.png"), "secret");
+    const { screenshots, coordinator } = await run(async (dir) => {
+      await rm(dir, { recursive: true, force: true });
+      await symlink(outsideDir, dir);
+    });
+    expect(screenshots).toEqual([]);
+    expect(coordinator.uploads).toEqual([]);
   });
 });

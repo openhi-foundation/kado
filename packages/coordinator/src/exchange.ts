@@ -1,5 +1,8 @@
 import { createPublicKey, verify, type JsonWebKey } from "node:crypto";
+import { JsonValue } from "@kado/protocol";
+import { z } from "zod";
 import { CoordinatorError } from "./errors";
+import { readKeyDocument } from "./key-document";
 
 /** Where OpenHI Gateway publishes the keys that sign its exchange tokens. */
 export const DEFAULT_OPENHI_JWKS_URL =
@@ -29,7 +32,7 @@ export interface ExchangeIdentity {
   /** The OpenHI user the token was issued to. */
   readonly sub: string;
   readonly deviceId?: string;
-  readonly entitlements?: unknown;
+  readonly entitlements?: JsonValue;
 }
 
 export interface ExchangeVerifierOptions {
@@ -51,16 +54,33 @@ interface Jwk extends JsonWebKey {
   use?: string;
 }
 
-const decode = (part: string): unknown =>
-  JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+/** A token's header, as far as it's read; each field is checked where it's used. */
+const TokenHeader = z.object({
+  typ: z.unknown().optional(),
+  alg: z.unknown().optional(),
+  kid: z.unknown().optional(),
+});
+
+/** A token's claims, as far as they're read; each is checked where it's used. */
+const TokenClaims = z.object({
+  aud: z.unknown().optional(),
+  iss: z.unknown().optional(),
+  sub: z.unknown().optional(),
+  exp: z.unknown().optional(),
+  nbf: z.unknown().optional(),
+  device_id: z.unknown().optional(),
+  entitlements: JsonValue.optional(),
+});
+
+const decode = <S extends z.ZodType>(schema: S, part: string): z.output<S> =>
+  schema.parse(JSON.parse(Buffer.from(part, "base64url").toString("utf8")));
 
 /** Whether a bearer token is shaped like an exchange token (header `typ` only; not verified). */
 export const isExchangeToken = (token: string): boolean => {
   const parts = token.split(".");
   if (parts.length !== 3) return false;
   try {
-    const header = decode(parts[0]) as { typ?: unknown };
-    return header?.typ === EXCHANGE_TOKEN_TYPE;
+    return decode(TokenHeader, parts[0]).typ === EXCHANGE_TOKEN_TYPE;
   } catch {
     return false;
   }
@@ -107,10 +127,11 @@ export class ExchangeVerifier {
     let body: { keys?: Array<Jwk> };
     try {
       const response = await (this.options.fetch ?? fetch)(url, {
+        redirect: "error",
         signal: AbortSignal.timeout(this.options.fetchTimeoutMs ?? 5_000),
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      body = (await response.json()) as { keys?: Array<Jwk> };
+      body = (await readKeyDocument(response)) as { keys?: Array<Jwk> };
     } catch (error) {
       throw unauthorized(
         `could not fetch the OpenHI signing keys: ${error instanceof Error ? error.message : String(error)}`,
@@ -154,19 +175,11 @@ export class ExchangeVerifier {
   public async verify(token: string): Promise<ExchangeIdentity> {
     const parts = token.split(".");
     if (parts.length !== 3) throw unauthorized("invalid token");
-    let header: { typ?: unknown; alg?: unknown; kid?: unknown };
-    let claims: {
-      aud?: unknown;
-      iss?: unknown;
-      sub?: unknown;
-      exp?: unknown;
-      nbf?: unknown;
-      device_id?: unknown;
-      entitlements?: unknown;
-    };
+    let header: z.infer<typeof TokenHeader>;
+    let claims: z.infer<typeof TokenClaims>;
     try {
-      header = decode(parts[0]) as typeof header;
-      claims = decode(parts[1]) as typeof claims;
+      header = decode(TokenHeader, parts[0]);
+      claims = decode(TokenClaims, parts[1]);
     } catch {
       throw unauthorized("invalid token");
     }

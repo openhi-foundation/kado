@@ -177,7 +177,9 @@ const waitUntilReady = async (endpoint: string) => {
       return;
     } catch (error) {
       if (Date.now() > deadline) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 250);
+      });
     }
   }
 };

@@ -53,8 +53,11 @@ const setup = async (intent: string) => {
   });
   await coordinator.putSlackWorkspace("T1", { owners: ["acme"] });
   await coordinator.linkOrg("acme", "T1", "dana");
-  await coordinator.putPool("acme", PoolSettings.parse({ mode: "on-demand" }));
-  await coordinator.assignOwner("acme", "acme");
+  await coordinator.pools.put(
+    "acme",
+    PoolSettings.parse({ mode: "on-demand" }),
+  );
+  await coordinator.pools.assignOwner("acme", "acme");
   const requests: Array<{ method: string; path: string; body?: unknown }> = [];
   const app = {
     accountLogin: "kado",

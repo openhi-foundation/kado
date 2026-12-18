@@ -1,4 +1,8 @@
-import type { ModelTokens as ModelUsage, Usage } from "@kado/protocol";
+import type {
+  JsonValue,
+  ModelTokens as ModelUsage,
+  Usage,
+} from "@kado/protocol";
 
 /** Tokens one model used, as Claude Code counts them. */
 export interface ModelTokens {
@@ -17,14 +21,14 @@ const byModelOf = (
 /** Rounded to a hundredth of a cent, which is all a cap needs. */
 const roundCents = (usd: number) => Math.round(usd * 10_000) / 10_000;
 
-const count = (value: unknown): number =>
+const count = (value: JsonValue | undefined): number =>
   typeof value === "number" && Number.isFinite(value) && value > 0
     ? Math.round(value)
     : 0;
 
 /** Claude's usage object (input_tokens and so on) as token counts. */
-export const tokensOf = (usage: unknown): ModelTokens => {
-  const u = (usage ?? {}) as Record<string, unknown>;
+export const tokensOf = (usage: JsonValue | undefined): ModelTokens => {
+  const u = (usage ?? {}) as Record<string, JsonValue>;
   return {
     inputTokens: count(u.input_tokens ?? u.inputTokens),
     outputTokens: count(u.output_tokens ?? u.outputTokens),
@@ -118,8 +122,8 @@ export class StreamUsage {
   >();
 
   /** Note an assistant event's message usage. */
-  public see(message: unknown): void {
-    const m = (message ?? {}) as Record<string, unknown>;
+  public see(message: JsonValue | undefined): void {
+    const m = (message ?? {}) as Record<string, JsonValue>;
     if (!m.usage || typeof m.model !== "string") return;
     const id =
       typeof m.id === "string" ? m.id : `anonymous-${this.messages.size}`;
@@ -157,12 +161,12 @@ export class StreamUsage {
  * those at the provider's rates.
  */
 export const usageOfResult = (
-  result: Record<string, unknown>,
+  result: Record<string, JsonValue>,
   seen?: StreamUsage,
 ): Usage | undefined => {
   const reportedByModel = (result.modelUsage ?? {}) as Record<
     string,
-    Record<string, unknown>
+    Record<string, JsonValue>
   >;
   const models = Object.keys(reportedByModel);
   const reported = result.total_cost_usd;

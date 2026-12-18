@@ -1,15 +1,20 @@
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { kadoHome } from "@kado/worker";
 import { remoteOwner } from "./gh-owner";
-import { HttpError, readSession, type StoredSession } from "./session";
+import { z } from "zod";
+import {
+  HttpError,
+  readJson,
+  readSession,
+  type StoredSession,
+  writePrivate,
+} from "./session";
 
 /** What a person set with `kado config set`. */
-export interface CliConfig {
-  readonly org?: string;
-}
+export const CliConfig = z.object({ org: z.string().optional() });
+export type CliConfig = z.infer<typeof CliConfig>;
 
 /** Settings `kado config set` takes, and what each is for. */
 export const CONFIG_KEYS = {
@@ -18,23 +23,8 @@ export const CONFIG_KEYS = {
 
 export const configPath = (home = kadoHome()) => join(home, "config.json");
 
-const readJson = async <T>(path: string): Promise<T | undefined> => {
-  try {
-    return JSON.parse(await readFile(path, "utf8")) as T;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-};
-
-const writePrivate = async (path: string, value: unknown) => {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  await chmod(path, 0o600);
-};
-
 export const readConfig = async (home = kadoHome()): Promise<CliConfig> =>
-  (await readJson<CliConfig>(configPath(home))) ?? {};
+  (await readJson(CliConfig, configPath(home))) ?? {};
 
 export const writeConfig = (config: CliConfig, home = kadoHome()) =>
   writePrivate(configPath(home), config);
@@ -59,6 +49,7 @@ export interface ChatOrg {
 export type OrgSource =
   | "--org"
   | "KADO_ORG"
+  | "the repository's .kado.json"
   | "the git remote"
   | "kado config"
   | "your only org"
@@ -74,15 +65,18 @@ const named = (value: string, orgs: ReadonlyArray<ChatOrg>): string =>
  * Which Kado org a command talks to, the way the AWS CLI picks a profile;
  * the first that applies wins:
  * 1. `--org`
- * 2. `KADO_ORG`
- * 3. the current repository's remote owner, when it belongs to exactly one
+ * 2. the repository's `.kado.json` pin
+ * 3. `KADO_ORG`
+ * 4. the current repository's remote owner, when it belongs to exactly one
  *    of the person's orgs
- * 4. what `kado config set org` saved
- * 5. the person's only org
+ * 5. what `kado config set org` saved
+ * 6. the person's only org
  * Otherwise it stops and lists the orgs: it never guesses.
  */
 export const pickOrg = async (args: {
   readonly flag?: string;
+  /** The org the repository's `.kado.json` names. */
+  readonly pinned?: string;
   readonly env?: string;
   /** The owner of the current repository's git remote, if there is one. */
   readonly remoteOwner?: string;
@@ -94,6 +88,8 @@ export const pickOrg = async (args: {
   // checks membership, so the person's orgs aren't listed on every run.
   const flag = args.flag?.trim();
   if (flag) return { org: flag, source: "--org" };
+  const pinned = args.pinned?.trim();
+  if (pinned) return { org: pinned, source: "the repository's .kado.json" };
   const env = args.env?.trim();
   if (env) return { org: env, source: "KADO_ORG" };
   const orgs = await args.orgs();
@@ -119,20 +115,21 @@ export const pickOrg = async (args: {
 };
 
 /** What `kado chat` remembers between runs: the conversations it can continue. */
-interface ChatState {
-  readonly last?: string;
-  readonly conversations: Record<
-    string,
-    { readonly org: string; readonly pending: ReadonlyArray<string> }
-  >;
-}
+const ChatState = z.object({
+  last: z.string().optional(),
+  conversations: z.record(
+    z.string(),
+    z.object({ org: z.string(), pending: z.array(z.string()).readonly() }),
+  ),
+});
+type ChatState = z.infer<typeof ChatState>;
 
 const MAX_KEPT = 20;
 
 export const chatStatePath = (home = kadoHome()) => join(home, "chat.json");
 
 const readState = async (home: string): Promise<ChatState> =>
-  (await readJson<ChatState>(chatStatePath(home))) ?? { conversations: {} };
+  (await readJson(ChatState, chatStatePath(home))) ?? { conversations: {} };
 
 const remember = async (
   home: string,
@@ -216,6 +213,7 @@ export const runChat = async (args: {
   readonly io: ChatIo;
   readonly env?: NodeJS.ProcessEnv;
   readonly remoteOwner?: string;
+  readonly pinnedOrg?: string;
   readonly home?: string;
 }): Promise<void> => {
   const { client, options, io } = args;
@@ -248,6 +246,7 @@ export const runChat = async (args: {
       ? { org: earlier.org, source: "this conversation" as OrgSource }
       : await pickOrg({
           flag: options.org,
+          pinned: args.pinnedOrg,
           env: env.KADO_ORG,
           remoteOwner: args.remoteOwner,
           configured: (await readConfig(home)).org,
@@ -270,7 +269,9 @@ export const runChat = async (args: {
       return reply;
     } catch (error) {
       if (error instanceof HttpError && error.status === 401) {
-        throw new Error("your sign-in has ended; run kado login");
+        throw new Error("your sign-in has ended; run kado login", {
+          cause: error,
+        });
       }
       throw error;
     }
@@ -365,9 +366,9 @@ export const runChat = async (args: {
 /** The terminal as `kado chat`'s input and output. */
 export const terminalIo = (): ChatIo & { close(): void } => {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
-  const ended = new Promise<undefined>((done) =>
-    rl.once("close", () => done(undefined)),
-  );
+  const ended = new Promise<undefined>((done) => {
+    rl.once("close", () => done(undefined));
+  });
   return {
     out: (text) => console.log(text),
     interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),

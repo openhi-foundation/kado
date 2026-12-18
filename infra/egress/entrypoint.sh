@@ -16,7 +16,7 @@ say() { printf '%s kado-egress: %s\n' "$(date -u +%FT%TZ)" "$1" >&2; }
 # Until the first rules arrive: refuse everything when enforcing, allow and
 # log everything when only logging.
 if [ ! -s "$dir/rules.conf" ]; then
-  if [ "${KADO_EGRESS_ENFORCE:-0}" = 1 ]; then
+  if [ "${KADO_EGRESS_ENFORCE:-1}" != 0 ]; then
     echo "http_access deny all" > "$dir/rules.conf"
   else
     echo "http_access allow all" > "$dir/rules.conf"

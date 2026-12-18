@@ -50,7 +50,7 @@ const THREADS = `query($owner: String!, $name: String!, $number: Int!, $after: S
 /** The most pages read of one list, so a huge thread can't stall a run. */
 const PAGES = 20;
 
-const list = <T>(value: unknown): Array<T> =>
+const list = <T>(value: ReadonlyArray<T> | undefined): Array<T> =>
   Array.isArray(value) ? (value as Array<T>) : [];
 
 /**
@@ -65,19 +65,19 @@ export const fetchConversation = async (
 ): Promise<Array<ConversationEntry>> => {
   const [owner, name] = repository.split("/");
   // GitHub lists oldest first, so every page is read to reach the newest.
-  const get = async <A extends Array<unknown>>(path: string): Promise<A> => {
-    const all = [] as unknown as A;
+  const get = async <E>(path: string): Promise<Array<E>> => {
+    const all: Array<E> = [];
     for (let page = 1; page <= PAGES; page++) {
       const got = await app
-        .request<A>(
+        .request<Array<E>>(
           installationId,
           "GET",
           `/repos/${repository}/${path}?per_page=100&page=${page}`,
           undefined,
           name,
         )
-        .then((v) => list<A[number]>(v))
-        .catch(() => [] as Array<A[number]>);
+        .then((v) => list<E>(v))
+        .catch((): Array<E> => []);
       all.push(...got);
       if (got.length < 100) break;
     }
@@ -113,35 +113,29 @@ export const fetchConversation = async (
     return all;
   };
   const [comments, reviews, lines, resolved] = await Promise.all([
-    get<
-      Array<{
-        id: number;
-        user?: RestUser;
-        body?: string;
-        created_at?: string;
-      }>
-    >(`issues/${number}/comments`),
-    get<
-      Array<{
-        id: number;
-        user?: RestUser;
-        body?: string;
-        state?: string;
-        submitted_at?: string;
-      }>
-    >(`pulls/${number}/reviews`),
-    get<
-      Array<{
-        id: number;
-        user?: RestUser;
-        body?: string;
-        created_at?: string;
-        path?: string;
-        line?: number | null;
-        original_line?: number | null;
-        in_reply_to_id?: number;
-      }>
-    >(`pulls/${number}/comments`),
+    get<{
+      id: number;
+      user?: RestUser;
+      body?: string;
+      created_at?: string;
+    }>(`issues/${number}/comments`),
+    get<{
+      id: number;
+      user?: RestUser;
+      body?: string;
+      state?: string;
+      submitted_at?: string;
+    }>(`pulls/${number}/reviews`),
+    get<{
+      id: number;
+      user?: RestUser;
+      body?: string;
+      created_at?: string;
+      path?: string;
+      line?: number | null;
+      original_line?: number | null;
+      in_reply_to_id?: number;
+    }>(`pulls/${number}/comments`),
     threads(),
   ]);
   const resolvedIds = new Set<number>();

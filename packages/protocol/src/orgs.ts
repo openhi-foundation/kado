@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { AgentLoopSpec, StoredAgentLoopSpec } from "./agent-loop";
+import { BaseCiPolicy, StoredBaseCiPolicy } from "./boards";
+import { HookPolicySpec, StoredHookPolicySpec } from "./hooks";
 import { ImageSettings, StoredImageSettings } from "./images";
 
 /** "HH:MM" on a 24-hour clock. */
@@ -45,7 +48,7 @@ const orgSettingsShape = <S extends boolean>(strict: S) => {
     start: ClockTime.default("09:00"),
     end: ClockTime.default("17:00"),
     /** Hours between check-ins on a board, within working hours. */
-    checkinEveryHours: z.number().int().min(1).max(24).default(2),
+    checkinEveryHours: z.int().min(1).max(24).default(2),
     /**
      * Dollars the organization's runs may cost in a calendar month (UTC).
      * Left out, the installation's default applies. Set by an operator.
@@ -72,8 +75,22 @@ const orgSettingsShape = <S extends boolean>(strict: S) => {
      * Left out, published documents.
      */
     memorySelector: MemorySelector.optional(),
+    /** Default GFL agent loop applied to repositories in this organization. */
+    defaultAgentLoop: (strict ? AgentLoopSpec : StoredAgentLoopSpec).optional(),
+    /** Default GFL central hook workflows applied across this organization. */
+    defaultHookWorkflows: z
+      .array(strict ? HookPolicySpec : StoredHookPolicySpec)
+      .max(20)
+      .optional(),
+    /** Enable the built-in OODA loop by default for unconfigured code runs. */
+    enableOodaDefault: z.boolean().optional(),
+    /**
+     * Opt-in base-branch CI breakage auto-filing policy for this organization's
+     * repositories unless overridden by a board or repository setting. Left out, off.
+     */
+    baseCi: (strict ? BaseCiPolicy : StoredBaseCiPolicy).optional(),
   };
-  return (strict ? z.object(shape).strict() : z.object(shape).strip()).refine(
+  return (strict ? z.strictObject(shape) : z.object(shape)).refine(
     (s) => s.start < s.end,
     "start must be before end",
   );

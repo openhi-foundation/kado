@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { z } from "zod";
 import {
   Coordinator,
   createDocumentClient,
@@ -14,6 +15,7 @@ import {
   GitHubError,
   GitHubFollowUps,
   LOCAL_AWS_CONFIG,
+  MAX_BASE_SYNCS,
   MAX_FOLLOW_UPS,
   STALE_RUN_MS,
   startDynamoDbLocal,
@@ -23,6 +25,16 @@ import {
   type Feedback,
   type GitHubApp,
 } from "../src";
+
+/** An attempt as a run leaves it, with what each check needs filled in. */
+const attemptWith = (fields: Partial<AttemptRecord>): AttemptRecord => ({
+  assignmentId: "asg_1",
+  attemptId: "att_1",
+  workerId: "wrk_1",
+  generation: 1,
+  claimedAt: "2026-01-01T00:00:00.000Z",
+  ...fields,
+});
 
 let dynamo: DynamoDbLocal;
 let tableCount = 0;
@@ -61,6 +73,32 @@ const setup = async () => {
   let rateLimited = false;
   // The PR against its base: commits it lacks, and whether they merge in.
   const base = { behind: 0, conflicts: false, updates: [] as Array<string> };
+  // Whether the PR is a draft, approved, and green; and when it was readied.
+  const gate = {
+    draft: false,
+    approved: false,
+    green: false,
+    readied: 0,
+    association: "MEMBER",
+    permission: "write",
+    broken: false,
+    // Reviews before alice's, to push hers past the first page.
+    filler: 0,
+    lateChange: false,
+    // Reviews after alice's approval, the commit her approval is on, the
+    // head's check runs (when not just one), and its legacy statuses.
+    after: [] as Array<{ login: string; state: string }>,
+    approvedSha: SHA,
+    runs: undefined as Array<Record<string, unknown>> | undefined,
+    legacy: undefined as { state: string; total_count: number } | undefined,
+    mergeable: undefined as boolean | null | undefined,
+    mergeable_state: undefined as string | undefined,
+    liveState: "open",
+    liveSha: SHA,
+    rawPull: undefined as unknown,
+    reviewError: undefined as Error | undefined,
+    onStatusRead: undefined as (() => void) | undefined,
+  };
   const app = {
     botLogin: "kado-bot[bot]",
     accountLogin: "kado-bot",
@@ -74,10 +112,74 @@ const setup = async () => {
       body?: { body: string },
     ) => {
       if (method === "GET" && /\/pulls\/5$/.test(path)) {
+        if (gate.rawPull !== undefined) return gate.rawPull;
         return {
-          state: "open",
-          head: { ref: "fix/thing", sha: SHA },
+          state: gate.liveState,
+          head: { ref: "fix/thing", sha: gate.liveSha },
           base: { ref: "main" },
+          draft: gate.draft,
+          node_id: "PR_5",
+          ...(gate.mergeable !== undefined
+            ? { mergeable: gate.mergeable }
+            : {}),
+          ...(gate.mergeable_state !== undefined
+            ? { mergeable_state: gate.mergeable_state }
+            : {}),
+        };
+      }
+      if (method === "GET" && path.includes("/pulls/5/reviews")) {
+        if (gate.reviewError) throw gate.reviewError;
+        if (gate.broken) throw new GitHubError(500, "boom");
+        const all: Array<Record<string, unknown>> = [];
+        for (let i = 0; i < gate.filler; i++) {
+          all.push({
+            user: { login: `drive${i}` },
+            state: "COMMENTED",
+            author_association: "NONE",
+          });
+        }
+        if (gate.approved) {
+          all.push({
+            user: { login: "alice" },
+            state: "APPROVED",
+            author_association: gate.association,
+            commit_id: gate.approvedSha,
+          });
+        }
+        for (const r of gate.after) {
+          all.push({
+            user: { login: r.login },
+            state: r.state,
+            author_association: "MEMBER",
+            commit_id: SHA,
+          });
+        }
+        if (gate.lateChange) {
+          all.push({
+            user: { login: "kay" },
+            state: "CHANGES_REQUESTED",
+            author_association: "MEMBER",
+          });
+        }
+        const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
+        return all.slice((page - 1) * 100, page * 100);
+      }
+      if (method === "GET" && path.includes("/collaborators/")) {
+        return { permission: gate.permission };
+      }
+      if (method === "GET" && path.endsWith("/status")) {
+        gate.onStatusRead?.();
+        // GitHub's combined state is "pending" when there are no statuses.
+        return gate.legacy ?? { state: "pending", total_count: 0 };
+      }
+      if (method === "GET" && path.includes("/check-runs")) {
+        return {
+          check_runs: gate.runs ?? [
+            {
+              status: "completed",
+              conclusion: gate.green ? "success" : "failure",
+            },
+          ],
         };
       }
       if (method === "GET" && path.endsWith("/branches/main")) {
@@ -107,6 +209,10 @@ const setup = async () => {
       throw new Error(`unexpected ${method} ${path}`);
     },
     graphql: async (_id: number, query: string, vars: { id?: string }) => {
+      if (query.includes("markPullRequestReadyForReview")) {
+        gate.readied += 1;
+        return {};
+      }
       if (query.includes("resolveReviewThread")) {
         resolved.push(vars.id!);
         return {};
@@ -191,6 +297,7 @@ const setup = async () => {
     coordinator,
     followUps,
     base,
+    gate,
     comments,
     reactions,
     threadReplies,
@@ -370,13 +477,13 @@ describe("following up on feedback", () => {
       ...(await s.coordinator.getAssignment(id))!,
       state: "succeeded",
     } as AssignmentRecord;
-    const attempt = {
+    const attempt = attemptWith({
       changesRef: "x",
       result: {
         kind: "changes",
         summary: "@alice renamed it.\n\nPR title: fix: rename",
       },
-    } as unknown as AttemptRecord;
+    });
     expect(
       await s.followUps.finish(assignment, attempt, async () => "c".repeat(40)),
     ).toBe("Pushed ccccccc to PR #5 for the feedback.");
@@ -401,9 +508,9 @@ describe("following up on feedback", () => {
       ...(await s.coordinator.getAssignment(id))!,
       state: "succeeded",
     } as AssignmentRecord;
-    const attempt = {
+    const attempt = attemptWith({
       result: { kind: "no_changes", summary: "@alice done." },
-    } as unknown as AttemptRecord;
+    });
     // A review arrives at the same moment the run's answer is posted.
     await Promise.all([
       s.give(s.feedback("c2", "alice", "One more thing.")),
@@ -523,14 +630,14 @@ describe("following up on feedback", () => {
     } as AssignmentRecord;
     await s.followUps.finish(
       assignment,
-      {
+      attemptWith({
         changesRef: "x",
         result: {
           kind: "changes",
           summary:
             "Guarded the null case.\n\nPoint 1: fixed - checks for null first\nPoint 2: unchanged - the name matches the API",
         },
-      } as unknown as AttemptRecord,
+      }),
       async () => "c".repeat(40),
     );
     expect(s.threadReplies).toEqual([
@@ -585,13 +692,13 @@ describe("following up on feedback", () => {
     expect(assignment.instructions).toContain(`git merge ${base}`);
     await s.followUps.finish(
       { ...assignment, state: "succeeded" } as AssignmentRecord,
-      {
+      attemptWith({
         changesRef: "x",
         result: {
           kind: "changes",
           summary: "Merged main.\n\nPoint 1: fixed - merged",
         },
-      } as unknown as AttemptRecord,
+      }),
       async () => ({ sha: "e".repeat(40), merged: true }),
     );
     expect(s.comments.at(-1)).toBe(
@@ -670,10 +777,10 @@ describe("following up on feedback", () => {
     ))!;
     await s.followUps.finish(
       { ...assignment, state: "succeeded" } as AssignmentRecord,
-      {
+      attemptWith({
         changesRef: "x",
         result: { kind: "changes", summary: "Tidied up." },
-      } as unknown as AttemptRecord,
+      }),
       async () => ({ sha: "e".repeat(40), merged: false }),
     );
     expect(s.comments.at(-1)).toStartWith(
@@ -716,13 +823,13 @@ describe("following up on feedback", () => {
     ))!;
     await s.followUps.finish(
       { ...assignment, state: "succeeded" } as AssignmentRecord,
-      {
+      attemptWith({
         changesRef: "x",
         result: {
           kind: "changes",
           summary: "Guarded it.\n\nPoint 1: fixed - checks for null",
         },
-      } as unknown as AttemptRecord,
+      }),
       async () => undefined,
     );
     expect(s.threadReplies).toEqual([]);
@@ -941,9 +1048,9 @@ describe("following up on feedback", () => {
     const id = (await s.record())!.followUp!.assignmentId!;
     await s.followUps.finish(
       { ...(await s.coordinator.getAssignment(id))!, state: "succeeded" },
-      {
+      attemptWith({
         result: { kind: "no_changes", summary: "@alice because it's simpler." },
-      } as unknown as AttemptRecord,
+      }),
       async () => undefined,
     );
     expect(s.comments.at(-1)).toBe("@alice because it's simpler.");
@@ -955,6 +1062,330 @@ describe("following up on feedback", () => {
     s.tick(FOLLOW_UP_DELAY_MS + 1);
     expect(await s.followUps.startDue()).toBe(0);
     expect(s.comments.at(-1)).toContain("I'll hand it back to you here");
+    expect((await s.record())!.followUp).toMatchObject({ paused: true });
+  });
+
+  it("doesn't count a round that only merges the base in", async () => {
+    const s = await setup();
+    await s.coordinator.updatePullRequest("acme/app", 5, {
+      followUp: { pending: [], runs: MAX_FOLLOW_UPS },
+    });
+    expect(
+      await s.followUps.onConflict("acme/app", 5, 1, "main", "b".repeat(40)),
+    ).toBe(true);
+    expect(await s.followUps.startDue()).toBe(1);
+    expect((await s.record())!.followUp!.runs).toBe(MAX_FOLLOW_UPS);
+    expect((await s.record())!.followUp!.paused).toBeFalsy();
+  });
+
+  it("counts a round that mixes a base merge with real changes once", async () => {
+    const s = await setup();
+    await s.coordinator.updatePullRequest("acme/app", 5, {
+      followUp: { pending: [], runs: 1 },
+    });
+    await s.give(s.feedback("c1", "alice", "Typo on line 3."));
+    await s.followUps.onConflict("acme/app", 5, 1, "main", "b".repeat(40));
+    s.tick(FOLLOW_UP_DELAY_MS + 1);
+    expect(await s.followUps.startDue()).toBe(1);
+    expect((await s.record())!.followUp!.runs).toBe(2);
+  });
+
+  it("marks an approved, green draft ready instead of handing it back", async () => {
+    const s = await setup();
+    Object.assign(s.gate, { draft: true, approved: true, green: true });
+    await s.coordinator.updatePullRequest("acme/app", 5, {
+      followUp: { pending: [], runs: MAX_FOLLOW_UPS },
+    });
+    await s.give(s.feedback("c1", "alice", "Typo on line 3."));
+    s.tick(FOLLOW_UP_DELAY_MS + 1);
+    expect(await s.followUps.startDue()).toBe(0);
+    expect(s.gate.readied).toBe(1);
+    expect(s.comments.at(-1)).toContain("marked it ready for review");
+  });
+
+  it("still hands back a capped draft that isn't approved and green", async () => {
+    const s = await setup();
+    Object.assign(s.gate, { draft: true, approved: true, green: false });
+    await s.coordinator.updatePullRequest("acme/app", 5, {
+      followUp: { pending: [], runs: MAX_FOLLOW_UPS },
+    });
+    await s.give(s.feedback("c1", "alice", "Typo on line 3."));
+    s.tick(FOLLOW_UP_DELAY_MS + 1);
+    expect(await s.followUps.startDue()).toBe(0);
+    expect(s.gate.readied).toBe(0);
+    expect(s.comments.at(-1)).toContain("I'll hand it back to you here");
+  });
+
+  const capped = async (s: Awaited<ReturnType<typeof setup>>) => {
+    await s.coordinator.updatePullRequest("acme/app", 5, {
+      followUp: { pending: [], runs: MAX_FOLLOW_UPS },
+    });
+    await s.give(s.feedback("c1", "alice", "Typo on line 3."));
+    s.tick(FOLLOW_UP_DELAY_MS + 1);
+    expect(await s.followUps.startDue()).toBe(0);
+  };
+
+  it("doesn't mark ready on an approval from someone without write access", async () => {
+    const s = await setup();
+    Object.assign(s.gate, {
+      draft: true,
+      approved: true,
+      green: true,
+      association: "NONE",
+    });
+    await capped(s);
+    expect(s.gate.readied).toBe(0);
+    expect(s.comments.at(-1)).toContain("I'll hand it back to you here");
+  });
+
+  it("hands back a capped draft that is green but not approved", async () => {
+    const s = await setup();
+    Object.assign(s.gate, { draft: true, approved: false, green: true });
+    await capped(s);
+    expect(s.gate.readied).toBe(0);
+    expect(s.comments.at(-1)).toContain("I'll hand it back to you here");
+  });
+
+  it("hands back a capped draft when the readiness lookup fails", async () => {
+    const s = await setup();
+    Object.assign(s.gate, {
+      draft: true,
+      approved: true,
+      green: true,
+      broken: true,
+    });
+    await capped(s);
+    expect(s.gate.readied).toBe(0);
+    expect(s.comments.at(-1)).toContain("I'll hand it back to you here");
+  });
+
+  it("reads every page of reviews before marking ready", async () => {
+    const s = await setup();
+    Object.assign(s.gate, {
+      draft: true,
+      approved: true,
+      green: true,
+      filler: 120,
+      lateChange: true,
+    });
+    await capped(s);
+    expect(s.gate.readied).toBe(0);
+    s.gate.lateChange = false;
+    await s.coordinator.updatePullRequest("acme/app", 5, {
+      followUp: { pending: [], runs: MAX_FOLLOW_UPS },
+    });
+    await s.give(s.feedback("c2", "alice", "Another."));
+    s.tick(FOLLOW_UP_DELAY_MS + 1);
+    await s.followUps.startDue();
+    expect(s.gate.readied).toBe(1);
+  });
+
+  const ready = (extra: Record<string, unknown>) => ({
+    draft: true,
+    approved: true,
+    green: true,
+    ...extra,
+  });
+  const done = (conclusion: string) => ({ status: "completed", conclusion });
+
+  it("doesn't mark ready on a head with no check runs", async () => {
+    const s = await setup();
+    Object.assign(s.gate, ready({ runs: [] }));
+    await capped(s);
+    expect(s.gate.readied).toBe(0);
+  });
+
+  it("marks ready when there are no legacy statuses, whatever the combined state", async () => {
+    const s = await setup();
+    Object.assign(s.gate, ready({}));
+    await capped(s);
+    expect(s.gate.readied).toBe(1);
+  });
+
+  it("doesn't mark ready on a failing legacy status", async () => {
+    const s = await setup();
+    Object.assign(
+      s.gate,
+      ready({ legacy: { state: "failure", total_count: 1 } }),
+    );
+    await capped(s);
+    expect(s.gate.readied).toBe(0);
+  });
+
+  it("doesn't mark ready when a reviewer comments after requesting changes", async () => {
+    const s = await setup();
+    Object.assign(
+      s.gate,
+      ready({
+        after: [
+          { login: "kay", state: "CHANGES_REQUESTED" },
+          { login: "kay", state: "COMMENTED" },
+        ],
+      }),
+    );
+    await capped(s);
+    expect(s.gate.readied).toBe(0);
+  });
+
+  it("marks ready once a change request is dismissed", async () => {
+    const s = await setup();
+    Object.assign(
+      s.gate,
+      ready({
+        after: [
+          { login: "kay", state: "CHANGES_REQUESTED" },
+          { login: "kay", state: "DISMISSED" },
+        ],
+      }),
+    );
+    await capped(s);
+    expect(s.gate.readied).toBe(1);
+  });
+
+  it("doesn't mark ready on an approval of an older commit", async () => {
+    const s = await setup();
+    Object.assign(s.gate, ready({ approvedSha: "9".repeat(40) }));
+    await capped(s);
+    expect(s.gate.readied).toBe(0);
+  });
+
+  it("treats skipped and neutral check runs as green", async () => {
+    const s = await setup();
+    Object.assign(
+      s.gate,
+      ready({ runs: [done("success"), done("skipped"), done("neutral")] }),
+    );
+    await capped(s);
+    expect(s.gate.readied).toBe(1);
+  });
+
+  for (const bad of ["cancelled", "timed_out", "action_required"]) {
+    it(`doesn't mark ready while a check run is ${bad}`, async () => {
+      const s = await setup();
+      Object.assign(s.gate, ready({ runs: [done("success"), done(bad)] }));
+      await capped(s);
+      expect(s.gate.readied).toBe(0);
+    });
+  }
+
+  it("doesn't mark ready when mergeable is false", async () => {
+    const s = await setup();
+    Object.assign(s.gate, ready({ mergeable: false }));
+    await capped(s);
+    expect(s.gate.readied).toBe(0);
+    expect(s.comments.at(-1)).toContain("I'll hand it back to you here");
+  });
+
+  it("doesn't mark ready when mergeable_state is dirty", async () => {
+    const s = await setup();
+    Object.assign(s.gate, ready({ mergeable_state: "dirty" }));
+    await capped(s);
+    expect(s.gate.readied).toBe(0);
+    expect(s.comments.at(-1)).toContain("I'll hand it back to you here");
+  });
+
+  // Release the PR's stale claim directly, so nothing reclaims it in the same pass.
+  const release = async (s: Awaited<ReturnType<typeof setup>>) => {
+    // A claim whose starter died: the run was never recorded.
+    await s.coordinator.updatePullRequest("acme/app", 5, {
+      followUp: { ...(await s.record())!.followUp!, assignmentId: "claim_x" },
+    });
+    s.tick(STALE_RUN_MS * 2);
+    const r = (await s.record())!;
+    const f = r.followUp!;
+    await (
+      s.followUps as unknown as {
+        released: (r: unknown, id: string) => Promise<boolean>;
+      }
+    ).released(r, f.assignmentId!);
+    return (await s.record())!.followUp!;
+  };
+  const claimBaseOnly = async (
+    s: Awaited<ReturnType<typeof setup>>,
+    followUp: { runs: number; syncRuns?: number },
+  ) => {
+    await s.coordinator.updatePullRequest("acme/app", 5, {
+      followUp: { pending: [], ...followUp },
+    });
+    await s.followUps.onConflict("acme/app", 5, 1, "main", "b".repeat(40));
+    s.tick(FOLLOW_UP_DELAY_MS + 1);
+    await s.followUps.startDue();
+    return (await s.record())!.followUp!;
+  };
+
+  it("gives back a sync slot, not a run, when a base-only claim is released", async () => {
+    const s = await setup();
+    const claimed = await claimBaseOnly(s, { runs: 1, syncRuns: 1 });
+    expect(claimed).toMatchObject({ runs: 1, syncRuns: 2, skippedCap: true });
+    expect(await release(s)).toMatchObject({ runs: 1, syncRuns: 1 });
+  });
+
+  it("gives back a run, leaving syncRuns, when a base-only claim at the bound is released", async () => {
+    const s = await setup();
+    const claimed = await claimBaseOnly(s, {
+      runs: 2,
+      syncRuns: MAX_BASE_SYNCS,
+    });
+    expect(claimed).toMatchObject({ runs: 3, syncRuns: MAX_BASE_SYNCS });
+    expect(claimed.skippedCap).toBe(false);
+    expect(await release(s)).toMatchObject({
+      runs: 2,
+      syncRuns: MAX_BASE_SYNCS,
+    });
+  });
+
+  it("counts the fourth base-only round in a row: 0, 0, 0, then 1", async () => {
+    const s = await setup();
+    const seen: Array<number> = [];
+    for (let i = 0; i < 4; i++) {
+      await s.followUps.onConflict("acme/app", 5, 1, "main", `${i}`.repeat(40));
+      s.tick(FOLLOW_UP_DELAY_MS + 1);
+      await s.followUps.startDue();
+      const f = (await s.record())!.followUp!;
+      seen.push(f.runs);
+      // Finish the round so the next one can claim.
+      await s.coordinator.updatePullRequest("acme/app", 5, {
+        followUp: { ...f, inFlight: undefined, assignmentId: undefined },
+      });
+    }
+    expect(seen).toEqual([0, 0, 0, 1]);
+    expect((await s.record())!.followUp!.syncRuns).toBe(MAX_BASE_SYNCS);
+  });
+
+  it("resets the sync bound on a real round", async () => {
+    const s = await setup();
+    await s.coordinator.updatePullRequest("acme/app", 5, {
+      followUp: { pending: [], runs: 1, syncRuns: 2 },
+    });
+    await s.give(s.feedback("c1", "alice", "Typo on line 3."));
+    s.tick(FOLLOW_UP_DELAY_MS + 1);
+    await s.followUps.startDue();
+    expect((await s.record())!.followUp).toMatchObject({
+      runs: 2,
+      syncRuns: 0,
+    });
+  });
+
+  it("doesn't mark ready on an approval from a member with read permission", async () => {
+    const s = await setup();
+    Object.assign(s.gate, {
+      draft: true,
+      approved: true,
+      green: true,
+      permission: "read",
+    });
+    await capped(s);
+    expect(s.gate.readied).toBe(0);
+    expect(s.comments.at(-1)).toContain("I'll hand it back to you here");
+  });
+
+  it("counts base-only rounds once too many come in a row", async () => {
+    const s = await setup();
+    await s.coordinator.updatePullRequest("acme/app", 5, {
+      followUp: { pending: [], runs: MAX_FOLLOW_UPS, syncRuns: MAX_BASE_SYNCS },
+    });
+    await s.followUps.onConflict("acme/app", 5, 1, "main", "b".repeat(40));
+    expect(await s.followUps.startDue()).toBe(0);
     expect((await s.record())!.followUp).toMatchObject({ paused: true });
   });
 
@@ -1011,6 +1442,54 @@ describe("following up on feedback", () => {
     await s.give(s.feedback("c1", "alice", "Typo on line 3."));
     expect((await s.record())!.followUp!.runs).toBe(MAX_FOLLOW_UPS);
   });
+
+  it("aborts readyIfApproved with zero ready mutations when headRefOid moves concurrently", async () => {
+    const s = await setup();
+    Object.assign(s.gate, ready({}));
+    s.gate.onStatusRead = () => {
+      s.gate.liveSha = "c".repeat(40);
+    };
+    await capped(s);
+    expect(s.gate.readied).toBe(0);
+    expect(s.comments.at(-1)).toContain("I'll hand it back to you here");
+  });
+
+  it("aborts readyIfApproved and startDue cleanly when PR closes concurrently", async () => {
+    const readyRace = await setup();
+    Object.assign(readyRace.gate, ready({}));
+    readyRace.gate.onStatusRead = () => {
+      readyRace.gate.liveState = "closed";
+    };
+    await capped(readyRace);
+    expect(readyRace.gate.readied).toBe(0);
+
+    const startRace = await setup();
+    startRace.gate.liveState = "closed";
+    await startRace.give(startRace.feedback("c1", "alice", "Please fix."));
+    startRace.tick(FOLLOW_UP_DELAY_MS + 1);
+    expect(await startRace.followUps.startDue()).toBe(0);
+    expect(startRace.base.updates).toEqual([]);
+    expect((await startRace.record())?.followUp?.inFlight).toBeUndefined();
+  });
+
+  it("fails closed on malformed PR payload and propagates 403 permission errors in readyIfApproved", async () => {
+    const malformed = await setup();
+    malformed.gate.rawPull = { state: 123 };
+    await malformed.give(malformed.feedback("c1", "alice", "Please fix."));
+    malformed.tick(FOLLOW_UP_DELAY_MS + 1);
+    await expect(malformed.followUps.startDue()).rejects.toThrow(z.ZodError);
+
+    const forbidden = await setup();
+    Object.assign(forbidden.gate, ready({}));
+    forbidden.gate.reviewError = new GitHubError(403, "Forbidden");
+    await forbidden.coordinator.updatePullRequest("acme/app", 5, {
+      followUp: { pending: [], runs: MAX_FOLLOW_UPS },
+    });
+    await forbidden.give(forbidden.feedback("c1", "alice", "Typo on line 3."));
+    forbidden.tick(FOLLOW_UP_DELAY_MS + 1);
+    await expect(forbidden.followUps.startDue()).rejects.toThrow(GitHubError);
+    expect(forbidden.gate.readied).toBe(0);
+  });
 });
 
 describe("follow-up instructions", () => {
@@ -1051,5 +1530,48 @@ describe("follow-up instructions", () => {
     );
     expect(text).not.toContain("Provenance");
     expect(text).toContain("no code fence around it");
+  });
+
+  it("truncates feedback bodies longer than 4000 characters with a notice naming the PR", () => {
+    const kept = "a".repeat(4_000);
+    const body = `${kept}TAIL`;
+    const text = followUpInstructions({
+      original: "Fix it.",
+      repository: "acme/app",
+      number: 5,
+      sha: SHA,
+      feedback: [
+        {
+          id: "c1",
+          kind: "review_comment",
+          author: "alice",
+          body,
+          at: "now",
+        },
+      ],
+    });
+    expect(text).toContain(kept);
+    expect(text).not.toContain("TAIL");
+    expect(text).toContain(
+      `[Truncated: showing first 4000 of ${body.length} characters. Read the full comment on PR #5 before concluding this point is complete.]`,
+    );
+
+    const exact = followUpInstructions({
+      original: "Fix it.",
+      repository: "acme/app",
+      number: 5,
+      sha: SHA,
+      feedback: [
+        {
+          id: "c2",
+          kind: "review_comment",
+          author: "alice",
+          body: kept,
+          at: "now",
+        },
+      ],
+    });
+    expect(exact).toContain(kept);
+    expect(exact).not.toContain("[Truncated:");
   });
 });

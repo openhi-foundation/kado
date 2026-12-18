@@ -1,4 +1,5 @@
-import type { Connection, FigmaWriteScope } from "@kado/protocol";
+import type { Connection, FigmaWriteScope, JsonValue } from "@kado/protocol";
+import { z } from "zod";
 import { describe, expect, it } from "bun:test";
 import type { ArtifactStore } from "../src";
 import { Refused, type AssistantContext } from "../src/assistant/assistant";
@@ -31,13 +32,16 @@ const fake = (
     mcpRefuses?: boolean;
     pages?: Array<string>;
     pagesStatus?: number;
+    pagesDocument?: JsonValue;
     projectFiles?: Array<string>;
+    projectListing?: JsonValue;
   } = {},
 ) => {
   const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
   const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
-    const u = String(url);
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    const u = url instanceof Request ? url.url : String(url);
+    const rawBody = init?.body;
+    const body = rawBody ? JSON.parse(z.string().parse(rawBody)) : undefined;
     calls.push({ url: u, method: body?.method, body });
     if (u.startsWith("https://mcp.figma.com")) {
       if (options.mcpRefuses) return new Response("no seat", { status: 403 });
@@ -66,19 +70,25 @@ const fake = (
       );
     }
     if (u.includes("/v1/projects/")) {
-      return Response.json({
-        files: (options.projectFiles ?? []).map((key) => ({ key })),
-      });
+      return Response.json(
+        options.projectListing !== undefined
+          ? options.projectListing
+          : { files: (options.projectFiles ?? []).map((key) => ({ key })) },
+      );
     }
     if (u.includes("/v1/files/")) {
       if (options.pagesStatus) {
         return new Response("no", { status: options.pagesStatus });
       }
-      return Response.json({
-        document: {
-          children: (options.pages ?? []).map((name) => ({ name })),
-        },
-      });
+      return Response.json(
+        options.pagesDocument !== undefined
+          ? options.pagesDocument
+          : {
+              document: {
+                children: (options.pages ?? []).map((name) => ({ name })),
+              },
+            },
+      );
     }
     return new Response("not found", { status: 404 });
   }) as unknown as typeof fetch;
@@ -116,6 +126,7 @@ const setup = (
   );
   const stored = new Map<string, Buffer>();
   const artifacts: ArtifactStore = {
+    uploadPrefix: (id) => `mem://uploads/${id}/`,
     put: async (key, body) => {
       stored.set(key, body);
       return `mem://${key}`;
@@ -180,12 +191,21 @@ describe("figma_write without a Connection", () => {
   it("refuses, says how to add one, and tells the Designer to say so", async () => {
     const { run } = setup({ connections: [] });
     const error = await run({ action: "create", file: FILE, frames }).catch(
-      (e) => e,
+      (e: unknown) => e,
     );
     expect(error).toBeInstanceOf(Refused);
-    expect(error.message).toContain("no Figma Connection");
-    expect(error.message).toContain("kado org figma acme");
-    expect(error.message).toContain("Say in your output");
+    expect(error).toHaveProperty(
+      "message",
+      expect.stringContaining("no Figma Connection"),
+    );
+    expect(error).toHaveProperty(
+      "message",
+      expect.stringContaining("kado org figma acme"),
+    );
+    expect(error).toHaveProperty(
+      "message",
+      expect.stringContaining("Say in your output"),
+    );
   });
 
   it("refuses when the Connection's token is gone", async () => {
@@ -210,9 +230,12 @@ describe("figma_write without a Connection", () => {
       file: FILE,
       page: "P",
       frames,
-    }).catch((e) => e);
+    }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(Refused);
-    expect(error.message).toContain("isn't set up as a Kado org");
+    expect(error).toHaveProperty(
+      "message",
+      expect.stringContaining("isn't set up as a Kado org"),
+    );
     expect(calls).toHaveLength(0);
   });
 
@@ -237,9 +260,12 @@ describe("figma_write without a Connection", () => {
       file: FILE,
       page: "P",
       frames,
-    }).catch((e) => e);
+    }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(Refused);
-    expect(error.message).toContain("no Figma Connection");
+    expect(error).toHaveProperty(
+      "message",
+      expect.stringContaining("no Figma Connection"),
+    );
     expect(calls).toHaveLength(0);
   });
 
@@ -305,10 +331,16 @@ describe("figma_write support", () => {
       file: FILE,
       page: "P",
       frames,
-    }).catch((e) => e);
+    }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(Refused);
-    expect(error.message).toContain("can't be written to");
-    expect(error.message).toContain("Say so in your output");
+    expect(error).toHaveProperty(
+      "message",
+      expect.stringContaining("can't be written to"),
+    );
+    expect(error).toHaveProperty(
+      "message",
+      expect.stringContaining("Say so in your output"),
+    );
   });
 });
 
@@ -367,6 +399,28 @@ describe("figma_write calls", () => {
     ).rejects.toThrow(/Figma answered 403/);
   });
 
+  it("refuses with 502 when the document or its children cannot establish page names", async () => {
+    const malformedDocuments: Array<JsonValue> = [
+      {},
+      { children: null },
+      { children: [{}] },
+    ];
+    for (const document of malformedDocuments) {
+      const { run, calls } = ready({ pagesDocument: { document } });
+      await expect(
+        run({ action: "create", file: FILE, page: "P", frames }),
+      ).rejects.toMatchObject({ status: 502 });
+      expect(calls.some((call) => call.method === "tools/call")).toBe(false);
+    }
+  });
+
+  it("accepts an explicitly empty page listing", async () => {
+    const { run } = ready({ pagesDocument: { document: { children: [] } } });
+    await expect(
+      run({ action: "create", file: FILE, page: "P", frames }),
+    ).resolves.toMatchObject({ page: "P", status: "done" });
+  });
+
   it("refuses files outside the Connection's scope", async () => {
     const { run } = ready();
     await expect(
@@ -388,6 +442,18 @@ describe("figma_write calls", () => {
     expect(
       await run({ action: "create", file: FILE, page: "P", frames }),
     ).toMatchObject({ status: "done" });
+  });
+
+  it("does not grant project scope from a malformed listing", async () => {
+    const { run, calls } = setup({
+      connections: [connection({ files: [], projects: ["42"], mode: "add" })],
+      mcpTools: WRITERS,
+      projectListing: { files: [{ key: KEY }, { key: 42 }] },
+    });
+    await expect(
+      run({ action: "create", file: FILE, page: "P", frames }),
+    ).rejects.toThrow(/isn't one acme allowed/);
+    expect(calls.some((call) => call.url.includes("/v1/files/"))).toBe(false);
   });
 
   it("remembers the frames it makes by id", async () => {

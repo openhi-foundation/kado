@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { FakeAgent } from "@kado/agents";
 import type { DynamoDbLocal } from "@kado/coordinator";
+import { StoredChanges } from "@kado/protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import {
   enrollWorker,
@@ -50,9 +51,9 @@ const changedFiles = async (assignmentId: string) => {
     assignmentId,
     assignment.currentAttemptId!,
   ))!;
-  const changes = JSON.parse(await readFile(attempt.changesRef!, "utf8")) as {
-    files: Array<{ path: string }>;
-  };
+  const changes = StoredChanges.parse(
+    JSON.parse(await readFile(attempt.changesRef!, "utf8")),
+  );
   return { attempt, files: changes.files.map((f) => f.path).sort() };
 };
 
@@ -121,8 +122,8 @@ describe("questions", () => {
     await c.setTaskWaiting(taskId, {
       assignmentId,
       question: script.ask,
-      fromSha: saved.attempt.headSha,
-      diffBase: saved.attempt.baseSha,
+      fromSha: saved.attempt.headSha ?? undefined,
+      diffBase: saved.attempt.baseSha ?? undefined,
       agent: "fake",
       sessionId: "fake-session",
       hasSession: true,

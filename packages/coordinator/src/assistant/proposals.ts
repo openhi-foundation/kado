@@ -13,6 +13,7 @@ import {
   RepositorySettings,
   RoleName,
   type OrgConfig,
+  WorkflowInputs,
 } from "@kado/protocol";
 import { z } from "zod";
 import {
@@ -23,9 +24,21 @@ import {
 } from "../coordinator";
 import type { GitHubBoards } from "../github/boards";
 import { newId } from "../ids";
+import {
+  carryOutLaunch,
+  planLaunch,
+  scheduleProblem,
+  slackSafe,
+  MAX_INPUTS,
+  type GraphflowRuntime,
+  type LaunchRequest,
+} from "../workflows/graphflow";
+import type { McpTools } from "../mcp-connector";
 import { parseOrgConfig, roleError } from "../roles";
 import { Refused, type AssistantContext } from "./assistant";
 import { parseRef, sprintsOn, type AssistantGitHub } from "./github";
+import { textValue } from "../text";
+import { boardOwner, orgOf } from "../substrate/utils/strings";
 
 /** The buttons under a proposal. */
 export const DO_IT = "kado_do";
@@ -112,6 +125,16 @@ export const PROPOSALS = {
     mode: z.enum(["add", "edit"]).default("add"),
     remove: z.boolean().optional(),
   }),
+  /**
+   * A write on an org's MCP connector. Proposed by an agent turn, run by
+   * the coordinator only after a person presses Do it.
+   */
+  mcp_write: z.object({
+    org: z.string().regex(/^[\w.-]+$/),
+    connector: z.string().regex(/^[\w.-]{1,100}$/),
+    tool: z.string().regex(/^[\w.-]{1,64}$/),
+    arguments: z.record(z.string(), z.unknown()).default({}),
+  }),
   /** An organization's models and their settings, as YAML. */
   org_models: z.object({
     org: z.string().regex(/^[\w.-]+$/),
@@ -125,11 +148,34 @@ export const PROPOSALS = {
     from: z.string().regex(/^[\w.-]+$/),
     to: z.string().regex(/^[\w.-]+$/),
   }),
+  /** Launch or schedule an approved GraphFlow diagram that crosses a boundary. */
+  workflow_launch: z
+    .object({
+      org: z.string().regex(/^[\w.-]+$/),
+      workflow: z.string().min(1).max(64),
+      version: z.string().min(1).max(64).optional(),
+      inputs: WorkflowInputs.refine(
+        (v) => Object.keys(v).length <= MAX_INPUTS,
+        {
+          message: "too many inputs",
+        },
+      ),
+      mode: z.enum(["run", "schedule"]).default("run"),
+      interval: z.string().min(1).max(40).optional(),
+      timezone: z.string().min(1).max(64).optional(),
+    })
+    .superRefine((v, ctx) => {
+      const problem =
+        v.mode === "schedule"
+          ? scheduleProblem(v.interval, v.timezone)
+          : undefined;
+      if (problem) ctx.addIssue({ code: "custom", message: problem });
+    }),
 } as const;
 
 export type ProposalKind = keyof typeof PROPOSALS;
 
-const ownerOf = (name: string) => name.split("/")[0];
+const ownerOf = boardOwner;
 
 /**
  * Changes the assistant proposes. Nothing happens until a person presses
@@ -147,7 +193,25 @@ export class Proposals {
     private readonly github: AssistantGitHub,
     private readonly boards: GitHubBoards,
     private readonly now: () => Date = () => new Date(),
+    private readonly mcp?: McpTools,
+    /** The GraphFlow runtime, when the installation has one. */
+    private readonly graphflow?: GraphflowRuntime,
   ) {}
+
+  /** The registry's plan for a launch, checked against the runtime now. */
+  private async launchPlan(p: Record<string, unknown>) {
+    if (!this.graphflow) {
+      throw new Refused("this installation has no GraphFlow runtime");
+    }
+    const req = p as unknown as LaunchRequest;
+    const plan = await planLaunch(
+      (await this.coordinator.getOrgWorkflows(req.org))?.config,
+      this.graphflow,
+      req,
+    );
+    if (!plan.ready) throw new Refused(slackSafe(plan.problem));
+    return { plan, req, runtime: this.graphflow };
+  }
 
   /** Check, keep and post a proposal. Returns what was proposed. */
   public async propose(
@@ -222,7 +286,11 @@ export class Proposals {
       channel?: string;
     },
   ): Promise<{ proposal: ProposalRecord; result: string } | undefined> {
-    const proposal = await this.coordinator.takeProposal(id);
+    // Taken only if it's theirs: someone else's stays for its owner.
+    const proposal = await this.coordinator.takeProposal(id, {
+      team: by.team,
+      ...(by.channel === undefined ? {} : { channel: by.channel }),
+    });
     if (!proposal) return undefined;
     if (
       proposal.team !== by.team ||
@@ -306,9 +374,22 @@ export class Proposals {
     );
   }
 
-  public async discard(id: string, team: string) {
-    const proposal = await this.coordinator.takeProposal(id);
-    return proposal && proposal.team === team ? proposal : undefined;
+  public async discard(id: string, team: string, channel?: string) {
+    // One conditional delete: someone else's proposal is never taken out.
+    const proposal = await this.coordinator.takeProposal(id, {
+      team,
+      ...(channel === undefined ? {} : { channel }),
+    });
+    if (!proposal) return undefined;
+    if (
+      proposal.team === team &&
+      (channel === undefined || proposal.channel === channel)
+    ) {
+      return proposal;
+    }
+    // Only reached when the store ignored the condition: put it back.
+    await this.coordinator.putProposal(proposal);
+    return undefined;
   }
 
   /** Who may do this, and is it within the workspace? Throws Refused. */
@@ -331,7 +412,7 @@ export class Proposals {
     const staying: Array<string> = [];
     for (const name of await this.coordinator.repositoriesOf(from)) {
       const now = await this.github.currentName(name, to);
-      if (now && now.split("/")[0].toLowerCase() === to.toLowerCase()) {
+      if (now && orgOf(now) === to.toLowerCase()) {
         moving.push({ from: name, to: now });
       } else {
         staying.push(name);
@@ -355,8 +436,8 @@ export class Proposals {
     owners: ReadonlyArray<string>,
     login: string | undefined,
   ) {
-    const repo = p.repository ? String(p.repository) : undefined;
-    const board = p.board ? String(p.board) : undefined;
+    const repo = p.repository ? textValue.parse(p.repository) : undefined;
+    const board = p.board ? textValue.parse(p.board) : undefined;
     if (repo) this.github.visibleOwner(owners, ownerOf(repo));
     if (board) {
       this.github.visibleOwner(owners, ownerOf(board));
@@ -402,8 +483,8 @@ export class Proposals {
         }
         return;
       case "move_account": {
-        const from = String(p.from);
-        const to = String(p.to);
+        const from = textValue.parse(p.from);
+        const to = textValue.parse(p.to);
         this.github.visibleOwner(owners, from);
         if (from.toLowerCase() === to.toLowerCase()) {
           throw new Refused("that's the same account");
@@ -415,17 +496,21 @@ export class Proposals {
         return;
       }
       case "org_settings": {
-        const org = String(p.org);
+        const org = textValue.parse(p.org);
         await this.requireKadoAdmin(org, owners, login);
         await this.orgSettings(org, p.settings as Record<string, unknown>);
         return;
       }
       case "role_settings": {
-        const org = String(p.org);
+        const org = textValue.parse(p.org);
         await this.requireKadoAdmin(org, owners, login);
         if (p.remove) {
-          if (!(await this.coordinator.getOrgRole(org, String(p.name)))) {
-            throw new Refused(`${org} hasn't set a role ${String(p.name)}`);
+          if (
+            !(await this.coordinator.getOrgRole(org, textValue.parse(p.name)))
+          ) {
+            throw new Refused(
+              `${org} hasn't set a role ${textValue.parse(p.name)}`,
+            );
           }
           return;
         }
@@ -433,14 +518,38 @@ export class Proposals {
         return;
       }
       case "org_models": {
-        const org = String(p.org);
+        const org = textValue.parse(p.org);
         await this.requireKadoAdmin(org, owners, login);
-        this.modelsOf(String(p.text));
+        this.modelsOf(textValue.parse(p.text));
         return;
       }
       case "figma_write": {
-        await this.requireKadoAdmin(String(p.org), owners, login);
+        await this.requireKadoAdmin(textValue.parse(p.org), owners, login);
         if (!p.remove) this.figmaScope(p);
+        return;
+      }
+      case "workflow_launch": {
+        this.github.visibleOwner(owners, String(p.org));
+        if (!login) {
+          throw new Refused("only a signed-in person can launch a workflow");
+        }
+        await this.github.requireOrgMember(String(p.org), login);
+        // A schedule keeps running: an org owner or Kado admin deploys it.
+        if (p.mode === "schedule") {
+          await this.requireKadoAdmin(String(p.org), owners, login);
+        }
+        await this.launchPlan(p);
+        return;
+      }
+      case "mcp_write": {
+        await this.requireKadoAdmin(String(p.org), owners, login);
+        if (!this.mcp) throw new Refused("MCP connectors aren't set up here");
+        const org = String(p.org);
+        const tool = String(p.tool);
+        if (!(await this.mcp.isWrite(org, String(p.connector), tool))) {
+          throw new Refused(`${tool} isn't a write tool`);
+        }
+        this.mcp.check((p.arguments ?? {}) as Record<string, unknown>);
         return;
       }
     }
@@ -484,7 +593,7 @@ export class Proposals {
       throw new Refused("give the role's markdown, or remove it");
     }
     try {
-      return parseRoleFile(String(p.name), String(p.text));
+      return parseRoleFile(textValue.parse(p.name), textValue.parse(p.text));
     } catch (error) {
       throw new Refused(roleError(error));
     }
@@ -532,10 +641,10 @@ export class Proposals {
     p: Record<string, unknown>,
     context: AssistantContext,
   ): Promise<string> {
-    const name = p.board ? await this.nameOf(String(p.board)) : "";
+    const name = p.board ? await this.nameOf(textValue.parse(p.board)) : "";
     switch (kind) {
       case "checkin_here": {
-        const board = String(p.board);
+        const board = textValue.parse(p.board);
         if (!p.enabled) return `*Stop checking in on ${name}* here.`;
         const hours = await this.coordinator.getOrgSettings(ownerOf(board));
         return [
@@ -545,31 +654,43 @@ export class Proposals {
         ].join("\n");
       }
       case "move_account": {
-        await this.linkable(String(p.to), context.team);
+        await this.linkable(textValue.parse(p.to), context.team);
         const { moving, staying } = await this.moves(
-          String(p.from),
-          String(p.to),
+          textValue.parse(p.from),
+          textValue.parse(p.to),
         );
         return [
-          `*Move Kado from ${String(p.from)} to ${String(p.to)}*`,
+          `*Move Kado from ${textValue.parse(p.from)} to ${textValue.parse(p.to)}*`,
           moving.length
             ? `• Repositories that moved, with their settings, PRs and unfinished work: ${moving.map((m) => `${m.from} → ${m.to}`).join(", ")}`
             : "• No repositories Kado knows have moved yet",
           staying.length
-            ? `• Still on ${String(p.from)}, so it stays linked until they move: ${staying.join(", ")}`
-            : `• ${String(p.from)}'s machines, working hours and notes go to ${String(p.to)}, and ${String(p.from)} is unlinked from this workspace`,
+            ? `• Still on ${textValue.parse(p.from)}, so it stays linked until they move: ${staying.join(", ")}`
+            : `• ${textValue.parse(p.from)}'s machines, working hours and notes go to ${textValue.parse(p.to)}, and ${textValue.parse(p.from)} is unlinked from this workspace`,
+        ].join("\n");
+      }
+      case "workflow_launch": {
+        const { plan, req } = await this.launchPlan(p);
+        const { name: flow, version } = plan.picked.resolved;
+        const inputs = Object.entries(plan.inputs).map(
+          ([k, v]) => `• ${slackSafe(k)}: ${slackSafe(v)}`,
+        );
+        return [
+          `*${req.mode === "schedule" ? `Deploy ${slackSafe(flow)}@${slackSafe(version)} on a schedule (${slackSafe(req.interval)})` : `Launch ${slackSafe(flow)}@${slackSafe(version)}`}* for ${slackSafe(req.org)}`,
+          ...inputs,
+          `• Crosses: ${plan.boundaries.map(slackSafe).join(" and ") || "a schedule that keeps running"}`,
         ].join("\n");
       }
       case "org_settings": {
         const next = await this.orgSettings(
-          String(p.org),
+          textValue.parse(p.org),
           p.settings as Record<string, unknown>,
         );
-        return `*Working hours for ${String(p.org)}*: ${next.days.join(", ")}, ${next.start} to ${next.end} (${next.timeZone}); check-ins every ${next.checkinEveryHours} hours.`;
+        return `*Working hours for ${textValue.parse(p.org)}*: ${next.days.join(", ")}, ${next.start} to ${next.end} (${next.timeZone}); check-ins every ${next.checkinEveryHours} hours.`;
       }
       case "role_settings": {
-        const org = String(p.org);
-        const roleName = String(p.name);
+        const org = textValue.parse(p.org);
+        const roleName = textValue.parse(p.name);
         if (p.remove) {
           return builtInRole(roleName)
             ? `*Remove ${org}'s ${roleName} role*, so Kado's built-in ${builtInRole(roleName)!.displayName} is used again.`
@@ -596,7 +717,7 @@ export class Proposals {
         ].join("\n");
       }
       case "figma_write": {
-        const org = String(p.org);
+        const org = textValue.parse(p.org);
         if (p.remove) {
           return `*Stop Kado writing to ${org}'s Figma.* The Designer only reads it again.`;
         }
@@ -610,9 +731,23 @@ export class Proposals {
           "• Uses the Figma token already connected (`kado org figma`).",
         ].join("\n");
       }
+      case "mcp_write": {
+        // Nothing the agent wrote may close the code span or start a line.
+        const plain = (v: unknown) =>
+          String(v)
+            .replace(/[`*_~<>&\r\n]+/g, " ")
+            .slice(0, 100);
+        const args = JSON.stringify(p.arguments ?? {})
+          .replace(/`/g, "'")
+          .replace(/[\r\n\u2028\u2029]+/g, " ");
+        return [
+          `*Run ${plain(p.tool)} on ${plain(p.org)}'s ${plain(p.connector)} connector.* It changes things there.`,
+          `• Arguments: \`${args.length > 500 ? `${args.slice(0, 500)}…` : args}\``,
+        ].join("\n");
+      }
       case "org_models": {
-        const org = String(p.org);
-        const config = this.modelsOf(String(p.text));
+        const org = textValue.parse(p.org);
+        const config = this.modelsOf(textValue.parse(p.text));
         if (!config) {
           return `*Clear ${org}'s models*, so Kado's built-in models and settings are used.`;
         }
@@ -670,7 +805,7 @@ export class Proposals {
               ? `draft: ${s.checks.draft.join(", ") || "none"}; ready: ${s.checks.ready.join(", ") || "none"}`
               : "not set";
         return [
-          `*Set up ${String(p.repository)}:*`,
+          `*Set up ${textValue.parse(p.repository)}:*`,
           `• PRs target: ${s.base ?? "the default branch"}`,
           `• Branches: \`${s.branch}\`${
             s.types
@@ -696,14 +831,14 @@ export class Proposals {
         ].join("\n");
       }
       case "channel_default":
-        return `*Make ${String(p.repository)} this channel's default repository.*`;
+        return `*Make ${textValue.parse(p.repository)} this channel's default repository.*`;
       case "issue":
         return [
-          `*Open an issue in ${String(p.repository)}:* ${String(p.title)}`,
-          ...(String(p.body)
-            ? ["> " + String(p.body).split("\n").join("\n> ")]
+          `*Open an issue in ${textValue.parse(p.repository)}:* ${textValue.parse(p.title)}`,
+          ...(textValue.parse(p.body)
+            ? ["> " + textValue.parse(p.body).split("\n").join("\n> ")]
             : []),
-          `• Labels: ${(p.labels as Array<string>).join(", ") || "none"}${p.type ? `; type ${String(p.type)}` : ""}`,
+          `• Labels: ${(p.labels as Array<string>).join(", ") || "none"}${p.type ? `; type ${textValue.parse(p.type)}` : ""}`,
           ...((p.assignees as Array<string>)?.length
             ? [`• Assigned to ${(p.assignees as Array<string>).join(", ")}`]
             : []),
@@ -712,7 +847,7 @@ export class Proposals {
             : []),
           ...(p.board
             ? [
-                `• On ${name}${p.column ? ` in ${String(p.column)}` : ""}${p.sprint ? `, sprint ${String(p.sprint)}` : ""}`,
+                `• On ${name}${p.column ? ` in ${textValue.parse(p.column)}` : ""}${p.sprint ? `, sprint ${textValue.parse(p.sprint)}` : ""}`,
               ]
             : []),
         ].join("\n");
@@ -720,15 +855,15 @@ export class Proposals {
         const changes = p.changes as Array<Record<string, unknown>>;
         // People decide by what a card is, not its number: show its title.
         const named = await Promise.all(
-          changes.map((c) => this.cardName(String(c.issue))),
+          changes.map((c) => this.cardName(textValue.parse(c.issue))),
         );
         return [
           `*Change ${changes.length} card(s) on ${name}:*`,
           ...changes.map((c, i) =>
             [
               `• ${named[i]}:`,
-              c.column ? ` move to ${String(c.column)};` : "",
-              c.sprint ? ` sprint ${String(c.sprint)};` : "",
+              c.column ? ` move to ${textValue.parse(c.column)};` : "",
+              c.sprint ? ` sprint ${textValue.parse(c.sprint)};` : "",
               (c.add_labels as Array<string> | undefined)?.length
                 ? ` add ${(c.add_labels as Array<string>).join(", ")};`
                 : "",
@@ -742,7 +877,10 @@ export class Proposals {
         ].join("\n");
       }
       case "sprint_rollover": {
-        const plan = await this.rolloverPlan(String(p.board), context.login);
+        const plan = await this.rolloverPlan(
+          textValue.parse(p.board),
+          context.login,
+        );
         return [
           `*Roll ${plan.items.length} open card(s) on ${name} from ${plan.from} to ${plan.to}:*`,
           ...plan.items
@@ -775,13 +913,13 @@ export class Proposals {
     switch (kind) {
       case "board_settings": {
         const { indexed } = await this.boards.set(
-          String(p.board),
+          textValue.parse(p.board),
           p.settings as BoardSettings,
         );
-        return `Following ${await this.nameOf(String(p.board))} (${indexed} card(s) read).`;
+        return `Following ${await this.nameOf(textValue.parse(p.board))} (${indexed} card(s) read).`;
       }
       case "checkin_here": {
-        const board = String(p.board);
+        const board = textValue.parse(p.board);
         const followed = (await this.followed(board))!;
         const title = (await this.github.project(board).catch(() => undefined))
           ?.title;
@@ -802,8 +940,8 @@ export class Proposals {
           : `I've stopped checking in on ${boardName(record)}.`;
       }
       case "move_account": {
-        const from = String(p.from);
-        const to = String(p.to);
+        const from = textValue.parse(p.from);
+        const to = textValue.parse(p.to);
         // Checked before anything moves: another workspace's account is
         // never written to.
         await this.linkable(to, proposal.team);
@@ -821,8 +959,22 @@ export class Proposals {
         await this.coordinator.moveOwner(from, to, proposal.team);
         return `Kado works on ${to} now: ${moving.length} repositor${moving.length === 1 ? "y" : "ies"} moved, with ${from}'s machines, working hours and notes, and ${from} is unlinked.${await this.github.boardsNote(to)}`;
       }
+      case "workflow_launch": {
+        const { plan, req, runtime } = await this.launchPlan(p);
+        return carryOutLaunch(
+          plan,
+          runtime,
+          req,
+          {
+            org: req.org,
+            thread: `${proposal.team}:${proposal.channel}:${proposal.threadTs}`,
+            requestedBy: login ?? proposal.user,
+          },
+          proposal.id,
+        );
+      }
       case "org_settings": {
-        const org = String(p.org);
+        const org = textValue.parse(p.org);
         await this.coordinator.putOrgSettings(
           org,
           await this.orgSettings(org, p.settings as Record<string, unknown>),
@@ -830,8 +982,8 @@ export class Proposals {
         return `${org}'s working hours are set.`;
       }
       case "role_settings": {
-        const org = String(p.org);
-        const roleName = String(p.name);
+        const org = textValue.parse(p.org);
+        const roleName = textValue.parse(p.name);
         const by = login;
         if (p.remove) {
           await this.coordinator.removeOrgRole(org, roleName);
@@ -842,13 +994,13 @@ export class Proposals {
         const record = await this.coordinator.putOrgRole(
           org,
           roleName,
-          String(p.text),
+          textValue.parse(p.text),
           by,
         );
         return `${org}'s ${record.role.displayName} role is set.`;
       }
       case "figma_write": {
-        const org = String(p.org);
+        const org = textValue.parse(p.org);
         await this.coordinator.setFigmaWrite(
           org,
           p.remove ? null : this.figmaScope(p),
@@ -858,11 +1010,21 @@ export class Proposals {
           ? `Kado no longer writes to ${org}'s Figma.`
           : `${org}'s Designer may write to the Figma files and projects you named.`;
       }
+      case "mcp_write": {
+        if (!this.mcp) throw new Refused("MCP connectors aren't set up here");
+        const reply = await this.mcp.applyApproved({
+          org: String(p.org),
+          connector: String(p.connector),
+          tool: String(p.tool),
+          arguments: (p.arguments ?? {}) as Record<string, unknown>,
+        });
+        return `Ran ${String(p.tool)} on ${String(p.connector)}. It answered:\n${reply}`;
+      }
       case "org_models": {
-        const org = String(p.org);
+        const org = textValue.parse(p.org);
         const record = await this.coordinator.putOrgModels(
           org,
-          String(p.text),
+          textValue.parse(p.text),
           login,
         );
         return record
@@ -875,34 +1037,37 @@ export class Proposals {
         const settings = p.settings as RepositorySettings;
         const related =
           settings.related ??
-          (await this.coordinator.getRepository(String(p.repository)))?.settings
-            .related;
-        await this.coordinator.putRepository(String(p.repository), {
+          (await this.coordinator.getRepository(textValue.parse(p.repository)))
+            ?.settings.related;
+        await this.coordinator.putRepository(textValue.parse(p.repository), {
           ...settings,
           ...(related ? { related } : {}),
         });
-        return `${String(p.repository)} is set up.`;
+        return `${textValue.parse(p.repository)} is set up.`;
       }
       case "channel_default":
         await this.coordinator.putSlackChannel(
           proposal.team,
           proposal.channel,
           {
-            repository: String(p.repository),
+            repository: textValue.parse(p.repository),
           },
         );
-        return `Requests here go to ${String(p.repository)} unless they name another repository.`;
+        return `Requests here go to ${textValue.parse(p.repository)} unless they name another repository.`;
       case "issue":
         return this.openIssue(p, created);
       case "card_changes":
         return this.changeCards(
-          String(p.board),
+          textValue.parse(p.board),
           p.changes as Array<Record<string, unknown>>,
         );
       case "sprint_rollover": {
-        const plan = await this.rolloverPlan(String(p.board), undefined);
+        const plan = await this.rolloverPlan(
+          textValue.parse(p.board),
+          undefined,
+        );
         await this.changeCards(
-          String(p.board),
+          textValue.parse(p.board),
           plan.items
             .filter((i) => i.issue)
             .map((i) => ({ issue: i.issue!, sprint: "next" })),
@@ -916,12 +1081,12 @@ export class Proposals {
     p: Record<string, unknown>,
     created?: (link: string) => void,
   ): Promise<string> {
-    const repository = String(p.repository);
+    const repository = textValue.parse(p.repository);
     const related = (p.related as Array<string> | undefined) ?? [];
     // The same problem may already have a card: say so there, file nothing.
     const existing = await this.github.openDuplicate(repository, {
-      title: String(p.title),
-      body: String(p.body ?? ""),
+      title: textValue.parse(p.title),
+      body: textValue.parse(p.body ?? ""),
     });
     if (existing) {
       const { owner, repo, number } = parseRef(existing.ref);
@@ -932,9 +1097,9 @@ export class Proposals {
         `/issues/${number}/comments`,
         {
           body: [
-            `Someone just reported this again: ${String(p.title)}`,
+            `Someone just reported this again: ${textValue.parse(p.title)}`,
             "",
-            String(p.body ?? "").trim(),
+            textValue.parse(p.body ?? "").trim(),
           ]
             .join("\n")
             .trim(),
@@ -945,11 +1110,11 @@ export class Proposals {
     // A card on a board always gets a column: the board's start column
     // when Kado is taking it, or the one asked for. A card with no column
     // sits outside every lane where nobody sees it.
-    let column = p.column ? String(p.column) : undefined;
+    let column = p.column ? textValue.parse(p.column) : undefined;
     let boardRecord: BoardRecord | undefined;
     if (p.board) {
       boardRecord = (await this.coordinator.listBoards()).find(
-        (b) => b.board.toLowerCase() === String(p.board).toLowerCase(),
+        (b) => b.board.toLowerCase() === textValue.parse(p.board).toLowerCase(),
       );
       const kado = this.github.kadoLogin.toLowerCase();
       const taking = ((p.assignees as Array<string> | undefined) ?? []).some(
@@ -960,14 +1125,14 @@ export class Proposals {
           boardRecord?.settings.columns.queued)
         : undefined;
       if (!column) {
-        const project = await this.github.project(String(p.board));
+        const project = await this.github.project(textValue.parse(p.board));
         const field = boardRecord?.settings.field ?? "Status";
         const names =
           project.selects
             .find((f) => f.name === field)
             ?.options.map((o) => o.name) ?? [];
         throw new Refused(
-          `Say which column of ${String(p.board)} the card goes in${names.length ? `: ${names.join(", ")}` : ""}. Nothing was opened.`,
+          `Say which column of ${textValue.parse(p.board)} the card goes in${names.length ? `: ${names.join(", ")}` : ""}. Nothing was opened.`,
         );
       }
     }
@@ -978,16 +1143,18 @@ export class Proposals {
     // leaves the card open with a note that it isn't on the board.
     const lookups = p.board
       ? Promise.all([
-          this.github.project(String(p.board)),
-          this.github.boardQuery(String(p.board), ownerOf(repository)),
+          this.github.project(textValue.parse(p.board)),
+          this.github.boardQuery(textValue.parse(p.board), ownerOf(repository)),
         ])
       : undefined;
-    lookups?.catch(() => undefined);
+    // Observe an early rejection while createIssue runs; awaiting lookups below
+    // still reports the failure beside the opened card.
+    lookups?.catch((error: unknown) => error);
     const issue = await this.github.createIssue({
       repository,
-      title: String(p.title),
+      title: textValue.parse(p.title),
       body: [
-        String(p.body),
+        textValue.parse(p.body),
         ...(related.length
           ? ["", ...related.map((r) => `Related to ${r}`)]
           : []),
@@ -995,7 +1162,7 @@ export class Proposals {
         .join("\n")
         .trim(),
       labels: p.labels as Array<string>,
-      type: p.type ? String(p.type) : undefined,
+      type: p.type ? textValue.parse(p.type) : undefined,
       assignees: (p.assignees as Array<string> | undefined) ?? [],
     });
     created?.(issue.html_url);
@@ -1061,7 +1228,7 @@ export class Proposals {
     const done: Array<string> = [];
     const failed: Array<string> = [];
     for (const change of changes) {
-      const ref = String(change.issue);
+      const ref = textValue.parse(change.issue);
       try {
         const issue = await this.github.issue(ref);
         const query = await this.github.boardQuery(board, issue.owner);
@@ -1076,7 +1243,7 @@ export class Proposals {
             project,
             item,
             field,
-            String(change.column),
+            textValue.parse(change.column),
           );
         }
         if (change.sprint) {

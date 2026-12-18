@@ -1,0 +1,4 @@
+@AGENTS.md
+@GOAL.md
+@DESIGN.md
+@CONTEXT.md

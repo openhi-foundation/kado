@@ -15,6 +15,7 @@ import {
   PutSecretValueCommand,
   SecretsManagerClient,
 } from "@aws-sdk/client-secrets-manager";
+import { z } from "zod";
 
 type Item = Record<string, AttributeValue>;
 
@@ -44,10 +45,13 @@ export const prepare = (item: Item): Item | undefined => {
   return item;
 };
 
+/** The GitHub secret, copied as it is but for its account login. */
+const GitHubSecret = z.record(z.string(), z.unknown());
+
 /** The GitHub secret with the account login people assign issues to. */
 export const withAccountLogin = (secret: string, login?: string): string => {
   if (!login) return secret;
-  const parsed = JSON.parse(secret) as Record<string, unknown>;
+  const parsed = GitHubSecret.parse(JSON.parse(secret));
   return JSON.stringify({ ...parsed, accountLogin: login });
 };
 
@@ -127,7 +131,9 @@ export const migrateInstallation = async (
       for (let attempt = 0; requests.length > 0; attempt++) {
         if (attempt > 8) throw new Error("the new table kept throttling");
         if (attempt > 0) {
-          await new Promise((r) => setTimeout(r, 100 * 2 ** attempt));
+          await new Promise((r) => {
+            setTimeout(r, 100 * 2 ** attempt);
+          });
         }
         const out = await dynamo.send(
           new BatchWriteItemCommand({ RequestItems: { [target]: requests } }),

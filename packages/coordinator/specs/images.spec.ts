@@ -6,6 +6,7 @@ import { AssistantToolHost } from "../src/assistant/host";
 import { imageTools } from "../src/assistant/image-tools";
 import { provenance } from "../src/github/publisher";
 import type { ImageModel, ImageRequest } from "../src/images";
+import { textValue } from "../src/text";
 
 const PNG = Buffer.concat([
   Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
@@ -46,6 +47,7 @@ const setup = (
   };
   const stored = new Map<string, Buffer>();
   const artifacts: ArtifactStore = {
+    uploadPrefix: (id) => `mem://uploads/${id}/`,
     put: async (key, body) => {
       stored.set(key, body);
       return `mem://${key}`;
@@ -56,7 +58,7 @@ const setup = (
   const coordinator = {
     getAssignment: async () => run,
     currentLabels: async (source: { context?: Record<string, unknown> }) =>
-      String(source.context?.issueLabels ?? ""),
+      textValue.parse(source.context?.issueLabels ?? ""),
     getOrgSettings: async () => ({ images: options.images }),
     budgetReached: async () =>
       options.atCap

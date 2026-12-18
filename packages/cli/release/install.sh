@@ -2,7 +2,7 @@
 # Kado's installer (docs/install.md):   curl -fsSL https://dist.openhi.org/kado/install.sh | sh
 #
 # It installs the `kado` command, one self-contained binary with no Node needed, into ~/.openhi/kado/<version>,
-# points ~/.openhi/kado/current at it, and puts a small `kado` launcher in ~/.local/bin. Then `kado auth login` signs
+# points ~/.openhi/kado/current at it, and puts a small `kado` launcher in ~/.local/bin. Then `kado login` signs
 # in with GitHub and `kado worker setup` makes this computer a Kado worker.
 #
 # TRUST. This script, and the SHA-256 of each binary written into it, are trusted because the host it was
@@ -27,6 +27,9 @@ KADO_LINUX_X64_FILE="@LINUX_X64_FILE@"
 KADO_LINUX_X64_SHA256="@LINUX_X64_SHA256@"
 KADO_LINUX_ARM64_FILE="@LINUX_ARM64_FILE@"
 KADO_LINUX_ARM64_SHA256="@LINUX_ARM64_SHA256@"
+# Windows uses install.ps1. These fields also feed the native updater.
+KADO_WINDOWS_X64_FILE="@WINDOWS_X64_FILE@"
+KADO_WINDOWS_X64_SHA256="@WINDOWS_X64_SHA256@"
 KADO_DIST_BASE="${KADO_DIST_BASE:-@DIST_BASE@}"
 KADO_ROOT="${KADO_ROOT:-$HOME/.openhi/kado}"
 KADO_BIN="${KADO_BIN:-$HOME/.local/bin}"
@@ -101,7 +104,7 @@ if [ ! -x "$dest/bin/kado" ] || [ "$(cat "$dest/KADO.sha256" 2>/dev/null)" != "$
   [ ! -e "$dest" ] || die "$dest exists but is not this release: move it aside and run this again"
   stage="$(mktemp -d "$KADO_ROOT/.staging.XXXXXX")"
   say "downloading kado $KADO_VERSION for $platform"
-  curl -fsSL --proto "$proto" -o "$stage/kado.gz" "$KADO_DIST_BASE/kado/$KADO_VERSION/$file" || \
+  curl -fsSL --proto "$proto" -o "$stage/kado.gz" "$KADO_DIST_BASE/kado/releases/$KADO_VERSION/$file" || \
     die "the download failed: nothing installed"
   got="$(sha256 "$stage/kado.gz")"
   [ "$got" = "$sha" ] || die "the download is $got, not the published $sha: nothing installed"
@@ -135,10 +138,30 @@ say "installed kado $KADO_VERSION in $dest"
 case ":$PATH:" in
   *":$KADO_BIN:"*) ;;
   *) case "${SHELL:-}" in
-       */zsh) rc="~/.zprofile" ;;
-       */bash) rc="~/.bashrc" ;;
-       *) rc="~/.profile" ;;
-     esac
-     say "add $KADO_BIN to your PATH, for example: echo 'export PATH=\"$KADO_BIN:\$PATH\"' >> $rc" ;;
+       */fish)
+         say "add $KADO_BIN to your PATH (fish):"
+         say "  fish_add_path \"$KADO_BIN\""
+         ;;
+       */pwsh|*/powershell)
+         say "add $KADO_BIN to your PATH (PowerShell):"
+         say "  \$env:PATH = \"$KADO_BIN:\$env:PATH\"   # for this shell now"
+         say "  Add-Content \$PROFILE '\$env:PATH = \"$KADO_BIN:\$env:PATH\"'"
+         ;;
+       *)
+         case "${SHELL:-}" in
+           */zsh) shell_label=" (zsh)"; rc="~/.zprofile" ;;
+           */bash) shell_label=" (bash)"; rc="~/.bashrc" ;;
+           *) shell_label=""; rc="~/.profile" ;;
+         esac
+         say "add $KADO_BIN to your PATH$shell_label:"
+         say "  echo 'export PATH=\"$KADO_BIN:\$PATH\"' >> $rc"
+         say "  export PATH=\"$KADO_BIN:\$PATH\"   # for this shell now"
+         ;;
+     esac ;;
 esac
-say "next: kado auth login, then kado worker setup (later, to update: kado update)"
+say "next:"
+say "  sign in:          kado login"
+say "  chat with Kado:   kado chat"
+say "  set up a worker:  kado worker setup"
+say "  built-in help:    kado guide"
+say "  update later:     kado update"

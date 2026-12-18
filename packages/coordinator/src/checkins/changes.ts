@@ -1,26 +1,32 @@
+import { z } from "zod";
+
 /** One card as a check-in reported it. */
-export interface ReportedItem {
+export const ReportedItem = z.object({
   /** "owner/repo#number". */
-  readonly item: string;
-  readonly state: string;
+  item: z.string(),
+  state: z.string(),
   /**
    * What the board showed for it (column, run, PR state), worked out in
    * code. Moved is judged by this when both reports have it; `state` is the
    * model's wording, for display.
    */
-  readonly facts?: string;
+  facts: z.string().optional(),
   /** Who it's waiting on, as GitHub logins; empty when nobody. */
-  readonly waitingOn: Array<string>;
-}
+  waitingOn: z.array(z.string()),
+});
+export type ReportedItem = z.infer<typeof ReportedItem>;
 
 /** What the last check-in on a board reported. */
-export interface CheckinReport {
-  readonly board: string;
+export const CheckinReport = z.object({
+  board: z.string(),
   /** The organization's calendar day it was made on, "2026-10-28". */
-  readonly day: string;
-  readonly items: Array<ReportedItem>;
-  readonly at: string;
-}
+  day: z.string(),
+  items: z.array(ReportedItem),
+  at: z.string(),
+  /** The check-in run that made it. */
+  assignmentId: z.string().optional(),
+});
+export type CheckinReport = z.infer<typeof CheckinReport>;
 
 export interface CheckinChanges {
   /** The first check-in of the day gives the full picture. */
@@ -85,6 +91,78 @@ export const groupByPerson = <T extends { item: string; waitingOn: string[] }>(
   }
   return [...groups.values()];
 };
+
+/** A run that hasn't changed state for this long is stalled, not active. */
+export const RETRY_STALLED_AFTER_MS = 2 * 60 * 60 * 1000;
+
+/** The window when there's no earlier check-in report to start it. */
+export const POSTED_WINDOW_MS = 60 * 60 * 1000;
+
+/** The action urgent_dm records on an item: a standalone decision prompt. */
+export const DECISION_PROMPT = "prompt";
+
+/** The detail a prompt is recorded with: the sending check-in run, then the ask. */
+export const promptDetail = (assignmentId: string | undefined, ask: string) =>
+  `${assignmentId ?? ""}: ${ask}`;
+
+/** Whether a prompt's detail says it was sent by this check-in run. */
+export const promptSentBy = (
+  detail: string | undefined,
+  assignmentId: string,
+): boolean => !!detail?.startsWith(`${assignmentId}:`);
+
+/**
+ * Whether a card's latest run is a retry still going: started by a retry,
+ * not finished and moving. A failed or stalled run isn't active, so it's
+ * still escalated; neither is a run an older retry has nothing to do with.
+ */
+export const retryInProgress = (
+  run:
+    | "none"
+    | {
+        readonly updatedAt: string;
+        readonly finished: boolean;
+        readonly retry?: boolean;
+      }
+    | undefined,
+  now: Date,
+): boolean =>
+  !!run &&
+  run !== "none" &&
+  run.retry === true &&
+  !run.finished &&
+  now.getTime() - Date.parse(run.updatedAt) <= RETRY_STALLED_AFTER_MS;
+
+/**
+ * Whether a standalone decision prompt went out in this check-in's window:
+ * since the last check-in's report (an hour back when there is none), and
+ * not from that check-in's own run, whose prompts it already reported.
+ * Prompt details are written by `promptDetail`.
+ */
+export const postedRecently = (
+  actions: ReadonlyArray<{ action: string; at: string; detail?: string }>,
+  now: Date,
+  previous?: { at: string; assignmentId?: string },
+): boolean => {
+  const reportedAt = Date.parse(previous?.at ?? "");
+  const since = Number.isNaN(reportedAt)
+    ? now.getTime() - POSTED_WINDOW_MS
+    : reportedAt;
+  return actions.some(
+    (a) =>
+      a.action === DECISION_PROMPT &&
+      Date.parse(a.at) >= since &&
+      !(
+        previous?.assignmentId && promptSentBy(a.detail, previous.assignmentId)
+      ),
+  );
+};
+
+/** Drops the items named in `skip` (lower-cased references). */
+export const withoutRepeats = <T extends { item: string }>(
+  items: ReadonlyArray<T>,
+  skip: ReadonlySet<string>,
+): Array<T> => items.filter((i) => !skip.has(i.item.toLowerCase()));
 
 /** A check-in this short or shorter posts whole, with no thread. */
 export const SHORT_CHECKIN_LINES = 3;
@@ -242,3 +320,98 @@ export const dmText = (items: ReadonlyArray<UrgentItem>): string =>
           .replace(/[|<>]/g, "")}>`,
     )
     .join("\n");
+
+/** A card blocked on a person for longer than this is listed each morning. */
+export const BLOCKED_LISTED_AFTER_MS = 24 * 60 * 60 * 1000;
+
+export interface BlockedCard {
+  /** "owner/repo#number". */
+  readonly item: string;
+  /** When the card was blocked. */
+  readonly since: string;
+}
+
+/**
+ * The Blocked section of a day's first check-in: one line per card that has
+ * waited more than 24h, with its short `repo#N` link and a one-word action.
+ * Later check-ins of the day, and cards blocked under 24h, give nothing.
+ */
+export const blockedSummary = (
+  cards: ReadonlyArray<BlockedCard>,
+  now: Date,
+  first: boolean,
+): Array<string> =>
+  !first
+    ? []
+    : cards
+        .filter(
+          (c) => now.getTime() - Date.parse(c.since) > BLOCKED_LISTED_AFTER_MS,
+        )
+        .sort((a, b) => Date.parse(a.since) - Date.parse(b.since))
+        .map((c) => {
+          const m = /^([^/]+)\/([^#]+)#(\d+)$/.exec(c.item);
+          const [, owner, repo, number] = m ?? [];
+          return m
+            ? `<https://github.com/${owner}/${repo}/issues/${number}|${repo}#${number}> reply`
+            : `${c.item} reply`;
+        });
+
+/** Kado's own tool names, which never belong in what a check-in says. */
+export const INTERNAL_TOOL_NAMES = [
+  "merge_readiness",
+  "clear_blockers",
+  "checkin_changes",
+  "urgent_dm",
+  "pm_release",
+  "pm_replenish",
+  "pm_close_done",
+  "item_activity",
+  "board_overview",
+  "slack_mentions",
+  "remember_person",
+] as const;
+
+/**
+ * What's wrong with a check-in's detail list, empty when it's right: it
+ * opens with `*Urgent (N)*`, then `*Quick decisions (N)*`, each N matches the
+ * bullets under it, each bullet is one `<link> — blocker → question` line,
+ * and no internal tool name appears.
+ */
+export const checkinFormatProblems = (detail: string): Array<string> => {
+  const problems: Array<string> = [];
+  const lines = detail.split("\n").filter((l) => l.trim());
+  const groups = ["Urgent", "Quick decisions"];
+  let group = -1;
+  const counts = [0, 0];
+  for (const line of lines) {
+    const header = /^\*(Urgent|Quick decisions) \((\d+)\)\*$/.exec(line.trim());
+    if (header) {
+      const at = groups.indexOf(header[1]);
+      if (at <= group) problems.push(`group out of order: ${header[1]}`);
+      group = at;
+      counts[at] = -Number(header[2]);
+      continue;
+    }
+    if (group < 0) {
+      problems.push(`text before the first group: ${line}`);
+      continue;
+    }
+    if (!/^• <https?:\/\/[^|>\s]+\|[^|>\s/]+#\d+> — .+ → .+/.test(line)) {
+      problems.push(`not a one-line bullet: ${line}`);
+    }
+    counts[group] += 1;
+  }
+  groups.forEach((name, at) => {
+    if (counts[at] !== 0) {
+      problems.push(`${name} count doesn't match its bullets`);
+    }
+  });
+  if (!/^\*Urgent \(\d+\)\*$/.test(lines[0]?.trim() ?? "")) {
+    problems.push("doesn't start with *Urgent (N)*");
+  }
+  for (const name of INTERNAL_TOOL_NAMES) {
+    if (detail.includes(name)) problems.push(`mentions a tool: ${name}`);
+  }
+  if (/\bpropose_\w+/.test(detail)) problems.push("mentions a tool: propose_");
+  return problems;
+};

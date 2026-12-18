@@ -181,7 +181,9 @@ describe("compaction on a cloud worker", () => {
         subject: `dev${i}`,
         ref: `acme/app#${i}`,
       });
-      await new Promise((wake) => setTimeout(wake, 5));
+      await new Promise((wake) => {
+        setTimeout(wake, 5);
+      });
     }
     const [due] = await memory.compactions();
     const coordinator = new Coordinator({
@@ -200,7 +202,9 @@ describe("compaction on a cloud worker", () => {
     // The local coordinator dispatches the outbox just after it answers.
     for (let i = 0; i < 50; i++) {
       if ((await memory.view("acme", "app")).digest) break;
-      await new Promise((wake) => setTimeout(wake, 50));
+      await new Promise((wake) => {
+        setTimeout(wake, 50);
+      });
     }
     expect((await memory.view("acme", "app")).digest?.text).toBe(
       "@dev0 and @dev1 helped early on.",

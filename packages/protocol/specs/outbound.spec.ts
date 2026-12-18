@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   egressAllowlist,
   fenceUntrusted,
@@ -6,7 +6,11 @@ import {
   hostOf,
   joinSplitLiterals,
   scanOutbound,
+  setDecoyKey,
 } from "../src";
+
+beforeAll(() => setDecoyKey("test-decoy-key-".padEnd(40, "k")));
+afterAll(() => setDecoyKey(undefined));
 
 // Token-shaped strings built at run time, so nothing here looks like a
 // real credential to a scanner reading the repository.

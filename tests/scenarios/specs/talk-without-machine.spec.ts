@@ -50,8 +50,8 @@ describe("talking with Kado without a machine", () => {
     const c = stack.coordinator.coordinator;
     await c.putSlackWorkspace("T1", { owners: ["acme"] });
     // The organization has a pool, but no machine has started in it.
-    await c.putPool("acme", PoolSettings.parse({ mode: "on-demand" }));
-    await c.assignOwner("acme", "acme");
+    await c.pools.put("acme", PoolSettings.parse({ mode: "on-demand" }));
+    await c.pools.assignOwner("acme", "acme");
 
     const calls: Array<{ method: string; args: Record<string, unknown> }> = [];
     let ts = 0;
@@ -191,7 +191,7 @@ describe("talking with Kado without a machine", () => {
     expect(opened).toEqual(["acme/app: Export to CSV"]);
     // Nothing for a machine: no task, no queue, no container to start.
     expect(await c.listAssignments()).toEqual([]);
-    expect(await c.queuedCount("acme")).toBe(0);
+    expect(await c.pools.queuedCount("acme")).toBe(0);
     // The thread's working line became the answer.
     expect(
       calls.find((call) => call.method === "chat.update")?.args,

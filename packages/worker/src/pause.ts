@@ -1,5 +1,6 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { z } from "zod";
 
 /**
  * `kado worker pause` writes this file and `kado worker resume` removes it;
@@ -7,16 +8,19 @@ import { dirname, join } from "node:path";
  */
 export const pausedPath = (home: string) => join(home, "paused.json");
 
-export interface PausedState {
-  readonly since: string;
-  readonly reason?: string;
-}
+export const PausedState = z.object({
+  since: z.string(),
+  reason: z.string().optional(),
+});
+export type PausedState = z.infer<typeof PausedState>;
 
 export const readPaused = async (
   home: string,
 ): Promise<PausedState | undefined> => {
   try {
-    return JSON.parse(await readFile(pausedPath(home), "utf8")) as PausedState;
+    return PausedState.parse(
+      JSON.parse(await readFile(pausedPath(home), "utf8")),
+    );
   } catch {
     return undefined;
   }

@@ -1,18 +1,33 @@
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Outcome } from "@kado/protocol";
 import { describe, expect, it } from "bun:test";
+import { z } from "zod";
 import {
+  CoordinatorError,
   FileArtifactStore,
   GitHubPublisher,
+  publishContextOf,
   type AttemptRecord,
   type Coordinator,
   type GitHubApp,
-  scanGitHub,
-  setOutboundGate,
 } from "../src";
+import { scanGitHub, setOutboundGate } from "../src/guard/outbound";
+import type { FollowUpRecord, PullRequestRecord } from "../src";
 import { GitHubError } from "../src/github/app";
 import { titleFor } from "../src/github/publisher";
+import { sourceConfig } from "../src/coordinator";
+
+/** An attempt as a run leaves it, with what each check needs filled in. */
+const attemptWith = (fields: Partial<AttemptRecord>): AttemptRecord => ({
+  assignmentId: "asg_1",
+  attemptId: "att_1",
+  workerId: "wrk_1",
+  generation: 1,
+  claimedAt: "2026-01-01T00:00:00.000Z",
+  ...fields,
+});
 
 const head = "a".repeat(40);
 const base = "b".repeat(40);
@@ -67,7 +82,7 @@ const push = async (
       headRef: "kado/x",
       pullNumber: 5,
     },
-    { attemptId: "att_1", changesRef } as unknown as AttemptRecord,
+    attemptWith({ changesRef }),
     mergeBase,
   );
   return commits[0].parents;
@@ -155,7 +170,7 @@ const pushAfterMove = async (
       headRef: "kado/x",
       pullNumber: 5,
     },
-    { attemptId: "att_1", changesRef } as unknown as AttemptRecord,
+    attemptWith({ changesRef }),
   );
   return { pushed, parents: commits.map((c) => c.parents), moved };
 };
@@ -238,6 +253,7 @@ const publishOnto = async (branchMoved: boolean, times = 1) => {
     claimEvent: async (source: string, id: string) =>
       !claimed.has(`${source}:${id}`) &&
       Boolean(claimed.add(`${source}:${id}`)),
+    listPullRequests: async () => [],
     getTask: async () => task,
     setTaskReply: async (
       _t: string,
@@ -268,11 +284,10 @@ const publishOnto = async (branchMoved: boolean, times = 1) => {
         title: "Taller video",
         state: "succeeded",
       } as unknown as Parameters<GitHubPublisher["publish"]>[1],
-      {
-        attemptId: "att_1",
+      attemptWith({
         changesRef,
         result: { kind: "changes", summary: "Doubled the frame's height." },
-      } as unknown as AttemptRecord,
+      }),
     );
   let pull = await publish();
   for (let i = 1; i < times; i++) pull = await publish();
@@ -287,9 +302,9 @@ describe("a change asked for on an open PR", () => {
       calls.some((c) => c.method === "POST" && c.path.endsWith("/pulls")),
     ).toBe(false);
     const comment = calls.find((c) => c.path.endsWith("/issues/21/comments"));
-    expect((comment?.body as { body: string }).body).toStartWith(
-      "Pushed fffffff onto this PR for #22.",
-    );
+    expect(comment?.body).toMatchObject({
+      body: expect.stringMatching(/^Pushed fffffff onto this PR for #22\./),
+    });
     expect(replies).toEqual(["https://github.com/acme/app/pull/21"]);
   });
 
@@ -313,6 +328,7 @@ describe("a change asked for on an open PR", () => {
     )!.body as { base: string; body: string };
     expect(opened.base).toBe("develop");
     expect(opened.body).toContain("I couldn't push onto #21's branch");
+    expect(opened.body).toStartWith("Closes #22.");
   });
 });
 
@@ -321,7 +337,8 @@ describe("a run's corrected PR description", () => {
     summary: string,
     title?: string,
     currentBody = "",
-    extra: Record<string, unknown> = {},
+    extra: Partial<Outcome> = {},
+    partial = false,
   ) => {
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     const app = {
@@ -353,11 +370,16 @@ describe("a run's corrected PR description", () => {
         pullNumber: 17,
         headRef: "feat/x",
         followUp: true,
+        ...(partial ? { partial: true } : {}),
       },
-      {
-        attemptId: "att_1",
-        result: { summary, ...(title ? { title } : {}), ...extra },
-      } as unknown as AttemptRecord,
+      attemptWith({
+        result: {
+          kind: "changes",
+          summary,
+          ...(title ? { title } : {}),
+          ...extra,
+        },
+      }),
     );
     return { changed, calls };
   };
@@ -381,10 +403,41 @@ describe("a run's corrected PR description", () => {
     const body = calls[0].body as { title: string; body: string };
     expect(body.title).toBe("feat: move onto Gadgets at 5b39549b");
     expect(body.body).toStartWith(
-      "For #11.\n\nMoves the Gadgets pin to 5b39549b.\n\n- Adds the ClickUp, GitHub and Slack providers.",
+      "Closes #11.\n\nMoves the Gadgets pin to 5b39549b.\n\n- Adds the ClickUp, GitHub and Slack providers.",
     );
     expect(body.body).not.toContain("Point 1");
     expect(body.body).not.toContain("Added the subscription");
+  });
+
+  it("keeps one Closes line when it rewrites a description that completes the issue", async () => {
+    const { calls } = await redescribe(
+      "PR description: Moves the pin.",
+      undefined,
+      "Closes #11.\n\nOld text that is long enough to stay.",
+    );
+    const body = (calls[0].body as { body: string }).body;
+    expect(body.match(/Closes #11/g)).toHaveLength(1);
+  });
+
+  it("doesn't duplicate a Closes line the description already has", async () => {
+    const { calls } = await redescribe(
+      "PR description: Moves the pin.\n\nCloses #11",
+    );
+    const body = (calls[0].body as { body: string }).body;
+    expect(body.match(/Closes #11/g)).toHaveLength(1);
+  });
+
+  it("gives a partial slice of the issue no Closes line", async () => {
+    const { calls } = await redescribe(
+      "PR description: Moves the pin.",
+      undefined,
+      "",
+      {},
+      true,
+    );
+    const body = (calls[0].body as { body: string }).body;
+    expect(body).toStartWith("For #11.");
+    expect(body).not.toContain("Closes");
   });
 
   it("writes a long description the worker carried whole", async () => {
@@ -538,7 +591,7 @@ describe("committing a change set", () => {
         headRef: "kado/x",
         pullNumber: 5,
       },
-      { attemptId: "att_1", changesRef } as unknown as AttemptRecord,
+      attemptWith({ changesRef }),
     );
 
     const blobs = calls.filter((c) => c.path.endsWith("/git/blobs"));
@@ -649,13 +702,13 @@ describe("members' messages the agent never got", () => {
     target?: boolean;
   }) => {
     const comments: Array<string> = [];
-    const stored: Array<unknown> = [];
+    const stored: Array<FollowUpRecord | undefined> = [];
     const coordinator = {
       claimEvent: async () => args.claimed ?? true,
       changeFollowUp: async (
         _r: string,
         _n: number,
-        change: (f: undefined) => unknown,
+        change: (f: FollowUpRecord | undefined) => FollowUpRecord | undefined,
       ) => {
         if (args.record === false) return undefined;
         const next = change(undefined);
@@ -754,5 +807,478 @@ describe("members' messages the agent never got", () => {
     });
     expect(stored).toEqual([]);
     expect(comments).toEqual([]);
+  });
+});
+
+describe("sourceConfig", () => {
+  it("reads typed fields and ignores JSON strings in context", () => {
+    expect(
+      sourceConfig({
+        kind: "github",
+        context: { checks: JSON.stringify("none") },
+        branchTypes: { feat: "feat" },
+      } as never),
+    ).toEqual({
+      checks: undefined,
+      branchTypes: { feat: "feat" },
+      failedChecks: undefined,
+      allowed: undefined,
+    });
+  });
+});
+
+describe("retrying publish when GitHub already has a PR for the branch", () => {
+  const publishExisting = async (initialRecord?: PullRequestRecord) => {
+    const artifacts = new FileArtifactStore(
+      await mkdtemp(join(tmpdir(), "kado-art-")),
+    );
+    const changesRef = await artifacts.put(
+      "changes/x.json",
+      Buffer.from(
+        JSON.stringify({
+          message: "Fix bug",
+          baseSha: head,
+          headSha: "c".repeat(40),
+          branch: "kado/x",
+          files: [{ path: "a.ts", mode: "100644", contentBase64: "eA==" }],
+        }),
+      ),
+    );
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const existingPr = {
+      number: 12,
+      html_url: "https://github.com/acme/app/pull/12",
+      created_at: "2026-11-20T00:00:00.000Z",
+    };
+    const app = {
+      request: async (
+        _id: number,
+        method: string,
+        path: string,
+        body?: unknown,
+      ) => {
+        calls.push({ method, path, body });
+        if (method === "GET" && path.includes("/pulls?state=all&head=")) {
+          return [existingPr];
+        }
+        throw new Error(`unexpected ${method} ${path}`);
+      },
+    } as unknown as GitHubApp;
+    const records = new Map<string, PullRequestRecord>();
+    if (initialRecord) {
+      records.set(
+        `${initialRecord.repository}#${initialRecord.number}`,
+        initialRecord,
+      );
+    }
+    const putCalls: Array<PullRequestRecord> = [];
+    const replies: Array<{
+      taskId: string;
+      key: string;
+      value: string;
+      extra?: Record<string, unknown>;
+    }> = [];
+    const coordinator = {
+      listPullRequests: async () => [],
+      getPullRequest: async (repository: string, number: number) =>
+        records.get(`${repository}#${number}`),
+      putPullRequest: async (record: PullRequestRecord) => {
+        putCalls.push(record);
+        records.set(`${record.repository}#${record.number}`, record);
+      },
+      setTaskReply: async (
+        taskId: string,
+        key: string,
+        value: string,
+        extra?: Record<string, unknown>,
+      ) => {
+        replies.push({ taskId, key, value, extra });
+      },
+    } as unknown as Coordinator;
+    const publisher = new GitHubPublisher(app, coordinator, artifacts);
+    const pull = await publisher.publish(
+      {
+        installationId: 1,
+        owner: "acme",
+        repo: "app",
+        issueNumber: 22,
+        defaultBranch: "main",
+        branchTemplate: "{type}/{slug}-{id}",
+      },
+      {
+        taskId: "t1",
+        assignmentId: "asg_1",
+        title: "Fix bug",
+        state: "succeeded",
+      } as never,
+      attemptWith({
+        changesRef,
+        result: { kind: "changes", summary: "Fixed the bug." },
+      }),
+    );
+    return { pull, existingPr, calls, records, putCalls, replies };
+  };
+
+  it("recovers a missing coordinator PR record when GitHub already has the PR", async () => {
+    const { pull, existingPr, calls, records, putCalls, replies } =
+      await publishExisting();
+    expect(pull).toEqual(existingPr);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe("GET");
+    expect(calls[0].path).toContain("/pulls?state=all&head=");
+    expect(putCalls).toHaveLength(1);
+    expect(records.get("acme/app#12")).toMatchObject({
+      repository: "acme/app",
+      number: 12,
+      taskId: "t1",
+      installationId: 1,
+      openedAt: "2026-11-20T00:00:00.000Z",
+    });
+    expect(replies).toEqual([
+      {
+        taskId: "t1",
+        key: "pullRequestUrl",
+        value: "https://github.com/acme/app/pull/12",
+        extra: { pullRequestNumber: 12 },
+      },
+    ]);
+  });
+
+  it("preserves an existing coordinator PR record without overwriting or duplicating it", async () => {
+    const existingRecord: PullRequestRecord = {
+      repository: "acme/app",
+      number: 12,
+      taskId: "t1",
+      installationId: 1,
+      unverified: ["e2e"],
+      reviewRequested: { at: "2026-11-20T01:00:00.000Z", logins: ["alice"] },
+    };
+    const { pull, existingPr, calls, records, putCalls, replies } =
+      await publishExisting(existingRecord);
+    expect(pull).toEqual(existingPr);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe("GET");
+    expect(calls[0].path).toContain("/pulls?state=all&head=");
+    expect(putCalls).toHaveLength(0);
+    expect(replies).toEqual([]);
+    expect(records.get("acme/app#12")).toEqual(existingRecord);
+  });
+});
+
+describe("pre-action PR deconfliction and stacked bases", () => {
+  const setupPublish = async (args: {
+    readonly openPulls: unknown;
+    readonly openPullsPage2?: unknown;
+    readonly openPullFiles?: Record<number, unknown>;
+    readonly existingForHead?: unknown;
+    readonly filesError?: Error;
+    readonly trackedOpen?: Array<PullRequestRecord>;
+    readonly baseBranch?: string;
+    readonly assignmentBaseRef?: string;
+  }) => {
+    const artifacts = new FileArtifactStore(
+      await mkdtemp(join(tmpdir(), "kado-art-")),
+    );
+    const changesRef = await artifacts.put(
+      "changes/x.json",
+      Buffer.from(
+        JSON.stringify({
+          message: "feat: stack support",
+          baseSha: head,
+          headSha: "c".repeat(40),
+          branch: "kado/x",
+          files: [
+            { path: "src/shared.ts", mode: "100644", contentBase64: "eA==" },
+          ],
+        }),
+      ),
+    );
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const logs: Array<Record<string, unknown>> = [];
+    const app = {
+      request: async (
+        _id: number,
+        method: string,
+        path: string,
+        body?: unknown,
+      ) => {
+        calls.push({ method, path, body });
+        if (method === "GET" && path.includes("/pulls?state=all&head=")) {
+          return args.existingForHead ?? [];
+        }
+        if (method === "GET" && path.includes("/pulls?state=open")) {
+          const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
+          return page === 2 ? (args.openPullsPage2 ?? []) : args.openPulls;
+        }
+        const filesMatch = /\/pulls\/(\d+)\/files/.exec(path);
+        if (method === "GET" && filesMatch) {
+          if (args.filesError) throw args.filesError;
+          return args.openPullFiles?.[Number(filesMatch[1])] ?? [];
+        }
+        if (path.includes("/git/commits/")) return { tree: { sha: "t" } };
+        if (path.endsWith("/git/trees")) return { sha: "tree" };
+        if (path.endsWith("/git/commits") && method === "POST") {
+          return { sha: "f".repeat(40) };
+        }
+        if (path.endsWith("/git/refs") && method === "POST") return {};
+        if (path.endsWith("/pulls") && method === "POST") {
+          return {
+            number: 99,
+            html_url: "https://github.com/acme/app/pull/99",
+          };
+        }
+        throw new Error(`unexpected ${method} ${path}`);
+      },
+    } as unknown as GitHubApp;
+    const coordinator = {
+      listPullRequests: async () => args.trackedOpen ?? [],
+      getPullRequest: async () => undefined,
+      putPullRequest: async () => undefined,
+      setTaskReply: async () => undefined,
+    } as unknown as Coordinator;
+    const publisher = new GitHubPublisher(app, coordinator, artifacts, (line) =>
+      logs.push(line),
+    );
+    const context = publishContextOf({
+      kind: "github",
+      deliveryId: "d-pub",
+      context: {
+        installationId: 1,
+        owner: "acme",
+        repo: "app",
+        issueNumber: 55,
+        defaultBranch: "main",
+        ...(args.baseBranch ? { baseBranch: args.baseBranch } : {}),
+      },
+    });
+    const assignment = {
+      taskId: "tsk_1",
+      assignmentId: "asg_1",
+      title: "feat: stack support",
+      baseRef: args.assignmentBaseRef ?? "main",
+      state: "succeeded",
+    } as never;
+    const attempt = attemptWith({
+      changesRef,
+      result: { kind: "changes", summary: "Implemented stack support." },
+    });
+    return { publisher, context, assignment, attempt, calls, logs };
+  };
+
+  it("aborts duplicate open PR for the same task before creating refs or calling POST /pulls", async () => {
+    const { publisher, context, assignment, attempt, calls, logs } =
+      await setupPublish({
+        trackedOpen: [
+          {
+            repository: "acme/app",
+            number: 41,
+            taskId: "tsk_1",
+            installationId: 1,
+          },
+        ],
+        openPulls: [
+          {
+            number: 41,
+            html_url: "https://github.com/acme/app/pull/41",
+            head: { ref: "feat/earlier-attempt" },
+            base: { ref: "main" },
+          },
+        ],
+      });
+    await expect(
+      publisher.publish(context, assignment, attempt),
+    ).rejects.toThrow(CoordinatorError);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    expect(logs).toEqual([
+      expect.objectContaining({
+        msg: "kado.pr_collision_detected",
+        kind: "duplicate",
+        existingPullNumber: 41,
+      }),
+    ]);
+  });
+
+  it("paginates open PRs and catches closesIssue duplicates before POST /pulls", async () => {
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      number: 1000 + i,
+      html_url: `https://github.com/acme/app/pull/${1000 + i}`,
+      head: { ref: `feat/other-${i}` },
+      base: { ref: "main" },
+    }));
+    const { publisher, context, assignment, attempt, calls } =
+      await setupPublish({
+        openPulls: page1,
+        openPullsPage2: [
+          {
+            number: 42,
+            html_url: "https://github.com/acme/app/pull/42",
+            head: { ref: "feat/manual-fix" },
+            base: { ref: "main" },
+            body: "Closes #55.",
+          },
+        ],
+      });
+    await expect(
+      publisher.publish(context, assignment, attempt),
+    ).rejects.toThrow(CoordinatorError);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("detects overlapping files on open PRs before POST /pulls and surfaces them without clobbering sibling branches", async () => {
+    const { publisher, context, assignment, attempt, calls, logs } =
+      await setupPublish({
+        openPulls: [
+          {
+            number: 41,
+            html_url: "https://github.com/acme/app/pull/41",
+            head: { ref: "feat/sibling" },
+            base: { ref: "main" },
+          },
+        ],
+        openPullFiles: {
+          41: [{ filename: "src/shared.ts", status: "modified" }],
+        },
+      });
+    const pr = await publisher.publish(context, assignment, attempt);
+    expect(pr.number).toBe(99);
+    const openIdx = calls.findIndex((c) =>
+      c.path.includes("/pulls?state=open"),
+    );
+    const filesIdx = calls.findIndex((c) => c.path.includes("/pulls/41/files"));
+    const postIdx = calls.findIndex(
+      (c) => c.method === "POST" && c.path.endsWith("/pulls"),
+    );
+    expect(openIdx).toBeGreaterThan(-1);
+    expect(filesIdx).toBeGreaterThan(openIdx);
+    expect(postIdx).toBeGreaterThan(filesIdx);
+    expect(calls.some((c) => c.path.includes("feat/sibling"))).toBe(false);
+    const posted = calls[postIdx].body as { body: string };
+    expect(posted.body).toContain("PR #41");
+    expect(posted.body).toContain("`src/shared.ts`");
+    expect(logs).toEqual([
+      expect.objectContaining({
+        msg: "kado.pr_collision_detected",
+        kind: "file_overlap",
+      }),
+    ]);
+  });
+
+  it("preserves stacked PR base branches and resolves literal HEAD to defaultBranch", async () => {
+    const explicitStack = await setupPublish({
+      baseBranch: "stack/s2-3",
+      openPulls: [
+        {
+          number: 40,
+          html_url: "https://github.com/acme/app/pull/40",
+          head: { ref: "stack/s2-3" },
+          base: { ref: "main" },
+        },
+      ],
+      openPullFiles: {
+        40: [{ filename: "src/shared.ts", status: "modified" }],
+      },
+    });
+    await explicitStack.publisher.publish(
+      explicitStack.context,
+      explicitStack.assignment,
+      explicitStack.attempt,
+    );
+    const explicitPost = explicitStack.calls.find(
+      (c) => c.method === "POST" && c.path.endsWith("/pulls"),
+    );
+    expect(explicitPost?.body).toMatchObject({ base: "stack/s2-3" });
+    // Parent PR in stack is excluded from file-overlap checks.
+    expect(
+      explicitStack.calls.some((c) => c.path.includes("/pulls/40/files")),
+    ).toBe(false);
+
+    const assignmentStack = await setupPublish({
+      assignmentBaseRef: "stack/parent",
+      openPulls: [],
+    });
+    await assignmentStack.publisher.publish(
+      assignmentStack.context,
+      assignmentStack.assignment,
+      assignmentStack.attempt,
+    );
+    expect(
+      assignmentStack.calls.find(
+        (c) => c.method === "POST" && c.path.endsWith("/pulls"),
+      )?.body,
+    ).toMatchObject({ base: "stack/parent" });
+
+    const symbolicHead = await setupPublish({
+      assignmentBaseRef: "HEAD",
+      openPulls: [],
+    });
+    await symbolicHead.publisher.publish(
+      symbolicHead.context,
+      symbolicHead.assignment,
+      symbolicHead.attempt,
+    );
+    expect(
+      symbolicHead.calls.find(
+        (c) => c.method === "POST" && c.path.endsWith("/pulls"),
+      )?.body,
+    ).toMatchObject({ base: "main" });
+
+    const retryStacked = await setupPublish({
+      existingForHead: [
+        {
+          number: 44,
+          html_url: "https://github.com/acme/app/pull/44",
+          base: { ref: "stack/s2-3" },
+        },
+      ],
+      openPulls: [],
+    });
+    const retried = await retryStacked.publisher.publish(
+      retryStacked.context,
+      retryStacked.assignment,
+      retryStacked.attempt,
+    );
+    expect(retried.number).toBe(44);
+    expect(
+      retryStacked.calls.some(
+        (c) => c.method === "POST" || c.method === "PATCH",
+      ),
+    ).toBe(false);
+  });
+
+  it("fails closed on malformed open-PR payload and propagates 403 permission errors before POST /pulls", async () => {
+    const malformed = await setupPublish({
+      openPulls: { unexpected: true },
+    });
+    await expect(
+      malformed.publisher.publish(
+        malformed.context,
+        malformed.assignment,
+        malformed.attempt,
+      ),
+    ).rejects.toThrow(z.ZodError);
+    expect(malformed.calls.some((c) => c.method === "POST")).toBe(false);
+
+    const forbidden = await setupPublish({
+      openPulls: [
+        {
+          number: 41,
+          html_url: "https://github.com/acme/app/pull/41",
+          head: { ref: "feat/sibling" },
+          base: { ref: "main" },
+        },
+      ],
+      filesError: new GitHubError(
+        403,
+        "Resource not accessible by integration",
+      ),
+    });
+    await expect(
+      forbidden.publisher.publish(
+        forbidden.context,
+        forbidden.assignment,
+        forbidden.attempt,
+      ),
+    ).rejects.toThrow(GitHubError);
+    expect(forbidden.calls.some((c) => c.method === "POST")).toBe(false);
   });
 });

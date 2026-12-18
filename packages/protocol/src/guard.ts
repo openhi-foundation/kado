@@ -22,6 +22,8 @@ export const GuardDecision = z.object({
   reason: z.string().max(1_000),
   /** What a person can do about it, for a deny or a hold. */
   remedy: z.string().max(1_000).optional(),
+  /** Sanitized hostname that an egress refusal blocked, when known. */
+  host: z.string().max(255).optional(),
 });
 export type GuardDecision = z.infer<typeof GuardDecision>;
 
@@ -41,8 +43,6 @@ export type GuardDenial = z.infer<typeof GuardDenial>;
  * What the worker's guard needs from the coordinator about a run, sent
  * with the assignment: the related repositories (besides its own and its
  * workspace's), the Kado org's extra egress hosts, and a QA run's origins.
- * Older coordinators don't send it; the worker's guard then uses its base
- * allowlist only.
  */
 export const RunGuardInfo = z.object({
   related: z.array(z.string()).max(20).default([]),
@@ -58,7 +58,7 @@ export type RunGuardInfo = z.infer<typeof RunGuardInfo>;
  */
 export const GuardReviewRequest = z.object({
   attemptId: z.string().min(1).max(128),
-  generation: z.number().int().positive(),
+  generation: z.int().positive(),
   tool: z.string().min(1).max(100),
   /** The tool's input, shortened; the rules already ran over all of it. */
   input: z.string().max(16_000),
@@ -172,6 +172,46 @@ export const hostOf = (value: string): string | undefined => {
   }
 };
 
+/**
+ * Reduce a raw URL, `user:pass@host:port/path?q=1`, or bare host token to a
+ * lowercase hostname only (no credentials, path, query, fragment, or port).
+ * Rejects control characters, backticks, single-label words, and shorthand
+ * IPv4 integers (e.g. `403` -> `0.0.1.147`). Idempotent on bare IPv6 literals
+ * (including trailing `::`).
+ */
+export const sanitizeEgressHost = (raw: string): string | undefined => {
+  if (/[\r\n\t\0]/.test(raw)) return undefined;
+  const unwrapped = raw
+    .trim()
+    .replace(/^[<("'`]+/, "")
+    .replace(/[>)"'`,;]+$/, "");
+  if (!unwrapped || /\s/.test(unwrapped)) return undefined;
+  const isBareIpv6 = /^[0-9a-f:]+$/i.test(unwrapped) && unwrapped.includes(":");
+  const trimmed = isBareIpv6 ? unwrapped : unwrapped.replace(/[.:]+$/, "");
+  if (!trimmed) return undefined;
+  const candidate = isBareIpv6 ? `[${trimmed}]` : trimmed;
+  const host = hostOf(candidate)?.replace(/\.$/, "");
+  if (!host) return undefined;
+  // Valid IPv6 literal (already normalized by URL).
+  if (host.includes(":") && /^[0-9a-f:]+$/i.test(host)) return host;
+  // Explicit 4-octet IPv4: reject WHATWG shorthand like "403" or "1.2".
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    const authority = candidate
+      .replace(/^[a-z][\w+.-]*:\/\//i, "")
+      .split(/[/?#]/)[0]
+      .replace(/^[^@]*@/, "")
+      .replace(/:\d+$/, "");
+    return /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(authority)
+      ? host
+      : undefined;
+  }
+  // DNS hostname: strictly LDH labels with an alphabetic or punycode TLD.
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)*\.([a-z]{2,}|xn--[a-z0-9-]+)$/.test(host)) {
+    return host;
+  }
+  return undefined;
+};
+
 /** Whether `host` is on `list`, with `*.` and `.*` patterns. */
 export const hostAllowed = (
   host: string,
@@ -193,7 +233,7 @@ export const hostPatternRegex = (pattern: string): string =>
   `^${pattern
     .toLowerCase()
     .split("*")
-    .map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+    .map((p) => p.replaceAll(/[.+?^${}()|[\]\\]/g, "\\$&"))
     .join("[a-z0-9.-]+")}$`;
 
 /**

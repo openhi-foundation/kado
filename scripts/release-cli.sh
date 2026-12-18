@@ -1,10 +1,12 @@
 #!/bin/sh
 # Build the self-contained `kado` binaries for one release, their SHA-256s, and the install.sh that names them.
 #   scripts/release-cli.sh <version> [platform ...]
-# Platforms: darwin-arm64 darwin-x64 linux-x64 linux-arm64 (all four unless named). Writes dist/cli/<version>/:
+# Platforms: darwin-arm64 darwin-x64 linux-x64 linux-arm64 windows-x64 (all unless named). Writes dist/cli/<version>/:
 #   kado-<version>-<platform>.gz   each binary, gzipped (what install.sh downloads)
 #   SHA256SUMS                     "<sha256>  <file>" per binary
 #   install.sh                     rendered for this release (packages/cli/release/render.sh)
+#   kado-<version>-windows-x64.exe  raw binary for both PowerShell and WinGet
+#   install.ps1 and winget/*.yaml   rendered when Windows is included
 # It uploads nothing: scripts/publish-cli.sh does, from the release-cli workflow. Run `bun install` first; it
 # compiles the workspace packages the CLI imports, then bundles packages/cli/src/main.ts with bun build --compile,
 # cross-compiling for each target. The darwin binaries are signed ad hoc (codesign), so build them on macOS.
@@ -17,7 +19,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/dist/cli/$VERSION"
 [ ! -e "$OUT" ] || { echo "REFUSING: $OUT exists; remove it or use another version" >&2; exit 2; }
 DEFINES="--define KADO_BUILD_VERSION=\"$VERSION\""
-PLATFORMS="${*:-darwin-arm64 darwin-x64 linux-x64 linux-arm64}"
+PLATFORMS="${*:-darwin-arm64 darwin-x64 linux-x64 linux-arm64 windows-x64}"
 if command -v shasum >/dev/null 2>&1; then
   sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
 else
@@ -25,7 +27,7 @@ else
 fi
 
 # The packages the CLI imports resolve to their compiled lib/.
-for p in protocol agents coordinator worker; do
+for p in protocol agents product coordinator worker; do
   (cd "$ROOT/packages/$p" && bun x tsc --build)
 done
 
@@ -33,10 +35,11 @@ mkdir -p "$OUT"
 : > "$OUT/SHA256SUMS"
 for platform in $PLATFORMS; do
   case "$platform" in
-    darwin-arm64|darwin-x64|linux-x64|linux-arm64) ;;
+    darwin-arm64|darwin-x64|linux-x64|linux-arm64|windows-x64) ;;
     *) echo "REFUSING: unknown platform $platform" >&2; exit 2 ;;
   esac
   bin="$OUT/kado-$VERSION-$platform"
+  if [ "$platform" = windows-x64 ]; then bin="$bin.exe"; fi
   echo "== kado $VERSION for $platform"
   (cd "$ROOT/packages/cli" && bun build --compile --minify --sourcemap=none \
     --target="bun-$platform" $DEFINES \
@@ -50,10 +53,13 @@ for platform in $PLATFORMS; do
       codesign --verify -v "$bin"
       ;;
   esac
-  gzip -9n "$bin"
-  printf '%s  %s\n' "$(sha256 "$bin.gz")" "kado-$VERSION-$platform.gz" >> "$OUT/SHA256SUMS"
+  if [ "$platform" != windows-x64 ]; then
+    gzip -9n "$bin"
+    bin="$bin.gz"
+  fi
+  printf '%s  %s\n' "$(sha256 "$bin")" "${bin##*/}" >> "$OUT/SHA256SUMS"
 done
-sh "$ROOT/packages/cli/release/render.sh" "$VERSION" "$OUT/SHA256SUMS" > "$OUT/install.sh"
+sh "$ROOT/packages/cli/release/render.sh" "$VERSION" "$OUT/SHA256SUMS" "$OUT" > "$OUT/install.sh"
 echo "built:"
 cat "$OUT/SHA256SUMS"
 echo "and $OUT/install.sh"

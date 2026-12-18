@@ -1,3 +1,41 @@
+interface Fence {
+  readonly char: string;
+  readonly length: number;
+}
+
+const fenceOpener = (line: string): Fence | undefined => {
+  const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!match) return undefined;
+  const [, marker, info] = match;
+  if (marker.startsWith("`") && info.includes("`")) return undefined;
+  return { char: marker[0], length: marker.length };
+};
+
+const closesFence = (line: string, fence: Fence): boolean => {
+  const match = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+  if (!match) return false;
+  return match[1][0] === fence.char && match[1].length >= fence.length;
+};
+
+/**
+ * Returns a parallel boolean array marking which lines are outside fenced
+ * code blocks opened/closed by ``` or ~~~ (matching the opening fence char
+ * and length >= opening length, allowing up to 3 leading spaces).
+ */
+export const outsideCodeFences = (
+  lines: ReadonlyArray<string>,
+): ReadonlyArray<boolean> => {
+  let fence: Fence | undefined;
+  return lines.map((line) => {
+    if (fence) {
+      if (closesFence(line, fence)) fence = undefined;
+      return false;
+    }
+    fence = fenceOpener(line);
+    return fence === undefined;
+  });
+};
+
 /**
  * The plan a run ended with for a person to approve: everything from its
  * last `Plan for approval:` line to the end, which may run to many
@@ -5,7 +43,9 @@
  */
 export const planOf = (text: string): string | undefined => {
   const lines = text.trimEnd().split("\n");
+  const outside = outsideCodeFences(lines);
   for (let i = lines.length - 1; i >= 0; i--) {
+    if (!outside[i]) continue;
     const match = /^\s*#*\s*\**Plan for approval\**\s*:?\**\s*(.*?)\s*$/i.exec(
       lines[i],
     );
@@ -26,7 +66,9 @@ export const questionOf = (text: string): string | undefined => {
   const plan = planOf(text);
   if (plan) return plan;
   const lines = text.trimEnd().split("\n");
+  const outside = outsideCodeFences(lines);
   for (let i = lines.length - 1; i >= 0; i--) {
+    if (!outside[i]) continue;
     const match = /^\s*\**Questions?\**\s*:\s*\**\s*(.*?)\s*$/i.exec(lines[i]);
     if (!match) continue;
     const rest: Array<string> = [];

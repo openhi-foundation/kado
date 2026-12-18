@@ -1,13 +1,23 @@
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  BoardSettings,
+  deliveryCards,
+  deliveryPolicy,
+  resolveWorkflow,
+  type DeliveryPolicy,
+} from "@kado/protocol";
+import { PutCommand } from "@aws-sdk/lib-dynamodb";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { z } from "zod";
 import {
   Coordinator,
   createDocumentClient,
   createTable,
   evaluate,
   FileArtifactStore,
+  GitHubError,
   GitHubPullRequests,
   LOCAL_AWS_CONFIG,
   resultsOf,
@@ -89,7 +99,27 @@ describe("validation phases", () => {
 });
 
 describe("reconcile", () => {
-  const setup = async () => {
+  /** The pinned built-in workflow's policy, with a few rules changed. */
+  const pinned = (
+    over: Partial<DeliveryPolicy> = {},
+    flags: { baseUpdates?: "failure" | "behind" | "never" } = {},
+  ) => {
+    const board = BoardSettings.parse({
+      columns: { working: "Doing", review: "Review", testing: "Testing" },
+    });
+    const r = resolveWorkflow({ board, flags });
+    if ("refused" in r) throw new Error(r.refused);
+    return {
+      name: r.workflow.name,
+      version: r.workflow.version,
+      policy: {
+        ...deliveryPolicy(r.workflow, deliveryCards(r.columns, board.columns)),
+        ...over,
+      },
+    };
+  };
+
+  const setup = async (workflow = pinned({}, { baseUpdates: "failure" })) => {
     const tableName = `kado-pulls-${++tableCount}`;
     await createTable(dynamo.endpoint, tableName);
     const coordinator = new Coordinator({
@@ -115,6 +145,9 @@ describe("reconcile", () => {
       comment: "<!-- kado:status -->\nOpened draft PR #5.\n\n> Did it.",
       failPatch: false,
       readied: 0,
+      /** Mutation errors and how many upcoming calls leave the PR a draft. */
+      readyError: undefined as Error | undefined,
+      readyIgnores: 0,
       patches: 0,
       /** Other PRs of the task, as REST reports them. */
       restState: "open",
@@ -130,6 +163,15 @@ describe("reconcile", () => {
       commentPaths: [] as Array<string>,
       /** The PR's description. */
       prBody: "",
+      reviewDecision: null as string | null,
+      reviewRequests: [] as Array<{ path: string; body: unknown }>,
+      failReviewRequest: false,
+      reviewError: undefined as Error | undefined,
+      baseRefName: "main",
+      rawPullState: undefined as unknown,
+      onPullStateRead: undefined as (() => void) | undefined,
+      branchesRequested: [] as Array<string>,
+      comparesRequested: [] as Array<string>,
     };
     const app = {
       botLogin: "kado[bot]",
@@ -143,9 +185,13 @@ describe("reconcile", () => {
         }
         if (query.includes("markPullRequestReadyForReview")) {
           github.readied++;
-          github.isDraft = false;
+          if (github.readyError) throw github.readyError;
+          if (github.readyIgnores > 0) github.readyIgnores--;
+          else github.isDraft = false;
           return {};
         }
+        github.onPullStateRead?.();
+        if (github.rawPullState !== undefined) return github.rawPullState;
         return {
           repository: {
             pullRequest: {
@@ -153,11 +199,12 @@ describe("reconcile", () => {
               isDraft: github.isDraft,
               state: github.state,
               headRefOid: github.sha,
-              baseRefName: "main",
+              baseRefName: github.baseRefName,
               // Stale on purpose: the base branch has moved since.
               baseRefOid: "0".repeat(40),
               baseRef: { target: { oid: "d".repeat(40) } },
               mergeable: github.mergeable,
+              reviewDecision: github.reviewDecision,
               commits: {
                 nodes: [
                   {
@@ -178,21 +225,27 @@ describe("reconcile", () => {
         _id: number,
         method: string,
         path: string,
-        body?: { body: string },
+        body?: unknown,
       ) => {
         if (method === "GET" && /\/pulls\/\d+$/.test(path)) {
           return { state: github.restState, body: github.prBody };
         }
         if (method === "PATCH" && /\/pulls\/\d+$/.test(path)) {
-          github.prBody = body!.body;
+          github.prBody = (body as { body: string }).body;
           return {};
         }
-        if (method === "GET" && path.endsWith("/branches/main")) {
+        if (method === "GET" && path.includes("/branches/")) {
+          github.branchesRequested.push(path);
           return { commit: { sha: "d".repeat(40) } };
         }
         if (method === "GET" && path.includes("/compare/")) {
+          github.comparesRequested.push(path);
+          const baseAsHead = path.endsWith(
+            `...${encodeURIComponent(github.baseRefName)}`,
+          );
           return {
-            behind_by: github.behind,
+            ahead_by: baseAsHead ? github.behind : 0,
+            behind_by: baseAsHead ? 0 : github.behind,
             files: github.baseFiles.map((filename) => ({ filename })),
           };
         }
@@ -201,10 +254,30 @@ describe("reconcile", () => {
           return {};
         }
         if (path.includes("/issues/comments/")) github.commentPaths.push(path);
+        if (method === "GET" && /\/pulls\/\d+\/reviews\b/.test(path)) {
+          if (github.reviewError) throw github.reviewError;
+          if (github.failReviewRequest) {
+            throw new Error("review lookup failed");
+          }
+          return [];
+        }
+        if (
+          method === "GET" &&
+          /\/collaborators\/[^/]+\/permission$/.test(path)
+        ) {
+          return { permission: "write" };
+        }
+        if (
+          method === "POST" &&
+          /\/pulls\/\d+\/requested_reviewers$/.test(path)
+        ) {
+          github.reviewRequests.push({ path, body });
+          return {};
+        }
         if (method === "GET") return { body: github.comment };
         if (github.failPatch) throw new Error("PATCH failed");
         github.patches++;
-        github.comment = body!.body;
+        github.comment = (body as { body: string }).body;
         return {};
       },
     } as unknown as GitHubApp;
@@ -232,13 +305,14 @@ describe("reconcile", () => {
           issueNumber: 3,
           issueNodeId: "I_a",
           defaultBranch: "main",
-          checks: JSON.stringify({ draft: ["build"], ready: ["browser"] }),
         },
+        checks: { draft: ["build"], ready: ["browser"] },
       },
       title: "Fix it",
       instructions: "x",
       repository: "acme/app",
       baseRef: "main",
+      workflow,
     });
     await coordinator.setTaskReply(task.taskId, "statusCommentId", "77");
     const record = {
@@ -279,6 +353,174 @@ describe("reconcile", () => {
     expect(await coordinator.getPullRequest("acme/app", 5)).toMatchObject({
       applied: { phase: "validated", sha: github.sha },
     });
+  });
+
+  it("logs and surfaces a ready-for-review error instead of reporting the PR out of draft", async () => {
+    const { pulls, github, coordinator, record } = await setup();
+    github.contexts = [run("build", "SUCCESS"), run("browser", "SKIPPED")];
+    const detail = "d".repeat(260);
+    github.readyError = new Error(
+      `Request failed due to following response errors:
+ - ${detail}`,
+    );
+    const logged: Array<string> = [];
+    const log = console.log;
+    console.log = (line: string) => void logged.push(String(line));
+    let phase: string | undefined;
+    try {
+      phase = await pulls.reconcile(record);
+    } finally {
+      console.log = log;
+    }
+    expect(phase).toBe("draft_checks");
+    // The first call threw, so it was retried once before reporting.
+    expect(github.readied).toBe(2);
+    expect(github.isDraft).toBe(true);
+    expect(github.comment).not.toContain("out of draft");
+    expect(github.comment).toContain("still a draft");
+    expect(github.comment).toContain(
+      "The ready-for-review call failed: Request failed due to following response errors:",
+    );
+    expect(github.comment).not.toContain(detail);
+    expect(github.comment).not.toContain("\n -");
+    expect(logged.join("\n")).toContain("kado.pull_ready_failed");
+    expect(logged.join("\n")).toContain('"retried":true');
+    // The complete GraphQL error stays in the log.
+    expect(logged.join("\n")).toContain(detail);
+    expect(
+      (await coordinator.getPullRequest("acme/app", 5))?.readyFailure,
+    ).toMatchObject({ sha: github.sha, attempts: 2 });
+  });
+
+  it("retries once when the ready mutation leaves the PR a draft on re-read", async () => {
+    const { pulls, github, coordinator, record } = await setup();
+    github.contexts = [run("build", "SUCCESS"), run("browser", "SKIPPED")];
+    // The mutation is accepted, but GitHub still says draft on both reads.
+    github.readyIgnores = 2;
+    expect(await pulls.reconcile(record)).toBe("draft_checks");
+    expect(github.readied).toBe(2);
+    expect(github.isDraft).toBe(true);
+    expect(github.comment).not.toContain("out of draft");
+    expect(github.comment).toContain("still a draft");
+    expect(github.comment).toContain("after two attempts");
+    expect(
+      (await coordinator.getPullRequest("acme/app", 5))?.applied,
+    ).toMatchObject({ phase: "draft_checks" });
+  });
+
+  it("does not repeat the ready mutation on later reconciles for the same head", async () => {
+    const { pulls, github, coordinator, record } = await setup();
+    github.contexts = [run("build", "SUCCESS"), run("browser", "SKIPPED")];
+    github.readyIgnores = 2;
+    expect(await pulls.reconcile(record)).toBe("draft_checks");
+    expect(github.readied).toBe(2);
+    const stored = (await coordinator.getPullRequest("acme/app", 5))!;
+    expect(stored.readyFailure).toMatchObject({
+      sha: github.sha,
+      attempts: 2,
+    });
+
+    // A later reconcile of the same head keeps the status honest without
+    // sending the same two mutations again.
+    expect(await pulls.reconcile(stored)).toBe("draft_checks");
+    expect(github.readied).toBe(2);
+    expect(github.comment).toContain("still a draft");
+
+    // A new head is a fresh chance to leave draft.
+    github.sha = "b".repeat(40);
+    github.readyIgnores = 2;
+    const afterPush = (await coordinator.getPullRequest("acme/app", 5))!;
+    expect(await pulls.reconcile(afterPush)).toBe("draft_checks");
+    expect(github.readied).toBe(4);
+  });
+
+  it("retries a stuck draft when a person triggers the reconcile", async () => {
+    const { pulls, github, coordinator, record } = await setup();
+    github.contexts = [run("build", "SUCCESS"), run("browser", "SKIPPED")];
+    github.readyIgnores = 2;
+    expect(await pulls.reconcile(record)).toBe("draft_checks");
+    expect(github.readied).toBe(2);
+
+    github.readyIgnores = 2;
+    const stored = (await coordinator.getPullRequest("acme/app", 5))!;
+    expect(await pulls.reconcile(stored, { manual: true })).toBe(
+      "draft_checks",
+    );
+    expect(github.readied).toBe(4);
+  });
+
+  it("reports out of draft when the re-read after a retry shows it left draft", async () => {
+    const { pulls, github, coordinator, record } = await setup();
+    github.contexts = [run("build", "SUCCESS"), run("browser", "SKIPPED")];
+    // The first call is accepted without taking effect; the retry does.
+    github.readyIgnores = 1;
+    expect(await pulls.reconcile(record)).toBe("ready_checks");
+    expect(github.readied).toBe(2);
+    expect(github.isDraft).toBe(false);
+    expect(github.comment).toContain("out of draft");
+    expect(
+      (await coordinator.getPullRequest("acme/app", 5))?.readyFailure,
+    ).toBeUndefined();
+  });
+
+  it("updates an already-ready PR's status even when its head moves between reads", async () => {
+    const { pulls, github, coordinator, moves } = await setup(
+      pinned({ leadReview: false }, { baseUpdates: "failure" }),
+    );
+    // Reviewers were already asked, so this reconcile has no action that
+    // needs a live pre-check. It must not read the PR a second time and
+    // abandon the status, card, and applied updates on a moved head.
+    await coordinator.updatePullRequest("acme/app", 5, {
+      reviewRequested: {
+        at: "2026-10-27T16:00:00.000Z",
+        logins: ["alice"],
+      },
+    });
+    github.isDraft = false;
+    github.contexts = [run("build", "SUCCESS"), run("browser", "SKIPPED")];
+    let reads = 0;
+    github.onPullStateRead = () => {
+      reads++;
+      if (reads === 2) github.sha = "b".repeat(40);
+    };
+    const stored = (await coordinator.getPullRequest("acme/app", 5))!;
+    expect(await pulls.reconcile(stored)).toBe("ready_checks");
+    expect(reads).toBe(1);
+    expect(github.readied).toBe(0);
+    expect(github.comment).toContain("is out of draft");
+    expect(github.comment).toContain("waiting for `browser`");
+    expect(moves).toEqual(["review"]);
+    expect(
+      (await coordinator.getPullRequest("acme/app", 5))?.applied,
+    ).toMatchObject({ phase: "ready_checks", sha: "a".repeat(40) });
+  });
+
+  it("reports an already-ready validated PR as ready for review", async () => {
+    const { pulls, github, record } = await setup();
+    github.isDraft = false;
+    github.contexts = [
+      run("build", "SUCCESS"),
+      run("browser", "SUCCESS", "t2"),
+    ];
+    expect(await pulls.reconcile(record)).toBe("validated");
+    expect(github.readied).toBe(0);
+    expect(github.comment).toContain("is validated");
+    expect(github.comment).toContain("Ready for review.");
+    expect(github.comment).not.toContain("still a draft");
+  });
+
+  it("does not wait on preview checks while GitHub still reports a draft", async () => {
+    const { pulls, github, record } = await setup();
+    github.contexts = [run("build", "SUCCESS"), run("browser", "SKIPPED")];
+    // Changes requested means Kado doesn't try to mark it ready. The status
+    // must still reflect GitHub rather than the phase's intent.
+    github.reviewDecision = "CHANGES_REQUESTED";
+    await pulls.reconcile(record);
+    expect(github.readied).toBe(0);
+    expect(github.isDraft).toBe(true);
+    expect(github.comment).not.toContain("out of draft");
+    expect(github.comment).toContain("still a draft");
+    expect(github.comment).not.toContain("waiting for `browser`");
   });
 
   it("updates the status comment on the task's issue when the PR is in another repository", async () => {
@@ -356,12 +598,65 @@ describe("reconcile", () => {
       ).toBeUndefined();
     });
 
+    it("drops the hold when the workflow doesn't hold unverified PRs", async () => {
+      const s = await setup(
+        pinned({ holdUnverified: false }, { baseUpdates: "failure" }),
+      );
+      await s.coordinator.updatePullRequest("acme/app", 5, {
+        unverified: ["coordinator specs"],
+      });
+      const record = (await s.coordinator.getPullRequest("acme/app", 5))!;
+      s.github.contexts = [run("build", null)];
+      await s.pulls.reconcile(record);
+      expect(s.github.comment).not.toContain("hasn't run, so I haven't");
+      expect(
+        (await s.coordinator.getPullRequest("acme/app", 5))?.unverified,
+      ).toBeUndefined();
+    });
+
+    it("waits on the Reviewer for a Jr Engineer's PR, unless the workflow has no junior gate", async () => {
+      const junior = { review: undefined } as never;
+      const ready = [run("build", "SUCCESS"), run("browser", "SKIPPED")];
+      const gated = await setup(
+        pinned({ juniorGate: true }, { baseUpdates: "failure" }),
+      );
+      await gated.coordinator.updatePullRequest("acme/app", 5, { junior });
+      gated.github.contexts = ready;
+      await gated.pulls
+        .reconcile((await gated.coordinator.getPullRequest("acme/app", 5))!)
+        .catch(() => undefined);
+      expect(gated.github.comment).not.toContain("is validated");
+      expect(gated.github.readied).toBe(0);
+
+      const open = await setup(
+        pinned({ juniorGate: false }, { baseUpdates: "failure" }),
+      );
+      await open.coordinator.updatePullRequest("acme/app", 5, { junior });
+      open.github.contexts = ready;
+      await open.pulls.reconcile(
+        (await open.coordinator.getPullRequest("acme/app", 5))!,
+      );
+      expect(open.github.isDraft).toBe(false);
+    });
+
     it("goes to Stuck, not Working, when its CI fails", async () => {
       const { pulls, github, moves, record } = await hold();
       github.contexts = [run("build", "FAILURE")];
       expect(await pulls.reconcile(record)).toBe("failed");
       expect(moves.at(-1)).toBe("stuck");
     });
+  });
+
+  it("moves no card where the workflow's map has no column for the phase", async () => {
+    const { pulls, github, moves, record } = await setup(
+      pinned({ cards: { working: "2" } }),
+    );
+    github.contexts = [run("build", "SUCCESS"), run("browser", "SKIPPED")];
+    await pulls.reconcile(record);
+    expect(moves).not.toContain("review");
+    github.contexts = [run("build", "FAILURE")];
+    await pulls.reconcile(record);
+    expect(moves).not.toContain("stuck");
   });
 
   it("notices a failure after the PR is ready, and a new commit starts over", async () => {
@@ -457,11 +752,10 @@ describe("reconcile", () => {
     expect(github.updates).toEqual([]);
   });
 
-  it("merges the base in for being behind when the repository sets baseUpdates to behind", async () => {
-    const { pulls, coordinator, github, record } = await setup();
-    await coordinator.putRepository("acme/app", {
-      baseUpdates: "behind",
-    } as never);
+  it("merges the base in for being behind when the workflow's update-base step says behind", async () => {
+    const { pulls, github, record } = await setup(
+      pinned({}, { baseUpdates: "behind" }),
+    );
     github.behind = 2;
     await pulls.reconcile(record);
     expect(github.updates).toHaveLength(1);
@@ -471,11 +765,19 @@ describe("reconcile", () => {
     expect(github.updates).toEqual([]);
   });
 
-  it("leaves a base-caused failure alone when baseUpdates is never", async () => {
-    const { pulls, coordinator, github, record } = await setup();
-    await coordinator.putRepository("acme/app", {
-      baseUpdates: "never",
-    } as never);
+  it("keeps a draft PR that is behind its base a draft, with the Lead off and baseUpdates behind (#294)", async () => {
+    const { pulls, github, record } = await setup(
+      pinned({ leadReview: false }, { baseUpdates: "behind" }),
+    );
+    github.behind = 2;
+    github.contexts = [run("build", "SUCCESS"), run("browser", "SKIPPED")];
+    await pulls.reconcile(record);
+    expect(github.isDraft).toBe(true);
+    expect(github.readied).toBe(0);
+  });
+
+  it("leaves a base-caused failure alone when the workflow has no update-base step", async () => {
+    const { pulls, github, record } = await setup(pinned({}, {}));
     github.behind = 2;
     github.baseFiles = ["src/shared/config.ts"];
     github.jobLog = "Error: cannot find src/shared/config.ts";
@@ -496,6 +798,85 @@ describe("reconcile", () => {
     expect(await pulls.reconcile(record)).toBeUndefined();
     expect(await coordinator.listPullRequests()).toEqual([]);
     expect(moves).toEqual([]);
+  });
+
+  it("reads only open PRs when reconciling stale ones, never the done ones", async () => {
+    const { pulls, coordinator, record } = await setup();
+    // Merged long ago: still a row, but out of the open-PR index.
+    await coordinator.putPullRequest({
+      repository: "acme/old",
+      number: 1,
+      taskId: record.taskId,
+      installationId: 1,
+      done: true,
+    });
+    await coordinator.putPullRequest({
+      repository: "acme/older",
+      number: 2,
+      taskId: record.taskId,
+      installationId: 1,
+    });
+    await coordinator.updatePullRequest("acme/older", 2, { done: true });
+    expect(
+      (await coordinator.listPullRequests()).map((p) => p.repository),
+    ).toEqual(["acme/app"]);
+    expect(await pulls.reconcileStale(0)).toBe(1);
+  });
+
+  it("once the backfill is recorded, reconcile and merged never scan", async () => {
+    const { pulls, coordinator } = await setup();
+    await coordinator.listPullRequests(); // records the backfill marker
+    const client = (coordinator as any).client;
+    const send = client.send.bind(client);
+    const scans: Array<string> = [];
+    client.send = (command: any) => {
+      if (command.constructor.name === "ScanCommand") scans.push("scan");
+      return send(command);
+    };
+    try {
+      // A fresh coordinator-level cache miss still only reads the marker.
+      (coordinator as any).ctx.openIndexBackfilled.current = undefined;
+      await pulls.reconcileStale(0);
+      (coordinator as any).ctx.openIndexBackfilled.current = undefined;
+      await coordinator.listPullRequests();
+    } finally {
+      client.send = send;
+    }
+    expect(scans).toEqual([]);
+  });
+
+  it("backfills legacy open PR rows once, and a reopened PR rejoins the index", async () => {
+    const { coordinator, record } = await setup();
+    const client = (coordinator as any).client;
+    const TableName = (coordinator as any).tableName;
+    const legacy = (repository: string, number: number, done?: boolean) =>
+      client.send(
+        new PutCommand({
+          TableName,
+          Item: {
+            pk: `PR#${repository}#${number}`,
+            sk: "PR",
+            type: "pull_request",
+            repository,
+            number,
+            taskId: record.taskId,
+            installationId: 1,
+            ...(done ? { done } : {}),
+          },
+        }),
+      );
+    await legacy("acme/legacy", 7);
+    await legacy("acme/legacydone", 8, true);
+    const open = async () =>
+      (await coordinator.listPullRequests()).map((p) => p.repository).sort();
+    expect(await coordinator.backfillOpenPullIndex()).toBe(1);
+    expect(await coordinator.backfillOpenPullIndex()).toBe(0);
+    expect(await open()).toEqual(["acme/app", "acme/legacy"]);
+
+    await coordinator.updatePullRequest("acme/legacy", 7, { done: true });
+    expect(await open()).toEqual(["acme/app"]);
+    await coordinator.updatePullRequest("acme/legacy", 7, { done: false });
+    expect(await open()).toEqual(["acme/app", "acme/legacy"]);
   });
 
   it("moves a merged PR's card to testing, once the task's last PR merges", async () => {
@@ -533,9 +914,57 @@ describe("reconcile", () => {
     await Promise.all([pulls.reconcile(record), pulls.reconcile(sibling)]);
     expect(moves).toEqual(["testing", "testing"]);
   });
+  it("keeps a PR in draft and requests no reviewers when changes are requested", async () => {
+    const { pulls, github, coordinator, record } = await setup();
+    await coordinator.putPullRequest({
+      ...record,
+      reviewers: [{ login: "alice", why: "owns this module" }],
+    });
+    github.contexts = [run("build", "SUCCESS"), run("browser", "SUCCESS")];
+    github.reviewDecision = "CHANGES_REQUESTED";
+
+    await pulls.reconcile((await coordinator.getPullRequest("acme/app", 5))!);
+    expect(github.isDraft).toBe(true);
+    expect(github.readied).toBe(0);
+    expect(github.reviewRequests).toEqual([]);
+    expect(
+      (await coordinator.getPullRequest("acme/app", 5))?.reviewRequested,
+    ).toBeUndefined();
+
+    // Even if the PR is already out of draft, CHANGES_REQUESTED still blocks requesting reviewers.
+    github.isDraft = false;
+    await pulls.reconcile((await coordinator.getPullRequest("acme/app", 5))!);
+    expect(github.reviewRequests).toEqual([]);
+    expect(
+      (await coordinator.getPullRequest("acme/app", 5))?.reviewRequested,
+    ).toBeUndefined();
+
+    // Clearing the change request unblocks both transitions on the next reconcile.
+    github.isDraft = true;
+    github.reviewDecision = null;
+    await pulls.reconcile((await coordinator.getPullRequest("acme/app", 5))!);
+    expect(github.isDraft).toBe(false);
+    expect(github.readied).toBe(1);
+    expect(github.reviewRequests).toEqual([
+      {
+        path: "/repos/acme/app/pulls/5/requested_reviewers",
+        body: { reviewers: ["alice"] },
+      },
+    ]);
+    expect(
+      (await coordinator.getPullRequest("acme/app", 5))?.reviewRequested,
+    ).toEqual({
+      at: "2026-10-27T16:00:00.000Z",
+      logins: ["alice"],
+    });
+  });
+
   describe("the Lead reads a PR before a person is asked", () => {
-    const withLead = async (results: Array<LeadPullResult>) => {
-      const s = await setup();
+    const withLead = async (
+      results: Array<LeadPullResult>,
+      workflow?: ReturnType<typeof pinned>,
+    ) => {
+      const s = await setup(workflow);
       const reads: Array<string> = [];
       const notes: Array<string> = [];
       s.pulls.withLead({
@@ -564,6 +993,26 @@ describe("reconcile", () => {
       run("build", "SUCCESS"),
       run("browser", "SUCCESS", "t2"),
     ];
+
+    it("asks for reviewers before the full suite when the workflow doesn't wait on ready_checks", async () => {
+      const { pulls, github, stored } = await withLead(
+        [{ state: "ready", note: "Checked the diff." }],
+        pinned({ waitReadyChecks: false }, { baseUpdates: "failure" }),
+      );
+      github.contexts = draftChecksPassed;
+      github.failReviewRequest = true;
+      const logged: Array<string> = [];
+      const log = console.log;
+      console.log = (line: string) => void logged.push(String(line));
+      try {
+        await pulls.reconcile(await stored());
+      } finally {
+        console.log = log;
+      }
+      expect(github.isDraft).toBe(false);
+      // The reviewer request is attempted (this fake can't complete it).
+      expect(logged.join("\n")).toContain("kado.review_request_failed");
+    });
 
     it("keeps a draft a draft and sends findings back to the worker, once per commit", async () => {
       const { pulls, github, coordinator, reads, stored } = await withLead([
@@ -708,6 +1157,30 @@ describe("reconcile", () => {
       expect(notes[0]).toContain("my share of the budget");
     });
 
+    it("holds the PR when the workflow's budget-skip fallback is hold", async () => {
+      const { pulls, github, notes, reads, stored } = await withLead(
+        [
+          {
+            state: "skipped",
+            why: "budget",
+            note: "I didn't read this PR: I'm at my share of the budget.",
+          },
+          { state: "ready", note: "Looks fine." },
+        ],
+        pinned({ leadBudgetSkip: "hold" }, { baseUpdates: "failure" }),
+      );
+      github.contexts = draftChecksPassed;
+      await pulls.reconcile(await stored());
+      expect(github.isDraft).toBe(true);
+      expect(github.readied).toBe(0);
+      expect(notes).toEqual([]);
+      expect((await stored()).lead).toBeUndefined();
+      // The budget allows it on the next event: the Lead reads it then.
+      await pulls.reconcile(await stored());
+      expect(reads).toHaveLength(2);
+      expect((await stored()).lead?.state).toBe("ready");
+    });
+
     it("posts one note per commit when events arrive together after a skipped read", async () => {
       const { pulls, github, notes, stored } = await withLead([
         {
@@ -791,6 +1264,169 @@ describe("reconcile", () => {
       await pulls.reconcile(await stored());
       expect(reads).toHaveLength(0);
       expect(github.isDraft).toBe(true);
+    });
+
+    it("aborts Lead verdict, ready mutation, and reviewer requests when headRefOid moves during readPull", async () => {
+      const s = await withLead([
+        { state: "findings", findings: ["Stale bug."], note: "n" },
+      ]);
+      await s.coordinator.putPullRequest({
+        ...(await s.stored()),
+        reviewers: [{ login: "alice", why: "owns module" }],
+      });
+      s.github.contexts = allPassed;
+      const originalReadPull = s.pulls["lead"]!.readPull;
+      s.pulls["lead"]!.readPull = async (args) => {
+        const res = await originalReadPull(args);
+        s.github.sha = "b".repeat(40);
+        return res;
+      };
+      expect(await s.pulls.reconcile(await s.stored())).toBeUndefined();
+      expect(s.github.readied).toBe(0);
+      expect(s.github.isDraft).toBe(true);
+      expect(s.github.reviewRequests).toEqual([]);
+      expect(s.notes).toEqual([]);
+      const rec = await s.stored();
+      expect(rec.lead).toBeUndefined();
+      expect(rec.followUp).toBeUndefined();
+    });
+  });
+
+  describe("pre-action deconfliction gates and stacked base preservation", () => {
+    it("aborts ready mutation and reviewer requests with zero mutating calls when headRefOid moves concurrently", async () => {
+      const { pulls, github, coordinator, record } = await setup(
+        pinned({ leadReview: false }, { baseUpdates: "failure" }),
+      );
+      await coordinator.putPullRequest({
+        ...record,
+        reviewers: [{ login: "alice", why: "owns module" }],
+      });
+      github.contexts = [run("build", "SUCCESS"), run("browser", "SUCCESS")];
+      let reads = 0;
+      github.onPullStateRead = () => {
+        reads++;
+        if (reads === 2) github.sha = "c".repeat(40);
+      };
+      expect(
+        await pulls.reconcile(
+          (await coordinator.getPullRequest("acme/app", 5))!,
+        ),
+      ).toBeUndefined();
+      expect(github.readied).toBe(0);
+      expect(github.isDraft).toBe(true);
+      expect(github.reviewRequests).toEqual([]);
+      expect(
+        (await coordinator.getPullRequest("acme/app", 5))?.reviewRequested,
+      ).toBeUndefined();
+    });
+
+    it("aborts ready mutation cleanly when PR closes concurrently before markPullRequestReadyForReview", async () => {
+      const { pulls, github, coordinator, record } = await setup(
+        pinned({ leadReview: false }, { baseUpdates: "failure" }),
+      );
+      await coordinator.putPullRequest({
+        ...record,
+        reviewers: [{ login: "alice", why: "owns module" }],
+      });
+      github.contexts = [run("build", "SUCCESS"), run("browser", "SUCCESS")];
+      let reads = 0;
+      github.onPullStateRead = () => {
+        reads++;
+        if (reads === 2) github.state = "CLOSED";
+      };
+      expect(
+        await pulls.reconcile(
+          (await coordinator.getPullRequest("acme/app", 5))!,
+        ),
+      ).toBeUndefined();
+      expect(github.readied).toBe(0);
+      expect(github.reviewRequests).toEqual([]);
+      expect(await coordinator.listPullRequests()).toEqual([]);
+    });
+
+    it("aborts cleanly without moving card or recording applied when live PR becomes blocked concurrently", async () => {
+      const { pulls, github, coordinator, moves, record } = await setup(
+        pinned({ leadReview: false }, { baseUpdates: "failure" }),
+      );
+      await coordinator.putPullRequest({
+        ...record,
+        reviewers: [{ login: "alice", why: "owns module" }],
+      });
+      github.contexts = [run("build", "SUCCESS"), run("browser", "SUCCESS")];
+      let reads = 0;
+      github.onPullStateRead = () => {
+        reads++;
+        if (reads === 2) github.reviewDecision = "CHANGES_REQUESTED";
+      };
+      expect(
+        await pulls.reconcile(
+          (await coordinator.getPullRequest("acme/app", 5))!,
+        ),
+      ).toBeUndefined();
+      expect(github.readied).toBe(0);
+      expect(github.isDraft).toBe(true);
+      expect(github.reviewRequests).toEqual([]);
+      expect(moves).not.toContain("review");
+      expect(
+        (await coordinator.getPullRequest("acme/app", 5))?.applied,
+      ).toBeUndefined();
+    });
+
+    it("preserves stacked PR baseRefName when syncing and checking base-caused failures", async () => {
+      const { pulls, github, record } = await setup();
+      github.baseRefName = "stack/s2-3";
+      github.behind = 2;
+      github.baseFiles = ["src/shared/config.ts"];
+      github.jobLog = "Error: cannot find src/shared/config.ts";
+      github.contexts = [
+        {
+          ...run("browser", "FAILURE"),
+          databaseId: 10,
+          checkSuite: { workflowRun: { databaseId: 7 } },
+        },
+      ];
+      await pulls.reconcile(record);
+      expect(github.branchesRequested).toEqual([
+        "/repos/acme/app/branches/stack%2Fs2-3",
+      ]);
+      expect(github.comparesRequested).toContain(
+        `/repos/acme/app/compare/${github.sha}...stack%2Fs2-3`,
+      );
+      expect(
+        github.branchesRequested.some((p) => p.endsWith("/branches/main")),
+      ).toBe(false);
+      expect(github.updates).toEqual([
+        `/repos/acme/app/pulls/5/update-branch {"expected_head_sha":"${github.sha}"}`,
+      ]);
+    });
+
+    it("fails closed on malformed GraphQL PR_STATE payload and propagates 403 permission errors", async () => {
+      const malformed = await setup();
+      malformed.github.rawPullState = {
+        repository: { pullRequest: { id: "PR_5", isDraft: "yes" } },
+      };
+      await expect(malformed.pulls.reconcile(malformed.record)).rejects.toThrow(
+        z.ZodError,
+      );
+
+      const forbidden = await setup(
+        pinned({ leadReview: false }, { baseUpdates: "failure" }),
+      );
+      await forbidden.coordinator.putPullRequest({
+        ...forbidden.record,
+        reviewers: [{ login: "alice", why: "owns module" }],
+      });
+      forbidden.github.contexts = [
+        run("build", "SUCCESS"),
+        run("browser", "SUCCESS"),
+      ];
+      forbidden.github.reviewError = new GitHubError(403, "Forbidden");
+      await expect(
+        forbidden.pulls.reconcile(
+          (await forbidden.coordinator.getPullRequest("acme/app", 5))!,
+        ),
+      ).rejects.toThrow(GitHubError);
+      expect(forbidden.github.reviewRequests).toEqual([]);
     });
   });
 });

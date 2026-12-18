@@ -1,10 +1,6 @@
-import {
-  describeNode,
-  FigmaError,
-  figmaLinks,
-  type Figma,
-  type FigmaNode,
-} from "../figma";
+import type { Figma } from "../figma";
+import { describeNode, FigmaError, figmaLinks } from "../figma";
+import { textValue } from "../text";
 import { Refused, type AssistantContext, type Tool } from "./assistant";
 
 const str = (description: string) => ({ type: "string", description });
@@ -58,11 +54,11 @@ export const figmaTools = (figma: Figma): Array<Tool> => {
         ),
       },
       run: async (input, c) => {
-        const url = String(input.url ?? "");
+        const url = textValue.parse(input.url ?? "");
         const [link] = figmaLinks(url);
         if (!link) throw new Refused(`${url} isn't a figma.com file link`);
         const token = await tokenFor(c);
-        const format = input.export ? String(input.export) : undefined;
+        const format = input.export ? textValue.parse(input.export) : undefined;
         if (format) {
           if (!["png", "jpg", "svg", "pdf"].includes(format)) {
             throw new Refused(`export is png, jpg, svg or pdf, not ${format}`);
@@ -86,21 +82,7 @@ export const figmaTools = (figma: Figma): Array<Tool> => {
         }
         if (link.nodeId) {
           const found = await figma
-            .get<{
-              name: string;
-              lastModified: string;
-              version: string;
-              nodes: Record<
-                string,
-                {
-                  document: FigmaNode;
-                  styles?: Record<string, { name: string }>;
-                } | null
-              >;
-            }>(
-              token,
-              `/v1/files/${link.fileKey}/nodes?ids=${encodeURIComponent(link.nodeId)}`,
-            )
+            .getFileNodes(token, link.fileKey, link.nodeId)
             .catch(plainly(url));
           const node = found.nodes[link.nodeId];
           if (!node) {
@@ -125,12 +107,7 @@ export const figmaTools = (figma: Figma): Array<Tool> => {
           };
         }
         const file = await figma
-          .get<{
-            name: string;
-            lastModified: string;
-            version: string;
-            document: FigmaNode;
-          }>(token, `/v1/files/${link.fileKey}?depth=2`)
+          .getFile(token, link.fileKey)
           .catch(plainly(url));
         return {
           file: file.name,

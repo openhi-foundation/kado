@@ -1,32 +1,58 @@
 import {
   HEADERS,
   PROTOCOL_VERSION,
+  AnsweredResponse,
   type AssignmentState,
+  AssignmentStateSchema,
   type ClaimRequest,
-  type ClaimResponse,
+  ClaimResponse,
+  AssignmentSkills,
+  EgressResponse,
   type EnrollRequest,
-  type EnrollResponse,
+  EnrollResponse,
   type EventsRequest,
-  type EventsResponse,
-  type HealthResponse,
-  type HeartbeatResponse,
+  EventsResponse,
+  HealthResponse,
+  HeartbeatResponse,
   type LeaseRef,
+  ProtocolError,
   type ReconcileRequest,
-  type ReconcileResponse,
+  ReconcileResponse,
   type ResultRequest,
-  type ResultResponse,
+  ResultResponse,
   MAX_DIRECT_BYTES,
-  type AttachmentDownload,
-  type UploadSlot,
-  type PartialDownload,
-  type SecretsDownload,
-  type SessionDownload,
+  AttachmentDownload,
+  UploadSlot,
+  PartialDownload,
+  SecretsDownload,
+  SessionDownload,
+  SessionSaved,
   type SessionUpload,
+  StagedDownload,
   type WaitRequest,
-  type GuardReview,
+  WaitResponse,
+  WhoamiResponse,
+  GuardReview,
   type GuardReviewRequest,
 } from "@kado/protocol";
+import { z } from "zod";
 import { WORKER_VERSION } from "./config";
+
+/**
+ * A coordinator's error body. Every field may be missing (a proxy's error
+ * page, say), and a state this worker doesn't know is left out rather than
+ * losing the error's code.
+ */
+const ErrorBody = ProtocolError.partial().extend({
+  state: AssignmentStateSchema.optional().catch(undefined),
+});
+
+/** A response as sent, or where the coordinator left one too big to send. */
+const Reply = <S extends z.ZodType>(schema: S) =>
+  z.union([
+    StagedDownload.transform((staged) => ({ staged: staged.$download })),
+    schema.transform((data: z.output<S>) => ({ data })),
+  ]);
 
 export class ApiError extends Error {
   public constructor(
@@ -57,7 +83,11 @@ export class CoordinatorClient {
     baseUrl: string,
     request: EnrollRequest,
   ): Promise<EnrollResponse> {
-    return new CoordinatorClient(baseUrl).call("POST", "/v1/enroll", request);
+    return new CoordinatorClient(baseUrl).call(
+      EnrollResponse,
+      "/v1/enroll",
+      request,
+    );
   }
 
   public constructor(
@@ -66,11 +96,11 @@ export class CoordinatorClient {
   ) {}
 
   public health(): Promise<HealthResponse> {
-    return this.call("GET", "/v1/health");
+    return this.call(HealthResponse, "/v1/health");
   }
 
-  public whoami(): Promise<{ workerId: string; machineName: string }> {
-    return this.call("GET", "/v1/whoami");
+  public whoami(): Promise<WhoamiResponse> {
+    return this.call(WhoamiResponse, "/v1/whoami");
   }
 
   /**
@@ -78,17 +108,15 @@ export class CoordinatorClient {
    * the base list and its Kado orgs' extra hosts. `owners` are the
    * repositories' owners, for a worker in no pool.
    */
-  public egress(
-    owners: ReadonlyArray<string> = [],
-  ): Promise<{ hosts: Array<string> }> {
+  public egress(owners: ReadonlyArray<string> = []): Promise<EgressResponse> {
     const query = owners.length
       ? `?owners=${encodeURIComponent(owners.join(","))}`
       : "";
-    return this.call("GET", `/v1/egress${query}`);
+    return this.call(EgressResponse, `/v1/egress${query}`);
   }
 
   public claim(request: ClaimRequest): Promise<ClaimResponse> {
-    return this.call("POST", "/v1/claim", request);
+    return this.call(ClaimResponse, "/v1/claim", request);
   }
 
   public start(
@@ -96,54 +124,58 @@ export class CoordinatorClient {
     lease: LeaseRef,
     steering?: boolean,
   ): Promise<HeartbeatResponse> {
-    return this.call("POST", `/v1/assignments/${id}/start`, {
+    return this.call(HeartbeatResponse, `/v1/assignments/${id}/start`, {
       ...lease,
       ...(steering ? { steering } : {}),
     });
   }
 
   public heartbeat(id: string, lease: LeaseRef): Promise<HeartbeatResponse> {
-    return this.call("POST", `/v1/assignments/${id}/heartbeat`, lease);
+    return this.call(
+      HeartbeatResponse,
+      `/v1/assignments/${id}/heartbeat`,
+      lease,
+    );
   }
 
   public events(id: string, request: EventsRequest): Promise<EventsResponse> {
-    return this.call("POST", `/v1/assignments/${id}/events`, request);
+    return this.call(EventsResponse, `/v1/assignments/${id}/events`, request);
   }
 
   public result(id: string, request: ResultRequest): Promise<ResultResponse> {
-    return this.call("POST", `/v1/assignments/${id}/result`, request);
+    return this.call(ResultResponse, `/v1/assignments/${id}/result`, request);
   }
 
-  public wait(id: string, request: WaitRequest): Promise<{ waiting: boolean }> {
-    return this.call("POST", `/v1/assignments/${id}/wait`, request);
+  public wait(id: string, request: WaitRequest): Promise<WaitResponse> {
+    return this.call(WaitResponse, `/v1/assignments/${id}/wait`, request);
   }
 
-  public answered(id: string, lease: LeaseRef): Promise<{ running: boolean }> {
-    return this.call("POST", `/v1/assignments/${id}/answered`, lease);
+  public answered(id: string, lease: LeaseRef): Promise<AnsweredResponse> {
+    return this.call(AnsweredResponse, `/v1/assignments/${id}/answered`, lease);
   }
 
-  public saveSession(
-    id: string,
-    upload: SessionUpload,
-  ): Promise<{ saved: boolean }> {
-    return this.call("POST", `/v1/assignments/${id}/session`, upload);
+  public saveSession(id: string, upload: SessionUpload): Promise<SessionSaved> {
+    return this.call(SessionSaved, `/v1/assignments/${id}/session`, upload);
   }
 
   public session(id: string): Promise<SessionDownload> {
-    return this.call("GET", `/v1/assignments/${id}/session`);
+    return this.call(SessionDownload, `/v1/assignments/${id}/session`);
   }
 
   /** An earlier attempt's work in progress in one repository. */
   public partial(id: string, repository: string): Promise<PartialDownload> {
     return this.call(
-      "GET",
+      PartialDownload,
       `/v1/assignments/${id}/partial?repository=${encodeURIComponent(repository)}`,
     );
   }
 
   /** One of the assignment's images. */
   public attachment(id: string, index: number): Promise<AttachmentDownload> {
-    return this.call("GET", `/v1/assignments/${id}/attachments/${index}`);
+    return this.call(
+      AttachmentDownload,
+      `/v1/assignments/${id}/attachments/${index}`,
+    );
   }
 
   /**
@@ -151,12 +183,21 @@ export class CoordinatorClient {
    * the guard's rules but leaves the task.
    */
   public review(id: string, request: GuardReviewRequest): Promise<GuardReview> {
-    return this.call("POST", `/v1/assignments/${id}/guard/review`, request);
+    return this.call(
+      GuardReview,
+      `/v1/assignments/${id}/guard/review`,
+      request,
+    );
   }
 
   /** The logins a QA run may use, while this machine holds its lease. */
   public secrets(id: string): Promise<SecretsDownload> {
-    return this.call("GET", `/v1/assignments/${id}/secrets`);
+    return this.call(SecretsDownload, `/v1/assignments/${id}/secrets`);
+  }
+
+  /** The org skill library to project into this run's harness folders. */
+  public skills(id: string): Promise<AssignmentSkills> {
+    return this.call(AssignmentSkills, `/v1/assignments/${id}/skills`);
   }
 
   /**
@@ -171,7 +212,11 @@ export class CoordinatorClient {
     id: string,
     request: ReconcileRequest,
   ): Promise<ReconcileResponse> {
-    return this.call("POST", `/v1/assignments/${id}/reconcile`, request);
+    return this.call(
+      ReconcileResponse,
+      `/v1/assignments/${id}/reconcile`,
+      request,
+    );
   }
 
   /**
@@ -184,8 +229,8 @@ export class CoordinatorClient {
   ): Promise<string | undefined> {
     let slot: UploadSlot;
     try {
-      slot = await this.call<UploadSlot>(
-        "POST",
+      slot = await this.call(
+        UploadSlot,
         `/v1/assignments/${assignment}/uploads`,
         {},
       );
@@ -204,11 +249,16 @@ export class CoordinatorClient {
     return slot.ref;
   }
 
-  private async call<T>(
-    method: string,
+  /**
+   * A request to the coordinator, its response checked against `schema`.
+   * With a body it's a POST, without one a GET.
+   */
+  private async call<S extends z.ZodType>(
+    schema: S,
     path: string,
     body?: unknown,
-  ): Promise<T> {
+  ): Promise<z.output<S>> {
+    const method = body === undefined ? "GET" : "POST";
     const headers: Record<string, string> = {
       "content-type": "application/json",
       [HEADERS.protocolVersion]: String(PROTOCOL_VERSION),
@@ -249,26 +299,28 @@ export class CoordinatorClient {
       );
     }
 
-    const text = await response.text();
-    let json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    const text = (await response.text()) || "{}";
     if (!response.ok) {
+      const parsed = ErrorBody.safeParse(JSON.parse(text));
+      const error = parsed.success ? parsed.data : {};
       throw new ApiError(
         response.status,
-        String(json.error ?? "error"),
-        String(json.message ?? response.statusText),
-        json.state as AssignmentState | undefined,
+        error.error ?? "error",
+        error.message ?? response.statusText,
+        error.state,
       );
     }
-    // Too big for the API: the coordinator left it in storage.
-    if (typeof json.$download === "string" && Object.keys(json).length === 1) {
-      const staged = await fetch(json.$download, {
-        signal: AbortSignal.timeout(120_000),
-      });
-      if (!staged.ok) {
-        throw new ApiError(staged.status, "download_failed", staged.statusText);
-      }
-      json = (await staged.json()) as Record<string, unknown>;
+    const reply = Reply(schema).parse(JSON.parse(text));
+    if ("data" in reply) {
+      return reply.data;
     }
-    return json as T;
+    // Too big for the API: the coordinator left it in storage.
+    const staged = await fetch(reply.staged, {
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!staged.ok) {
+      throw new ApiError(staged.status, "download_failed", staged.statusText);
+    }
+    return schema.parse(await staged.json());
   }
 }

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { FoundImage } from "./attachments";
 
 /**
@@ -44,8 +45,9 @@ export class FigmaError extends Error {
   public constructor(
     public readonly status: number,
     message: string,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
   }
 }
 
@@ -63,6 +65,16 @@ export const figmaTokenOf = (
 ): string | undefined =>
   (kadoOrg ? tokens[kadoOrg.toLowerCase()] : undefined) ??
   tokens[login.toLowerCase()];
+
+/** Figma's error body: the part Kado reports. */
+const FigmaErrorBody = z.object({
+  err: z.string().optional(),
+  message: z.string().optional(),
+});
+
+const FigmaRendersResponse = z.looseObject({
+  images: z.record(z.string(), z.string().nullable()).nullish(),
+});
 
 export class Figma {
   public constructor(
@@ -89,7 +101,11 @@ export class Figma {
     return undefined;
   }
 
-  public async get<T>(token: string, path: string): Promise<T> {
+  public async get<S extends z.ZodType>(
+    token: string,
+    path: string,
+    schema: S,
+  ): Promise<z.output<S>> {
     const response = await this.fetcher(`${this.apiUrl}${path}`, {
       headers: { "x-figma-token": token },
     });
@@ -97,14 +113,28 @@ export class Figma {
     if (!response.ok) {
       let message = text.slice(0, 300);
       try {
-        const body = JSON.parse(text) as { err?: string; message?: string };
+        const body = FigmaErrorBody.parse(JSON.parse(text));
         message = body.err ?? body.message ?? message;
       } catch {
         // Not JSON; keep the text.
       }
       throw new FigmaError(response.status, message);
     }
-    return JSON.parse(text) as T;
+    return schema.parse(JSON.parse(text));
+  }
+
+  /** @internal The document and its top-level pages and frames. */
+  public async getFile(token: string, fileKey: string) {
+    return this.get(token, `/v1/files/${fileKey}?depth=2`, FigmaFileResponse);
+  }
+
+  /** @internal The requested node's document and named styles. */
+  public async getFileNodes(token: string, fileKey: string, nodeId: string) {
+    return this.get(
+      token,
+      `/v1/files/${fileKey}/nodes?ids=${encodeURIComponent(nodeId)}`,
+      FigmaNodesResponse,
+    );
   }
 
   /** Rendered images of nodes, as short-lived links Figma hosts. */
@@ -115,11 +145,10 @@ export class Figma {
     format: "png" | "svg" | "pdf" | "jpg" = "png",
     scale = 2,
   ): Promise<Record<string, string | null>> {
-    const { images } = await this.get<{
-      images?: Record<string, string | null>;
-    }>(
+    const { images } = await this.get(
       token,
       `/v1/images/${fileKey}?ids=${encodeURIComponent(nodeIds.join(","))}&format=${format}${format === "png" || format === "jpg" ? `&scale=${scale}` : ""}`,
+      FigmaRendersResponse,
     );
     return images ?? {};
   }
@@ -180,39 +209,98 @@ export class Figma {
   }
 }
 
-/** A Figma node as the API returns it, the parts worth describing. */
-interface FigmaNode {
-  readonly id: string;
-  readonly name: string;
-  readonly type: string;
-  readonly visible?: boolean;
-  readonly characters?: string;
-  readonly absoluteBoundingBox?: { width: number; height: number };
-  readonly layoutMode?: string;
-  readonly itemSpacing?: number;
-  readonly paddingLeft?: number;
-  readonly paddingRight?: number;
-  readonly paddingTop?: number;
-  readonly paddingBottom?: number;
-  readonly cornerRadius?: number;
-  readonly fills?: ReadonlyArray<{
-    type: string;
-    visible?: boolean;
-    color?: { r: number; g: number; b: number; a: number };
-    opacity?: number;
-  }>;
-  readonly style?: {
-    fontFamily?: string;
-    fontWeight?: number;
-    fontSize?: number;
-    lineHeightPx?: number;
-    letterSpacing?: number;
-  };
-  readonly styles?: Record<string, string>;
-  readonly children?: ReadonlyArray<FigmaNode>;
-}
+const FigmaColor = z.object({
+  r: z.number(),
+  g: z.number(),
+  b: z.number(),
+  a: z.number(),
+});
 
-const hex = (c: { r: number; g: number; b: number; a: number }) => {
+/** Only the fields Kado describes; vendor objects can contain more. */
+const FigmaNodeFields = z.object({
+  id: z.string(),
+  name: z.string(),
+  type: z.string(),
+  visible: z.boolean().exactOptional(),
+  characters: z.string().exactOptional(),
+  absoluteBoundingBox: z
+    .object({ width: z.number(), height: z.number() })
+    .exactOptional(),
+  layoutMode: z.string().exactOptional(),
+  itemSpacing: z.number().exactOptional(),
+  paddingLeft: z.number().exactOptional(),
+  paddingRight: z.number().exactOptional(),
+  paddingTop: z.number().exactOptional(),
+  paddingBottom: z.number().exactOptional(),
+  cornerRadius: z.number().exactOptional(),
+  fills: z
+    .array(
+      z.object({
+        type: z.string(),
+        visible: z.boolean().exactOptional(),
+        color: FigmaColor.exactOptional(),
+        opacity: z.number().exactOptional(),
+      }),
+    )
+    .readonly()
+    .exactOptional(),
+  style: z
+    .object({
+      fontFamily: z.string().exactOptional(),
+      fontWeight: z.number().exactOptional(),
+      fontSize: z.number().exactOptional(),
+      lineHeightPx: z.number().exactOptional(),
+      letterSpacing: z.number().exactOptional(),
+    })
+    .exactOptional(),
+  styles: z.record(z.string(), z.string()).exactOptional(),
+});
+
+type FigmaNode = Readonly<
+  z.output<typeof FigmaNodeFields> & { children?: ReadonlyArray<FigmaNode> }
+>;
+
+const FigmaNodeResponse: z.ZodType<FigmaNode> = z
+  .looseObject({
+    ...FigmaNodeFields.shape,
+    absoluteBoundingBox: FigmaNodeFields.shape.absoluteBoundingBox
+      .unwrap()
+      .nullish(),
+    children: z
+      .array(z.lazy(() => FigmaNodeResponse))
+      .readonly()
+      .exactOptional(),
+  })
+  .transform(({ absoluteBoundingBox, ...node }) =>
+    absoluteBoundingBox ? { ...node, absoluteBoundingBox } : node,
+  )
+  .readonly();
+
+const FigmaStyleNames = z.record(z.string(), z.object({ name: z.string() }));
+
+const FigmaFileMetadata = z.looseObject({
+  name: z.string(),
+  lastModified: z.string(),
+  version: z.string(),
+});
+
+const FigmaFileResponse = FigmaFileMetadata.extend({
+  document: FigmaNodeResponse,
+});
+
+const FigmaNodesResponse = FigmaFileMetadata.extend({
+  nodes: z.record(
+    z.string(),
+    z
+      .looseObject({
+        document: FigmaNodeResponse,
+        styles: FigmaStyleNames.exactOptional(),
+      })
+      .nullish(),
+  ),
+});
+
+const hex = (c: z.output<typeof FigmaColor>) => {
   const part = (v: number) =>
     Math.round(v * 255)
       .toString(16)
@@ -228,7 +316,7 @@ const round = (n: number) => Math.round(n * 10) / 10;
  */
 export const describeNode = (
   node: FigmaNode,
-  styleNames: Record<string, { name: string }> = {},
+  styleNames: z.output<typeof FigmaStyleNames> = {},
   maxDepth = 6,
   maxLines = 400,
 ): { lines: Array<string>; cut: boolean } => {

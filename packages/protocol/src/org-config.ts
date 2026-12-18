@@ -54,29 +54,41 @@ const Word = z
   .string()
   .regex(/^[a-z][a-z0-9-]{0,39}$/, "a lowercase word such as claude");
 
+const OrgModelFields = {
+  /** What roles' settings and workers call it. */
+  name: z
+    .string()
+    .regex(
+      /^[a-z][a-z0-9.-]{0,39}$/,
+      "lowercase letters, digits, dots and dashes, starting with a letter",
+    ),
+  size: ModelSize,
+  cost: ModelCost,
+  /** `local` for a model served on a worker's own machine, else claude, codex or opencode. */
+  agent: Word,
+  /** Who serves it, such as anthropic, bedrock, openai or ollama. */
+  provider: z.string().max(40).optional(),
+  /** The model's id for its agent; left out, the worker's own for the size. */
+  model: z.string().min(1).max(200).optional(),
+  /** A local server's OpenAI-compatible base URL, as a hint for workers. */
+  baseUrl: z.url().optional(),
+};
+
 /** One model an organization lets its work run on, and how to run it. */
-export const OrgModel = z
-  .object({
-    /** What roles' settings and workers call it. */
-    name: z
-      .string()
-      .regex(
-        /^[a-z][a-z0-9.-]{0,39}$/,
-        "lowercase letters, digits, dots and dashes, starting with a letter",
-      ),
-    size: ModelSize,
-    cost: ModelCost,
-    /** `local` for a model served on a worker's own machine, else claude, codex or opencode. */
-    agent: Word,
-    /** Who serves it, such as anthropic, bedrock, openai or ollama. */
-    provider: z.string().max(40).optional(),
-    /** The model's id for its agent; left out, the worker's own for the size. */
-    model: z.string().min(1).max(200).optional(),
-    /** A local server's OpenAI-compatible base URL, as a hint for workers. */
-    baseUrl: z.url().optional(),
-  })
-  .strict();
+export const OrgModel = z.strictObject(OrgModelFields);
 export type OrgModel = z.infer<typeof OrgModel>;
+
+/** Stored variant of `OrgModel` for DynamoDB reads (tolerates unknown fields from rolling deploys). */
+export const StoredOrgModel = z.object(OrgModelFields);
+
+const ModelComparisonFields = {
+  enabled: z.boolean().default(false),
+  role: RoleName,
+  /** The alternate model, by name from the organization's models. */
+  model: z.string().max(40),
+  /** The share of the role's cards that run on it, from 1 to 100. */
+  percent: z.int().min(1).max(100),
+};
 
 /**
  * A controlled comparison: a share of one role's cards run on another
@@ -84,54 +96,58 @@ export type OrgModel = z.infer<typeof OrgModel>;
  * is set; each run records the model it ran on, and `kado org compare`
  * reports the models side by side.
  */
-export const ModelComparison = z
-  .object({
-    enabled: z.boolean().default(false),
-    role: RoleName,
-    /** The alternate model, by name from the organization's models. */
-    model: z.string().max(40),
-    /** The share of the role's cards that run on it, from 1 to 100. */
-    percent: z.number().int().min(1).max(100),
-  })
-  .strict();
+export const ModelComparison = z.strictObject(ModelComparisonFields);
 export type ModelComparison = z.infer<typeof ModelComparison>;
 
+const StoredModelComparison = z.object(ModelComparisonFields);
+
+const orgRoleSettingsFields = (comparison: z.ZodType<ModelComparison>) => ({
+  /** An issue or PR label with this prefix and a role's name picks that role. */
+  labelPrefix: z.string().min(1).max(40).default("role:"),
+  /** An issue label with this name hands the issue to Kado, as assigning it does: "kado" unless it says. */
+  startLabel: z.string().min(1).max(50).optional(),
+  /**
+   * The development approach cards use when they opt in to it: a built-in
+   * approach's name, or `none`. Goal-driven unless it says. A card's own
+   * `Approach:` line overrides it.
+   */
+  approach: ApproachName.optional(),
+  /** The model tried first for each size, by name. */
+  defaults: z.partialRecord(ModelSize, z.string().max(40)).optional(),
+  /** Send a share of one role's cards to another model, to compare them. */
+  comparison: comparison.optional(),
+  /**
+   * How long work in a role that prefers free models waits for a worker
+   * that has one before a paid one takes it.
+   */
+  freeHeadStartMinutes: z.number().min(0).max(60).optional(),
+  /** Images roles run in by default, before a role's own. */
+  roleImages: z
+    .record(RoleName, z.string().regex(IMAGE_REF, "an image reference"))
+    .optional(),
+});
+
 /** Settings an organization may change; each has a default. */
-export const OrgRoleSettings = z
-  .object({
-    /** An issue or PR label with this prefix and a role's name picks that role. */
-    labelPrefix: z.string().min(1).max(40).default("role:"),
-    /** An issue label with this name hands the issue to Kado, as assigning it does: "kado" unless it says. */
-    startLabel: z.string().min(1).max(50).optional(),
-    /**
-     * The development approach cards use when they opt in to it: a built-in
-     * approach's name, or `none`. Goal-driven unless it says. A card's own
-     * `Approach:` line overrides it.
-     */
-    approach: ApproachName.optional(),
-    /** The model tried first for each size, by name. */
-    defaults: z.partialRecord(ModelSize, z.string().max(40)).optional(),
-    /** Send a share of one role's cards to another model, to compare them. */
-    comparison: ModelComparison.optional(),
-    /**
-     * How long work in a role that prefers free models waits for a worker
-     * that has one before a paid one takes it.
-     */
-    freeHeadStartMinutes: z.number().min(0).max(60).optional(),
-    /** Images roles run in by default, before a role's own. */
-    roleImages: z
-      .record(RoleName, z.string().regex(IMAGE_REF, "an image reference"))
-      .optional(),
-  })
-  .strict();
+export const OrgRoleSettings = z.strictObject(
+  orgRoleSettingsFields(ModelComparison),
+);
 export type OrgRoleSettings = z.infer<typeof OrgRoleSettings>;
 
+const StoredOrgRoleSettings = z.object(
+  orgRoleSettingsFields(StoredModelComparison),
+);
+
+/** Stored variant of `OrgConfig` for DynamoDB reads (tolerates rolling-deploy fields and retired built-in model names). */
+export const StoredOrgConfig = z.object({
+  models: z.array(StoredOrgModel).default([]),
+  settings: StoredOrgRoleSettings.default({ labelPrefix: "role:" }),
+});
+
 export const OrgConfig = z
-  .object({
+  .strictObject({
     models: z.array(OrgModel).max(50).default([]),
     settings: OrgRoleSettings.default({ labelPrefix: "role:" }),
   })
-  .strict()
   .superRefine((value, ctx) => {
     const names = new Set<string>();
     value.models.forEach((m, i) => {
@@ -303,19 +319,19 @@ export const comparisonModel = (
 };
 
 /** The body that sets a role: its markdown, frontmatter and body. */
-export const SetRoleRequest = z
-  .object({ text: z.string().min(1).max(MAX_ROLE_TEXT) })
-  .strict();
+export const SetRoleRequest = z.strictObject({
+  text: z.string().min(1).max(MAX_ROLE_TEXT),
+});
 export type SetRoleRequest = z.infer<typeof SetRoleRequest>;
 
 /** The body that sets an organization's models and settings: its YAML. */
-export const SetOrgModelsRequest = z
-  .object({ text: z.string().max(MAX_ORG_CONFIG_TEXT) })
-  .strict();
+export const SetOrgModelsRequest = z.strictObject({
+  text: z.string().max(MAX_ORG_CONFIG_TEXT),
+});
 export type SetOrgModelsRequest = z.infer<typeof SetOrgModelsRequest>;
 
 /** The body that sets an organization's workflow registry: YAML or JSON. */
-export const SetOrgWorkflowsRequest = z
-  .object({ text: z.string().max(200_000) })
-  .strict();
+export const SetOrgWorkflowsRequest = z.strictObject({
+  text: z.string().max(200_000),
+});
 export type SetOrgWorkflowsRequest = z.infer<typeof SetOrgWorkflowsRequest>;

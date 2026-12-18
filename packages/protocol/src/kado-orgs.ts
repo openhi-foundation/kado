@@ -26,6 +26,8 @@ export const CONNECTION_PROVIDERS = [
   "slack",
   "figma",
   "contextnest",
+  "mcp",
+  "openhi",
 ] as const;
 export const ConnectionProvider = z.enum(CONNECTION_PROVIDERS);
 export type ConnectionProvider = z.infer<typeof ConnectionProvider>;
@@ -81,7 +83,7 @@ const groupsOf = (address: string): Array<number> | undefined => {
  * Whether a host is a private, loopback, link-local or otherwise internal
  * address. Names that merely resolve to one aren't caught here.
  */
-const internalHost = (host: string): boolean => {
+export const internalHost = (host: string): boolean => {
   const bare = host.replace(/^\[|\]$/g, "").toLowerCase();
   if (bare.includes(":")) {
     const g = groupsOf(bare);
@@ -114,17 +116,12 @@ const internalHost = (host: string): boolean => {
   return v4 ? privateIpv4(Number(v4[1]), Number(v4[2]), Number(v4[3])) : false;
 };
 
-/** Whether the code runs in a Lambda function, where localhost is the runtime's. */
-const inLambda = (): boolean =>
-  typeof process !== "undefined" &&
-  Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
-
 /**
  * A ContextNest nest's MCP endpoint, such as
  * https://context.example.com/nests/team/mcp. HTTPS only, with no
  * credentials in the URL (the nest key is kept in the secret store) and no
  * private, loopback or link-local address. Plain HTTP is allowed only to
- * this machine's own server, and never inside a Lambda function, where
+ * this machine's own server; the coordinator refuses it in the cloud, where
  * 127.0.0.1 is the runtime API. A name that resolves to a private address
  * isn't caught here.
  */
@@ -142,13 +139,39 @@ export const NestUrl = z
       const local = host === "localhost" || host.endsWith(".localhost");
       const loopback =
         local || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
-      if (url.protocol === "http:") return loopback && !inLambda();
+      if (url.protocol === "http:") return loopback;
       return url.protocol === "https:" && !local && !internalHost(host);
     } catch {
       return false;
     }
   }, "an https URL with no credentials, such as https://<server>/nests/<id>/mcp, not a private address");
 export type NestUrl = z.infer<typeof NestUrl>;
+
+/**
+ * One tool an outbound MCP connector may call, with what it does. `read`
+ * tools run in the coordinator and their replies come back fenced as
+ * untrusted data; `write` tools only ever run as a proposal a person approves.
+ */
+export const McpToolAccess = z.enum(["read", "write"]);
+export type McpToolAccess = z.infer<typeof McpToolAccess>;
+
+export const McpToolGrant = z.object({
+  name: z
+    .string()
+    .regex(/^[\w.-]{1,64}$/, "letters, digits, dots, dashes and underscores"),
+  access: McpToolAccess,
+});
+export type McpToolGrant = z.infer<typeof McpToolGrant>;
+
+/** The tools an org allowed on an MCP connector; at most 50, by unique name. */
+export const McpToolGrants = z
+  .array(McpToolGrant)
+  .min(1)
+  .max(50)
+  .refine(
+    (tools) => new Set(tools.map((t) => t.name)).size === tools.length,
+    "each tool is listed once",
+  );
 
 /**
  * One connected account. Secrets a connection needs, such as a Figma
@@ -170,6 +193,8 @@ export const Connection = z.object({
   hasSecret: z.boolean().optional(),
   /** A ContextNest connection's nest, as its MCP endpoint. */
   url: NestUrl.optional(),
+  /** An MCP connection's allowlist: only these tools are ever called. */
+  mcpTools: McpToolGrants.optional(),
   /** Figma only: where the Designer may write. Absent, it only reads. */
   figmaWrite: FigmaWriteScope.optional(),
   /** Figma only: "fileKey:nodeId" of frames Kado made; edits are limited to these. */
@@ -186,6 +211,8 @@ export const DEFAULT_CAPABILITIES: Record<
   slack: ["chat"],
   figma: ["designs"],
   contextnest: ["memory"],
+  mcp: ["tools"],
+  openhi: ["sync"],
 };
 
 export const KadoOrg = z.object({
@@ -231,19 +258,37 @@ export const ConnectRequest = z
     capabilities: z.array(z.string().min(1).max(40)).optional(),
     status: ConnectionStatus.optional(),
     hasSecret: z.boolean().optional(),
-    /** ContextNest: the nest's MCP endpoint. */
+    /** ContextNest: the nest's MCP endpoint. OpenHI: the API's base URL. */
     url: NestUrl.optional(),
     /** Figma only: where the Designer may write; null stops writes. */
     figmaWrite: FigmaWriteScope.nullable().optional(),
+    /** MCP: the tools the org allows, each read or write. */
+    mcpTools: McpToolGrants.optional(),
   })
   .strict()
   .refine(
-    (r) => r.provider !== "contextnest" || r.url,
-    "a ContextNest connection needs the nest's MCP url",
+    (r) =>
+      (r.provider !== "contextnest" &&
+        r.provider !== "mcp" &&
+        r.provider !== "openhi") ||
+      r.url,
+    "a ContextNest, MCP or OpenHI connection needs the server's url",
   )
   .refine(
-    (r) => r.provider === "contextnest" || !r.url,
-    "only a ContextNest connection has a url",
+    (r) =>
+      r.provider === "contextnest" ||
+      r.provider === "mcp" ||
+      r.provider === "openhi" ||
+      !r.url,
+    "only a ContextNest, MCP or OpenHI connection has a url",
+  )
+  .refine(
+    (r) => r.provider !== "mcp" || r.mcpTools,
+    "an MCP connection needs the tools it allows, each read or write",
+  )
+  .refine(
+    (r) => r.provider === "mcp" || !r.mcpTools,
+    "only an MCP connection has tools",
   );
 export type ConnectRequest = z.infer<typeof ConnectRequest>;
 
@@ -264,6 +309,7 @@ export interface MigrationStep {
     | "connect"
     | "settings"
     | "role"
+    | "skill"
     | "models"
     | "secret"
     | "note"

@@ -47,6 +47,9 @@ export interface DispatchResult {
  */
 export const MAX_DELIVERY_ATTEMPTS = 5;
 
+/** Longest a delivery waits for its run event to be recorded. */
+export const EVENT_LOG_TIMEOUT_MS = 2000;
+
 export class Dispatcher {
   private readonly targets = new Map<string, DeliveryTarget>();
 
@@ -66,6 +69,9 @@ export class Dispatcher {
     for (const record of records) {
       if (record.deliveredAt) continue;
       const target = this.targets.get(record.source.kind) ?? this.fallback;
+      // The run's event is Kado's own record, whatever becomes of delivery:
+      // no target, a failure, or a parked record. Repeating it adds nothing.
+      await this.recordEvent(record);
       const attempts = await this.coordinator.startDelivery(record.outboxId);
       if (attempts > MAX_DELIVERY_ATTEMPTS) {
         const reason = `gave up after ${MAX_DELIVERY_ATTEMPTS} attempts`;
@@ -92,6 +98,22 @@ export class Dispatcher {
       }
     }
     return { delivered, failed };
+  }
+
+  /** Bounded, so a slow or failing event log can't hold up delivery. */
+  private async recordEvent(record: OutboxRecord): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, EVENT_LOG_TIMEOUT_MS);
+    });
+    try {
+      await Promise.race([
+        this.coordinator.recordRunEvent(record).catch(() => undefined),
+        timeout,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**

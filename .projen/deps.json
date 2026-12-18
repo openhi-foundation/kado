@@ -1,6 +1,21 @@
 {
   "dependencies": [
     {
+      "name": "@interfere/landmines",
+      "version": "^0.4.0",
+      "type": "build"
+    },
+    {
+      "name": "@nkzw/eslint-plugin",
+      "version": "^3.0.0",
+      "type": "build"
+    },
+    {
+      "name": "@oxlint/plugins",
+      "version": "1.96.0",
+      "type": "build"
+    },
+    {
       "name": "@types/node",
       "version": "^24",
       "type": "build"

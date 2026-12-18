@@ -180,6 +180,7 @@ interface Call {
 const setup = async () => {
   const tableName = `kado-slack-${++tableCount}`;
   await createTable(dynamo.endpoint, tableName);
+  let now = new Date(NOW);
   const coordinator = new Coordinator({
     client: createDocumentClient({
       ...LOCAL_AWS_CONFIG,
@@ -189,11 +190,15 @@ const setup = async () => {
     artifacts: new FileArtifactStore(
       await mkdtemp(join(tmpdir(), "kado-art-")),
     ),
+    now: () => now,
   });
   await coordinator.putSlackWorkspace(TEAM, { owners: ["acme"] });
   // Machines to work on; without them Kado only gives plain replies.
-  await coordinator.putPool("acme", PoolSettings.parse({ mode: "on-demand" }));
-  await coordinator.assignOwner("acme", "acme");
+  await coordinator.pools.put(
+    "acme",
+    PoolSettings.parse({ mode: "on-demand" }),
+  );
+  await coordinator.pools.assignOwner("acme", "acme");
 
   const calls: Array<Call> = [];
   const users: Record<string, Record<string, unknown>> = {
@@ -304,6 +309,9 @@ const setup = async () => {
     api,
     store,
     users,
+    advance: (ms: number) => {
+      now = new Date(now.getTime() + ms);
+    },
   };
 };
 
@@ -409,11 +417,11 @@ describe("Slack requests", () => {
   it("answers in a shared channel for the workspace that hosts it, whoever's install got the message", async () => {
     const { slack, coordinator, event, installs } = await setup();
     await coordinator.putSlackWorkspace("T0OTHER", { owners: ["other"] });
-    await coordinator.putPool(
+    await coordinator.pools.put(
       "other",
       PoolSettings.parse({ mode: "on-demand" }),
     );
-    await coordinator.assignOwner("other", "other");
+    await coordinator.pools.assignOwner("other", "other");
     installs.set("T0OTHER", {
       team: "T0OTHER",
       botToken: "xoxb-2",
@@ -496,10 +504,10 @@ describe("Slack status", () => {
     const github = {
       app: { servesRepository: () => true } as unknown as GitHubApp,
       publisher: {
-        withBrowserSecrets: async (
+        withBrowserSecrets: async <T>(
           _o: string,
           _a: unknown,
-          work: () => unknown,
+          work: () => Promise<T>,
         ) => work(),
         settleSteering: async () => undefined,
         publish: async () => {
@@ -654,5 +662,134 @@ describe("Slack steering", () => {
     expect(
       (await s.coordinator.getAssignment(s.task.assignmentId))?.steering,
     ).toBeUndefined();
+  });
+
+  it("posts a top-level channel notice when installed and returns false otherwise", async () => {
+    const s = await setup();
+    expect(
+      await s.replies.notifyChannel(TEAM, "C_ENG", "Fix card opened"),
+    ).toBe(true);
+    expect(s.posts()).toEqual([{ channel: "C_ENG", text: "Fix card opened" }]);
+    expect(await s.replies.notifyChannel("T_MISSING", "C_ENG", "ignored")).toBe(
+      false,
+    );
+  });
+
+  it("answers a reconciliation_required wait after lease expiry from the Slack thread", async () => {
+    const s = await setup();
+    const { code } = await s.coordinator.createGrant();
+    const { token } = await s.coordinator.enroll({
+      grant: code,
+      machineName: "laptop",
+      platform: "darwin",
+      versions: { protocol: PROTOCOL_VERSION, worker: "0.1.0", adapters: {} },
+    });
+    const w = await s.coordinator.authenticateWorker(token);
+    const made = await s.slack.normalize(s.event("fix the README in acme/app"));
+    const task = await s.coordinator.createTask({
+      ...made!,
+      repository: "elsewhere/app",
+    });
+    const claimed = await s.coordinator.claim(w, {
+      capabilities: ["coding"],
+      profiles: [],
+      repositories: [],
+      anyRepository: true,
+    });
+    const lease = {
+      attemptId: claimed.lease!.attemptId,
+      generation: claimed.lease!.generation,
+    };
+    await s.coordinator.start(w, task.assignmentId, lease);
+    await s.coordinator.wait(w, task.assignmentId, {
+      ...lease,
+      question: "Which target?",
+    });
+    s.advance(10 * 60_000);
+    await s.coordinator.expireLeases();
+
+    s.users.U2 = { id: "U2", team_id: TEAM, profile: { display_name: "eve" } };
+    await s.slack.normalize(
+      s.event("staging", { user: "U2", thread_ts: "100.1", ts: "200.8" }),
+    );
+    expect(s.posts().at(-1)?.text).toContain("Only whoever asked");
+
+    await s.slack.normalize(
+      s.event("production", { thread_ts: "100.1", ts: "200.9" }),
+    );
+    expect(s.posts().at(-1)?.text).toContain("Thanks, carrying on.");
+    expect((await s.coordinator.getAssignment(task.assignmentId))?.answer).toBe(
+      "production",
+    );
+  });
+
+  it("retains both concurrent keepLine messages when chat OCC retries on conflict", async () => {
+    const tableName = `kado-slack-occ-${++tableCount}`;
+    await createTable(dynamo.endpoint, tableName);
+    const client = createDocumentClient({
+      ...LOCAL_AWS_CONFIG,
+      endpoint: dynamo.endpoint,
+    });
+    const coordinator = new Coordinator({
+      client,
+      tableName,
+      artifacts: new FileArtifactStore(
+        await mkdtemp(join(tmpdir(), "kado-art-")),
+      ),
+    });
+    const conversation = `${TEAM}:C1:100.1`;
+    await coordinator.putChat(
+      conversation,
+      [{ role: "user", content: [{ text: "alice: initial" }] }],
+      "U1",
+    );
+
+    let firstReadCount = 0;
+    const bothRead = Promise.withResolvers<void>();
+    client.middlewareStack.add(
+      (next, context) => async (args) => {
+        const res = await next(args);
+        if (
+          (context.commandName === "GetCommand" ||
+            context.commandName === "GetItemCommand") &&
+          JSON.stringify(args.input).includes(`CHAT#${conversation}`)
+        ) {
+          firstReadCount += 1;
+          if (firstReadCount === 2) {
+            bothRead.resolve();
+          }
+          if (firstReadCount <= 2) {
+            await bothRead.promise;
+          }
+        }
+        return res;
+      },
+      { step: "initialize", name: "sync-two-keepLine-reads" },
+    );
+
+    const keep = (name: string, text: string) =>
+      coordinator.updateChat(
+        conversation,
+        (chat) =>
+          chat
+            ? [
+                ...chat.messages,
+                { role: "user", content: [{ text: `${name}: ${text}` }] },
+              ]
+            : undefined,
+        "U1",
+      );
+
+    await Promise.all([keep("bob", "first"), keep("carol", "second")]);
+
+    const saved = await coordinator.getChat(conversation);
+    const texts = (saved?.messages ?? []).map((m) => {
+      const block = m.content[0];
+      return block && "text" in block ? block.text : undefined;
+    });
+    expect(texts).toContain("alice: initial");
+    expect(texts).toContain("bob: first");
+    expect(texts).toContain("carol: second");
+    expect(texts).toHaveLength(3);
   });
 });

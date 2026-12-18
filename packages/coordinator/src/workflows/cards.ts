@@ -75,7 +75,8 @@ export type ReviewDecision =
 
 /**
  * A decision said in words: one of the pending step's edge labels, then
- * optionally a colon and what to change. The longest label that fits wins.
+ * optionally a colon and what to change. Trailing prose without a colon
+ * (such as "yes but please wait") is rejected. The longest label wins.
  */
 export const parseOutcome = (
   text: string,
@@ -85,8 +86,12 @@ export const parseOutcome = (
   for (const label of [...labels].sort((x, y) => y.length - x.length)) {
     if (said.toLowerCase().startsWith(label.toLowerCase())) {
       const rest = said.slice(label.length);
-      if (rest === "" || /^[\s:.!,]/.test(rest)) {
-        const feedback = rest.replace(/^[\s:.!,]+/, "").trim();
+      if (/^[.!]*$/.test(rest)) {
+        return { outcome: label };
+      }
+      const withColon = /^\s*:\s*([\s\S]*)$/.exec(rest);
+      if (withColon) {
+        const feedback = withColon[1].trim();
         return { outcome: label, ...(feedback ? { feedback } : {}) };
       }
     }
@@ -380,7 +385,7 @@ export class WorkflowCards {
     const marker = (record: WorkflowRunRecord, key: string) =>
       `${record.key}#${key}`;
     /** "Account owner" and, when the organization named them, @mentions. */
-    const lane = async (record: WorkflowRunRecord, role?: string) => {
+    const swimlane = async (record: WorkflowRunRecord, role?: string) => {
       if (!role) return { name: "", mention: "" };
       const people = roleHolders(record.workflow, role);
       return {
@@ -396,7 +401,7 @@ export class WorkflowCards {
       projectStep: async (record, key) => {
         const step = stepOf(record.workflow, record.step);
         if (!step) return;
-        const who = await lane(record, step.role);
+        const who = await swimlane(record, step.role);
         await this.surface.comment(
           record,
           marker(record, key),
@@ -408,7 +413,7 @@ export class WorkflowCards {
       requestReview: async (record, key) => {
         const step = pendingDecision(record);
         if (!step) return;
-        const who = await lane(record, step.role);
+        const who = await swimlane(record, step.role);
         const options = outcomesOf(record.workflow, step.id)
           .map((o) => `\`@kado ${o}\``)
           .join(", ");

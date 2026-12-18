@@ -1,13 +1,13 @@
 import { join } from "node:path";
 import {
-  awsEndpointHosts,
   dnsFirewallDomains,
   EGRESS_MODES,
   EGRESS_PROXY_PORT,
   egressAllowlist,
   type EgressMode,
-  suricataRules,
 } from "@kado/protocol";
+import { awsEndpointHosts, suricataRules } from "@kado/coordinator";
+import { z } from "zod";
 import { Duration, Fn, RemovalPolicy, Stack, Token } from "aws-cdk-lib";
 import {
   CfnEIP,
@@ -103,17 +103,21 @@ export const DEFAULT_EGRESS: EgressSettings = {
   perOrg: false,
 };
 
+/** `kado:egress` as given: each setting is checked below, by name. */
+const EgressContext = z.record(z.string(), z.unknown());
+
 export const parseEgressSettings = (value: unknown): EgressSettings => {
   if (value === undefined) return DEFAULT_EGRESS;
-  const raw = (typeof value === "string" ? JSON.parse(value) : value) as Record<
-    string,
-    unknown
-  >;
-  if (typeof raw !== "object" || raw === null) {
+  const parsed =
+    typeof value === "string"
+      ? EgressContext.safeParse(JSON.parse(value))
+      : EgressContext.safeParse(value);
+  if (!parsed.success) {
     throw new Error(
       'kado:egress must be an object such as { "mode": "proxy" }',
     );
   }
+  const raw = parsed.data;
   const known = new Set(["mode", "enforce", "replicas", "azs", "perOrg"]);
   for (const key of Object.keys(raw)) {
     if (!known.has(key)) throw new Error(`kado:egress has no setting "${key}"`);
@@ -206,12 +210,15 @@ export class WorkerEgress extends Construct {
   public readonly environment: Record<string, string> = {};
   private readonly statements: Array<PolicyStatement> = [];
   private readonly region: string;
+  private readonly logRetention: RetentionDays;
+  private resourceLogs?: LogGroup;
 
   public constructor(scope: Construct, id: string, props: WorkerEgressProps) {
     super(scope, id);
     const { vpc, settings } = props;
     const stack = Stack.of(this);
     this.region = stack.region;
+    this.logRetention = props.logRetention;
     const firewall = settings.mode === "firewall";
 
     const logs = (name: string) =>
@@ -456,6 +463,16 @@ export class WorkerEgress extends Construct {
     return egressAllowlist([new URL(coordinatorUrl).hostname]);
   }
 
+  /** An explicit log group for a custom resource's Lambda, so it has retention. */
+  private customResourceLogs(): LogGroup {
+    // AwsCustomResource shares one Lambda per stack, so it needs one group.
+    this.resourceLogs ??= new LogGroup(this, "CustomResourceLogs", {
+      retention: this.logRetention,
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+    return this.resourceLogs;
+  }
+
   /** The S3 gateway endpoint's prefix list in this region. */
   private s3PrefixList(): string {
     const lookup = new AwsCustomResource(this, "S3PrefixList", {
@@ -479,6 +496,7 @@ export class WorkerEgress extends Construct {
         resources: AwsCustomResourcePolicy.ANY_RESOURCE,
       }),
       installLatestAwsSdk: false,
+      logGroup: this.customResourceLogs(),
     });
     return lookup.getResponseField("PrefixLists.0.PrefixListId");
   }
@@ -490,9 +508,18 @@ export class WorkerEgress extends Construct {
   private proxy(props: WorkerEgressProps, logGroup: LogGroup) {
     const { vpc, settings } = props;
     const bucket = new Bucket(this, "Rules", {
+      versioned: true,
       blockPublicAccess: BlockPublicAccess.BLOCK_ALL,
       encryption: BucketEncryption.S3_MANAGED,
       enforceSSL: true,
+      // Each sync rewrites the rules; old versions are only needed briefly.
+      lifecycleRules: [
+        {
+          id: "expire-noncurrent-rules",
+          noncurrentVersionExpiration: Duration.days(30),
+          expiredObjectDeleteMarker: true,
+        },
+      ],
     });
     const proxySg = new SecurityGroup(this, "ProxySecurityGroup", {
       vpc,
@@ -790,6 +817,7 @@ export class WorkerEgress extends Construct {
         resources: [firewall.attrFirewallArn],
       }),
       installLatestAwsSdk: false,
+      logGroup: this.customResourceLogs(),
     });
 
     const workerSubnets = azs.map((az, i) => {

@@ -1,27 +1,24 @@
 import { SecretName } from "@kado/protocol";
+import { z } from "zod";
 import type { Coordinator } from "../coordinator";
 import type { IngressReply } from "../ingress";
 import type { SecretStore } from "../secrets";
 import { ADD_LOGIN_VIEW, type SlackApi, type SlackInstallStore } from "./api";
 
 /** Where an "Add login" button was pressed, carried through the modal. */
-interface LoginContext {
-  readonly owner: string;
-  readonly repo: string;
-  readonly channel: string;
-  readonly threadTs: string;
-}
+const LoginContext = z.object({
+  owner: z.string(),
+  repo: z.string(),
+  channel: z.string(),
+  threadTs: z.string(),
+});
+type LoginContext = z.infer<typeof LoginContext>;
 
 const parseContext = (value: string | undefined): LoginContext | undefined => {
   try {
-    const parsed = JSON.parse(value ?? "") as Partial<LoginContext>;
-    if (
-      typeof parsed.owner === "string" &&
-      typeof parsed.repo === "string" &&
-      typeof parsed.channel === "string" &&
-      typeof parsed.threadTs === "string"
-    ) {
-      return parsed as LoginContext;
+    const parsed = LoginContext.safeParse(JSON.parse(value ?? ""));
+    if (parsed.success) {
+      return parsed.data;
     }
   } catch {
     // Not one of Kado's buttons.
@@ -30,20 +27,29 @@ const parseContext = (value: string | undefined): LoginContext | undefined => {
 };
 
 /** What Slack sends when someone submits a modal, as far as Kado reads it. */
+export const SubmittedView = z.object({
+  callback_id: z.string().optional(),
+  private_metadata: z.string().optional(),
+  state: z
+    .object({
+      values: z
+        .record(
+          z.string(),
+          z.record(
+            z.string(),
+            z.object({ value: z.string().nullable().optional() }),
+          ),
+        )
+        .optional(),
+    })
+    .optional(),
+});
+
 export interface ViewSubmission {
   readonly type: "view_submission";
   readonly team?: { id: string };
   readonly user?: { id: string };
-  readonly view?: {
-    readonly callback_id?: string;
-    readonly private_metadata?: string;
-    readonly state?: {
-      readonly values?: Record<
-        string,
-        Record<string, { value?: string | null }>
-      >;
-    };
-  };
+  readonly view?: z.infer<typeof SubmittedView>;
 }
 
 const input = (

@@ -74,7 +74,7 @@ export class GitHubCardSurface implements CardSurface {
   public async openPullRequest(record: WorkflowRunRecord, marker: string) {
     const issue = issueOf(record);
     const change = record.change;
-    if (!change) return;
+    if (!change?.branch) return;
     const head = `${issue.owner}:${change.branch}`;
     const pulls = `/repos/${issue.repo}/pulls`;
     const open = await this.app.request<Array<unknown>>(

@@ -1,6 +1,8 @@
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { JsonValue } from "@kado/protocol";
+import { z } from "zod";
 import type {
   AgentAdapter,
   ConfigCheck,
@@ -9,7 +11,13 @@ import type {
   RunResult,
   SessionFile,
 } from "./adapter";
+import { checkConfig } from "./adapter";
 import { claudeInstallStatus } from "./claude-install";
+import {
+  claudeCentralHookSettings,
+  translateDisallowedToolsForClaude,
+} from "./hooks/claude-shim";
+import { DEFAULT_CENTRAL_HOOK_EVENTS } from "./hooks/protocol";
 import {
   buildPrompt,
   discoverBinary,
@@ -18,10 +26,12 @@ import {
   processOptions,
   runProcess,
   finalSummary,
+  jsonText,
   truncate,
 } from "./cli";
 import { claudeLocalEnv } from "./local";
 import { assertNoLinks, readFileNoFollow, writeFileNoFollow } from "./safe-fs";
+import { CLAUDE_SKILL_GUARDRAILS } from "./skills";
 import { StreamUsage, tokensOf, usageOfResult } from "./usage";
 
 /** Where Claude Code keeps its settings and sessions. */
@@ -36,44 +46,110 @@ export const CLAUDE_PERMISSION_MODES = [
   "plan",
 ] as const;
 
-export interface ClaudeCodeConfig {
-  readonly bin?: string;
-  readonly model?: string;
+export const ClaudeCodeConfig = z.strictObject({
+  bin: z.string().optional(),
+  model: z.string().optional(),
   /**
    * Defaults to acceptEdits: file edits proceed, anything else the profile
    * has not allowed is denied rather than prompted for.
    */
-  readonly permissionMode?: (typeof CLAUDE_PERMISSION_MODES)[number];
-  readonly allowedTools?: ReadonlyArray<string>;
-}
+  permissionMode: z.enum(CLAUDE_PERMISSION_MODES).optional(),
+  allowedTools: z.array(z.string()).readonly().optional(),
+});
+export type ClaudeCodeConfig = z.infer<typeof ClaudeCodeConfig>;
+
+const ClaudeContentBlock = z.looseObject({
+  type: z.string().optional().catch(undefined),
+  name: JsonValue.optional(),
+});
+
+const ClaudeAssistantMessage = z.looseObject({
+  id: z.string().optional().catch(undefined),
+  model: z.string().optional().catch(undefined),
+  usage: JsonValue.optional(),
+  content: z.array(ClaudeContentBlock).catch([]),
+});
+
+const ClaudeResultFields = z.looseObject({
+  num_turns: z.number().catch(0),
+  duration_ms: z.number().catch(0),
+  result: JsonValue.optional(),
+  usage: JsonValue.optional(),
+  modelUsage: z.record(z.string(), JsonValue).catch({}),
+  is_error: z.boolean().catch(false),
+  permission_denials: z.array(JsonValue).catch([]),
+});
+
+const ClaudeBaseLine = z.looseObject({
+  session_id: z.string().optional().catch(undefined),
+  type: z.string().optional().catch(undefined),
+});
+
+const ClaudeStreamEvent = z.discriminatedUnion("type", [
+  z.looseObject({
+    type: z.literal("system"),
+    subtype: z.string().optional().catch(undefined),
+    model: JsonValue.optional(),
+    claude_code_version: JsonValue.optional(),
+  }),
+  z.looseObject({
+    type: z.literal("assistant"),
+    message: ClaudeAssistantMessage.optional().catch(undefined),
+  }),
+  z.looseObject({
+    type: z.literal("result"),
+  }),
+]);
+
+const Denial = z.object({
+  tool_name: z.string().optional(),
+  tool_input: z.object({ command: JsonValue.optional() }).optional(),
+});
 
 /**
  * What Claude Code was denied, short enough to keep: the tool, and for a
  * command its first two words (`Bash: sudo apt-get`). The rest of a
  * command can hold a token, so it's never kept.
  */
-export const deniedActions = (denials: unknown): Array<string> =>
+export const deniedActions = (denials: JsonValue | undefined): Array<string> =>
   (Array.isArray(denials) ? denials : []).slice(0, 20).map((d) => {
-    const { tool_name, tool_input } = (d ?? {}) as {
-      tool_name?: unknown;
-      tool_input?: { command?: unknown };
-    };
-    const tool = String(tool_name ?? "unknown");
-    const command =
-      typeof tool_input?.command === "string"
-        ? tool_input.command.trim().split(/\s+/).slice(0, 2).join(" ")
-        : "";
+    const parsed = Denial.safeParse(d ?? {});
+    const { tool_name, tool_input } = parsed.success ? parsed.data : {};
+    const tool = tool_name ?? "unknown";
+    const command = z
+      .string()
+      .catch("")
+      .parse(tool_input?.command)
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .join(" ");
     return command ? `${tool}: ${command}` : tool;
   });
 
 /**
- * Each Bash command starts at the worktree root, so a run never ends with
- * its shell in a subfolder. A repository's hooks run from the shell's
- * folder; one with a relative path (`.claude/usage.log`) fails from a
- * subfolder, the failure is saved in the session, and a resumed run then
- * spends its final message, which Kado posts, on the hook.
+ * Default environment flags for headless Claude Code runs (`2.1.345+`):
+ * - `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`: keeps each Bash command at the
+ *   worktree root so relative repo hooks do not fail from a subfolder.
+ * - `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`: prevents `--resume` from halting on
+ *   credential/account changes in non-interactive runs.
+ * - `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK`: prevents automatic step-down to
+ *   models outside `ModelProxy`'s grant allowlist (HTTP 403).
+ * - `CLAUDE_CODE_MODEL_CATALOG=off`: skips remote catalog fetches behind egress
+ *   proxies (avoids startup stalls).
+ * - `CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT=0`: preserves full system prompt on
+ *   Bedrock inference profile IDs.
+ * - `CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP=1`: recovers automatically from a
+ *   damaged `~/.claude.json` in headless mode.
  */
-export const CLAUDE_ENV = { CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1" };
+export const CLAUDE_ENV = {
+  CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1",
+  CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: "1",
+  CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
+  CLAUDE_CODE_MODEL_CATALOG: "off",
+  CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT: "0",
+  CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP: "1",
+};
 
 /**
  * The Playwright MCP server QA runs drive the browser with, published at
@@ -136,12 +212,6 @@ const NO_ATTRIBUTION = {
   attribution: { commit: "", pr: "" },
 };
 
-/** Web tools a build run with the browser may not use: it browses only the app. */
-export const BROWSER_DISALLOWED_TOOLS: ReadonlyArray<string> = [
-  "WebFetch",
-  "WebSearch",
-];
-
 /**
  * Playwright MCP tools that execute arbitrary code or install binaries on the
  * browser host. Disallowed in every run that attaches the browser, in addition
@@ -153,16 +223,6 @@ export const PLAYWRIGHT_DISALLOWED_TOOLS: ReadonlyArray<string> = [
 ];
 
 /**
- * The tools a run of each kind may not use, beyond its permission mode. A
- * QA run browses only the app, so it gets no web tools; a review or QA run
- * reads and never edits.
- */
-export const KIND_DISALLOWED_TOOLS: Record<string, ReadonlyArray<string>> = {
-  qa: ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"],
-  review: ["Edit", "Write", "NotebookEdit"],
-};
-
-/**
  * The settings Kado passes with --settings: no attribution, and with a
  * guard hook, a PreToolUse hook on every tool that asks the worker first,
  * and a PostToolUse hook on every tool, so a host the egress proxy refused
@@ -170,9 +230,13 @@ export const KIND_DISALLOWED_TOOLS: Record<string, ReadonlyArray<string>> = {
  * Settings given on the command line come before the repository's own, so
  * the repository can't turn the hook off.
  */
-export const claudeSettings = (guardHook?: string): string =>
+export const claudeSettings = (
+  guardHook?: string,
+  skillGuardrails = false,
+): string =>
   JSON.stringify({
     ...NO_ATTRIBUTION,
+    ...(skillGuardrails ? CLAUDE_SKILL_GUARDRAILS : {}),
     ...(guardHook
       ? {
           disableAllHooks: false,
@@ -203,24 +267,29 @@ export const claudeSettings = (guardHook?: string): string =>
  * total for the process. Errors and denials come from every turn.
  */
 export const resultOfTurns = (
-  results: ReadonlyArray<Record<string, unknown>>,
-): Record<string, unknown> | undefined => {
-  if (results.length <= 1) return results[0];
+  results: ReadonlyArray<Record<string, JsonValue>>,
+): Record<string, JsonValue> | undefined => {
+  if (results.length <= 1) {
+    return results[0];
+  }
+
   const last = results[results.length - 1]!;
-  const add = (key: string) =>
-    results.reduce(
-      (n, r) => n + (typeof r[key] === "number" ? (r[key] as number) : 0),
-      0,
-    );
-  const tokens = results.map((r) => tokensOf(r.usage));
+  const parsed = results.map((r) => ClaudeResultFields.parse(r));
+  const tokens = parsed.map((r) => tokensOf(r.usage));
+  const modelUsage: Record<string, JsonValue> = {};
+
+  for (const r of parsed) {
+    Object.assign(modelUsage, r.modelUsage);
+  }
+
   return {
     ...last,
-    result: results
-      .map((r) => String(r.result ?? "").trim())
+    result: parsed
+      .map((r) => jsonText.parse(r.result).trim())
       .filter(Boolean)
       .join("\n\n"),
-    num_turns: add("num_turns"),
-    duration_ms: add("duration_ms"),
+    num_turns: parsed.reduce((n, r) => n + r.num_turns, 0),
+    duration_ms: parsed.reduce((n, r) => n + r.duration_ms, 0),
     usage: {
       input_tokens: tokens.reduce((n, t) => n + t.inputTokens, 0),
       output_tokens: tokens.reduce((n, t) => n + t.outputTokens, 0),
@@ -233,15 +302,84 @@ export const resultOfTurns = (
         0,
       ),
     },
-    modelUsage: Object.assign(
-      {},
-      ...results.map((r) => (r.modelUsage ?? {}) as object),
-    ),
-    is_error: last.is_error === true,
-    permission_denials: results.flatMap((r) =>
-      Array.isArray(r.permission_denials) ? r.permission_denials : [],
-    ),
+    modelUsage,
+    is_error: parsed.at(-1)?.is_error ?? false,
+    permission_denials: parsed.flatMap((r) => r.permission_denials),
   };
+};
+
+const emitClaudeSession = (
+  context: RunContext,
+  event: Extract<z.infer<typeof ClaudeStreamEvent>, { type: "system" }>,
+): void => {
+  if (event.subtype !== "init") {
+    return;
+  }
+
+  const data: Record<string, JsonValue> = {};
+
+  if (event.model !== undefined) {
+    data.model = event.model;
+  }
+
+  if (event.claude_code_version !== undefined) {
+    data.version = event.claude_code_version;
+  }
+
+  context.emit({ type: "agent.session", data });
+};
+
+const emitToolBlock = (
+  context: RunContext,
+  block: z.infer<typeof ClaudeContentBlock>,
+): void => {
+  if (block.type !== "tool_use") {
+    return;
+  }
+
+  const data: Record<string, JsonValue> = {};
+
+  if (block.name !== undefined) {
+    data.name = block.name;
+  }
+
+  context.emit({ type: "agent.tool", data });
+};
+
+const emitClaudeTools = (
+  context: RunContext,
+  event: Extract<z.infer<typeof ClaudeStreamEvent>, { type: "assistant" }>,
+): void => {
+  for (const block of event.message?.content ?? []) {
+    emitToolBlock(context, block);
+  }
+};
+
+const dispatchClaudeEvent = (
+  raw: Record<string, JsonValue>,
+  context: RunContext,
+  acc: { seen: StreamUsage; results: Array<Record<string, JsonValue>> },
+): void => {
+  const parsed = ClaudeStreamEvent.safeParse(raw);
+
+  if (!parsed.success) {
+    return;
+  }
+
+  if (parsed.data.type === "system") {
+    emitClaudeSession(context, parsed.data);
+
+    return;
+  }
+
+  if (parsed.data.type === "assistant") {
+    acc.seen.see(raw.message);
+    emitClaudeTools(context, parsed.data);
+
+    return;
+  }
+
+  acc.results.push(raw);
 };
 
 /**
@@ -260,6 +398,9 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     cancellation: true,
     qa: true,
     guardHooks: true,
+    centralHooks: true,
+    hookEvents: DEFAULT_CENTRAL_HOOK_EVENTS,
+    contextInjection: true,
   };
 
   public constructor(private readonly config: ClaudeCodeConfig = {}) {}
@@ -284,25 +425,22 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     return { ...found, detail: install.detail };
   }
 
-  public validateConfig(config: Record<string, unknown>): ConfigCheck {
-    const problems: Array<string> = [];
-    const mode = config.permissionMode;
-    if (
-      mode !== undefined &&
-      !CLAUDE_PERMISSION_MODES.includes(
-        mode as ClaudeCodeConfig["permissionMode"] & string,
-      )
-    ) {
-      problems.push(
-        `permissionMode must be one of ${CLAUDE_PERMISSION_MODES.join(", ")}`,
-      );
+  public validateConfig(config: Record<string, JsonValue>): ConfigCheck {
+    const check = checkConfig(ClaudeCodeConfig, config);
+    if (!check.ok) {
+      return check;
     }
-    if (mode === "plan") {
-      problems.push(
-        "permissionMode plan makes no changes; use it only for reports",
-      );
+
+    if (config.permissionMode === "plan") {
+      return {
+        ok: false,
+        problems: [
+          "permissionMode plan makes no changes; use it only for reports",
+        ],
+      };
     }
-    return { ok: problems.length === 0, problems };
+
+    return check;
   }
 
   public async run(context: RunContext): Promise<RunResult> {
@@ -315,12 +453,29 @@ export class ClaudeCodeAdapter implements AgentAdapter {
       ...(qa ? ["mcp__playwright"] : []),
     ];
     const disallowed = [
-      ...(context.disallowedTools ?? []),
-      ...(qa ? PLAYWRIGHT_DISALLOWED_TOOLS : []),
+      ...new Set([
+        ...(context.disallowedTools ?? []),
+        ...(context.activePhase
+          ? translateDisallowedToolsForClaude(
+              context.activePhase.permissions.disallowedTools,
+              context.activePhase.permissions,
+            )
+          : []),
+        ...(qa ? PLAYWRIGHT_DISALLOWED_TOOLS : []),
+      ]),
     ];
+    const settingsJson = context.hookEndpoint
+      ? claudeCentralHookSettings(
+          context.hookEndpoint,
+          NO_ATTRIBUTION,
+          context.skillsMaterialized,
+        )
+      : claudeSettings(context.guardHook, context.skillsMaterialized);
     const argv = [
       "-p",
-      ...(context.resume ? ["--resume", context.resume.sessionId] : []),
+      ...(context.resume
+        ? ["--resume", context.resume.sessionId, "--allow-account-switch"]
+        : []),
       "--output-format",
       "stream-json",
       "--verbose",
@@ -329,7 +484,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
       // Kado is the author of its commits and PRs, like a person: no
       // co-author trailer or "Generated with" line when the agent commits.
       "--settings",
-      claudeSettings(context.guardHook),
+      settingsJson,
       // The target repo's .claude/settings.json (deny rules, hooks) is not
       // Kado's: load user settings only. CLAUDE.md and --settings still load.
       "--setting-sources",
@@ -344,6 +499,9 @@ export class ClaudeCodeAdapter implements AgentAdapter {
       ...(disallowed.length ? ["--disallowedTools", ...disallowed] : []),
       // The request's images sit outside the workspace; let it read them.
       ...(context.attachments ? ["--add-dir", context.attachments.dir] : []),
+      ...(context.screenshotsDir && !qa
+        ? ["--add-dir", context.screenshotsDir]
+        : []),
       // QA: the browser, and only it, from Kado's own MCP config; the
       // screenshots folder sits outside the workspace.
       ...(qa
@@ -365,7 +523,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
 
     // A background command finishing wakes the agent for another turn, and
     // each turn ends with its own result event: all of them are the run.
-    const results: Array<Record<string, unknown>> = [];
+    const results: Array<Record<string, JsonValue>> = [];
     let sessionId: string | undefined;
     const seen = new StreamUsage();
 
@@ -381,40 +539,21 @@ export class ClaudeCodeAdapter implements AgentAdapter {
         // A local Anthropic-compatible server.
         ...(context.localModel ? claudeLocalEnv(context.localModel) : {}),
       },
-      stdin:
-        context.resume?.prompt ??
-        buildPrompt(
-          context.assignment,
-          context.attachments,
-          context.environment,
-          context.qa,
-        ),
+      stdin: context.resume?.prompt ?? buildPrompt(context),
       onLine: (line) => {
-        const event = parseJson(line);
-        if (!event) return;
-        if (typeof event.session_id === "string") sessionId = event.session_id;
-        if (event.type === "system" && event.subtype === "init") {
-          context.emit({
-            type: "agent.session",
-            data: {
-              model: event.model,
-              version: event.claude_code_version,
-            },
-          });
-        } else if (event.type === "assistant") {
-          seen.see(event.message);
-          // Tool names only: inputs can hold code or secrets.
-          const content = (
-            event.message as { content?: Array<Record<string, unknown>> }
-          )?.content;
-          for (const block of content ?? []) {
-            if (block.type === "tool_use") {
-              context.emit({ type: "agent.tool", data: { name: block.name } });
-            }
-          }
-        } else if (event.type === "result") {
-          results.push(event);
+        const raw = parseJson(line);
+
+        if (!raw) {
+          return;
         }
+
+        const base = ClaudeBaseLine.safeParse(raw);
+
+        if (base.success && base.data.session_id) {
+          sessionId = base.data.session_id;
+        }
+
+        dispatchClaudeEvent(raw, context, { seen, results });
       },
     });
 
@@ -451,7 +590,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
       },
     });
     const summary = finalSummary(
-      String(result.result ?? ""),
+      jsonText.parse(result.result),
       context.assignment,
     );
     if (result.is_error === true) {

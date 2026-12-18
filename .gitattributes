@@ -4,6 +4,7 @@
 /.gitattributes linguist-generated
 /.github/workflows/ci.yml linguist-generated
 /.github/workflows/egress-image.yml linguist-generated
+/.github/workflows/infra-gcp.yml linguist-generated
 /.github/workflows/release.yml linguist-generated
 /.gitignore linguist-generated
 /.npmignore linguist-generated

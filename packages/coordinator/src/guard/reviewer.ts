@@ -4,7 +4,14 @@ import {
   ReviewVerdict,
   type GuardReview,
 } from "@kado/protocol";
+import { z } from "zod";
 import type { ChatModel } from "../assistant/model";
+
+/** The reviewer model's answer: each field is checked where it's used. */
+const ReviewerReply = z.object({
+  verdict: z.unknown().optional(),
+  reason: z.string().nullish(),
+});
 
 /**
  * The guard's reviewer: a small, cheap model that judges only actions
@@ -85,14 +92,13 @@ export const reviewAction = async (
     const raw = reply.message.content
       .flatMap((b) => ("text" in b ? [b.text] : []))
       .join("");
-    const json = JSON.parse(/\{[\s\S]*\}/.exec(raw)?.[0] ?? "{}") as {
-      verdict?: unknown;
-      reason?: unknown;
-    };
+    const json = ReviewerReply.parse(
+      JSON.parse(/\{[\s\S]*\}/.exec(raw)?.[0] ?? "{}"),
+    );
     const verdict = ReviewVerdict.safeParse(json.verdict);
     return {
       verdict: verdict.success ? verdict.data : "ask",
-      reason: String(json.reason ?? "").slice(0, 500) || "no reason given",
+      reason: (json.reason ?? "").slice(0, 500) || "no reason given",
     };
   } catch {
     return { verdict: "ask", reason: "the reviewer couldn't answer" };

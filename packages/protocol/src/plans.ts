@@ -63,40 +63,30 @@ export const PLAN_INSTRUCTIONS = [
 
 /** Whether instructions ask for an approved plan that hasn't been approved. */
 export const planPending = (a: {
-  readonly instructions: string;
+  readonly instructions?: string;
   readonly planApproved?: boolean;
-}): boolean => a.instructions.includes(PLAN_MARKER) && !a.planApproved;
+}): boolean =>
+  Boolean(a.instructions?.includes(PLAN_MARKER)) && !a.planApproved;
 
 const APPROVAL =
-  /^\W*(approved?|lgtm|looks good( to me)?|go ahead|ship it|yes,? approved?)\W*$/i;
+  /^(?:approved?|lgtm|looks good(?: to me)?|go ahead|ship it|yes,?\s+approved?)[.!]*$/i;
 
 /** Whether a reply approves the plan, rather than commenting on it. */
 export const approvesPlan = (reply: string): boolean =>
   APPROVAL.test(reply.trim());
 
-const PICK_LEAD =
-  /^\W*(?:(?:i\s+)?(?:would\s+)?(?:pick|choose|prefer|want|like|go\s+with|let'?s\s+(?:go\s+with|do))\s+)?(?:the\s+)?(option\s+)?([a-c1-3])\b/i;
-const ANOTHER_OPTION =
-  /\boption\s+[a-c1-3]\b|\b(?:and|or|vs\.?|versus)\s+[a-c1-3]\b|&\s*[a-c1-3]\b/i;
-
-// Words that make what follows the option feedback on it, not a pick.
-const FEEDBACK =
-  /\b(?:no|not|too|but|instead|maybe|or|off|again|wrong|bad|busy|redo|change|fix|revise|try)\b|n't|[?/]/i;
+// Complete affirmative option picks only; trailing prose is treated as feedback.
+const PICK =
+  /^(?:(?:i(?:'d|\s+would)?\s+)?(?:pick|choose|prefer|want|use|go\s+with|let'?s\s+(?:go\s+with|do|pick|use))\s+)?(?:the\s+)?(?:option\s+)?([a-c1-3])(?:,?\s+please)?[.!]*$/i;
 
 /**
- * The option a reply picks, "A" to "C" (or 1 to 3 as such). Only when the
- * reply leads with it: "not option A" isn't a pick, and a reply naming two
- * options is feedback.
+ * The option a reply picks, "A" to "C" (or 1 to 3 as such). Only complete
+ * affirmative replies count; trailing prose is treated as feedback.
  */
 export const pickedOption = (reply: string): string | undefined => {
-  const text = reply.trim();
-  const lead = PICK_LEAD.exec(text);
-  if (!lead) return undefined;
-  const rest = text.slice(lead[0].length);
-  // A bare letter is the whole reply; "option A" may carry a reason.
-  if (!lead[1] && /\w/.test(rest)) return undefined;
-  if (ANOTHER_OPTION.test(rest) || FEEDBACK.test(rest)) return undefined;
-  const label = lead[2].toUpperCase();
+  const match = PICK.exec(reply.trim());
+  if (!match) return undefined;
+  const label = match[1].toUpperCase();
   return /[1-3]/.test(label) ? String.fromCharCode(64 + Number(label)) : label;
 };
 
@@ -145,7 +135,7 @@ export const planDecision = (
     if (option) {
       return {
         approved: true,
-        told: `Option ${option} is picked${approvesPlan(reply) ? "" : `: ${reply.trim().slice(0, 500)}`}. Build option ${option} now, check your work, and finish as usual.`,
+        told: `Option ${option} is picked. Build option ${option} now, check your work, and finish as usual.`,
       };
     }
   }

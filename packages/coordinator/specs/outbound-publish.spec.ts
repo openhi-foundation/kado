@@ -1,10 +1,14 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { setDecoyKey } from "@kado/protocol";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+
+beforeAll(() => setDecoyKey("test-decoy-key-".padEnd(40, "k")));
+afterAll(() => setDecoyKey(undefined));
 import {
   OutboundHeld,
   scanGitHub,
   setOutboundGate,
   withRunSecrets,
-} from "../src";
+} from "../src/guard/outbound";
 
 // Built at run time, so nothing here looks like a credential to a scanner.
 const TOKEN = `ghp_${"aB3dE5gH7j".repeat(4)}`;

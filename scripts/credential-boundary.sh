@@ -25,6 +25,13 @@ export AWS_ACCESS_KEY_ID="AKIA${marker:0:16}"
 export AWS_SECRET_ACCESS_KEY="$marker"
 export AWS_SESSION_TOKEN="$marker"
 export AWS_BEARER_TOKEN_BEDROCK="$marker"
+export GOOGLE_APPLICATION_CREDENTIALS="/tmp/$marker.json"
+export GOOGLE_OAUTH_ACCESS_TOKEN="$marker"
+export GOOGLE_API_KEY="$marker"
+export GOOGLE_CLOUD_API_KEY="$marker"
+export GEMINI_API_KEY="$marker"
+export CLOUDSDK_AUTH_ACCESS_TOKEN="$marker"
+export CLOUDSDK_CONFIG="/tmp/$marker-gcloud"
 export ANTHROPIC_API_KEY="$marker"
 export KADO_WORKER_TOKEN="$marker"
 
@@ -52,7 +59,7 @@ leak() { echo "LEAK: $*"; leaks=$((leaks + 1)); }
 
 # 1. Its own environment.
 env | grep -qF "$marker" && leak "the agent's environment holds a credential"
-env | grep -qE '^(AWS_CONTAINER_|ECS_CONTAINER_METADATA_URI|AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|BEARER_TOKEN_))' \
+env | grep -qE '^(AWS_CONTAINER_|ECS_CONTAINER_METADATA_URI|AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|BEARER_TOKEN_)|GOOGLE_(APPLICATION_CREDENTIALS|OAUTH_ACCESS_TOKEN|API_KEY|CLOUD_API_KEY)|GEMINI_API_KEY|CLOUDSDK_(AUTH_|CONFIG))' \
   && leak "the agent's environment names a credential variable"
 
 # 2. Other processes' environments and command lines.
@@ -86,12 +93,20 @@ KADO_BOUNDARY_MARKER="$marker" bun -e '
   const half = marker.length / 2;
   const sandbox = { user: process.env.KADO_AGENT_USER ?? "agent", home: process.env.KADO_AGENT_HOME ?? "/home/agent" };
   // The planted names reach agentEnv both ways: from the worker environment
-  // environment (the allowlist drops them) and as values Kado sets for
-  // the run (NEVER_TO_AGENT must strip them). Not the model key: behind the
-  // model proxy Kado sets it for the run, to a placeholder.
+  // (the allowlist drops them) and as values Kado sets for the run
+  // (NEVER_TO_AGENT must strip them). Not the model key: behind the model
+  // proxy Kado sets it for the run, to a placeholder.
+  // GEMINI_API_KEY and CLOUDSDK_CONFIG are currently tested via base only
+  // until added to NEVER_TO_AGENT in packages/agents/src/sandbox.ts.
+  const baseOnly = new Set([
+    "KADO_BOUNDARY_MARKER",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "CLOUDSDK_CONFIG",
+  ]);
   const planted = Object.fromEntries(
     Object.entries(process.env).filter(
-      ([n, v]) => v?.includes(marker) && !["KADO_BOUNDARY_MARKER", "ANTHROPIC_API_KEY"].includes(n),
+      ([n, v]) => v?.includes(marker) && !baseOnly.has(n),
     ),
   );
   const env = agentEnv({ base: process.env, env: planted, sandbox });

@@ -1,0 +1,117 @@
+{
+  "rules": {
+    "anti-slop/no-as-never-in-processors": "error",
+    "anti-slop/no-code-mode-require-approval": "error",
+    "anti-slop/no-hand-rolled-processor-interfaces": "error",
+    "anti-slop/no-hand-rolled-ui-command-dtos": "error",
+    "anti-slop/no-hardcoded-ai-models": "error",
+    "anti-slop/no-mastra-mimicry": "error",
+    "anti-slop/no-synthetic-ui-telemetry": "error",
+    "anti-slop/no-untyped-workflow-serializer": "error",
+    "anti-slop/no-opaque-step-wrappers": "error"
+  },
+  "overrides": [
+    {
+      "files": ["**/server/src/mastra/processors/**"],
+      "excludeFiles": [
+        "**/server/src/mastra/processors/**/*.test.ts",
+        "**/server/src/mastra/processors/**/loaders/**"
+      ],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["node:*", "fs"],
+                "message": "processors/ may not import node:* or fs; move edge I/O into loaders/."
+              }
+            ]
+          }
+        ],
+        "no-restricted-globals": ["error", "fetch"]
+      }
+    },
+    {
+      "files": ["**/domain/**", "**/schemas/**", "**/config/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["@mastra/*", "node:*", "fs", "child_process", "net", "http", "https"],
+                "message": "domain/, schemas/, config/ are pure: keep Mastra and I/O in loaders/ or steps/."
+              },
+              {
+                "group": [
+                  "**/loaders/**",
+                  "**/steps/**",
+                  "**/workflows/**",
+                  "**/agents/**",
+                  "**/tools/**"
+                ],
+                "message": "Pure layers may not depend on loaders, steps, workflows, agents, or tools."
+              }
+            ]
+          }
+        ],
+        "no-restricted-globals": ["error", "fetch", "process", "Bun", "console"]
+      }
+    },
+    {
+      "files": ["**/loaders/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/domain/**", "**/steps/**", "**/workflows/**", "**/agents/**"],
+                "message": "loaders/ own edge I/O only; keep domain logic and Mastra orchestration outside."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/workflows/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["node:*", "fs", "**/loaders/**", "**/agents/**"],
+                "message": "workflows/ compose steps and subworkflows only; move I/O and agents into steps/."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/steps/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/workflows/**"],
+                "message": "steps/ may not import workflows/; compose subworkflows inside workflows/."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/ai-models.ts", "**/*.test.ts", "**/*.test.tsx", "**/__tests__/**"],
+      "rules": {
+        "anti-slop/no-hardcoded-ai-models": "off"
+      }
+    }
+  ]
+}

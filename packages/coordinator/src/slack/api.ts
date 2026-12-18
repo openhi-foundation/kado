@@ -1,26 +1,42 @@
 import { createHmac } from "node:crypto";
+import { z } from "zod";
 import type { Coordinator } from "../coordinator";
 import { CoordinatorError } from "../errors";
 import { hitRule } from "../guard/log";
 import { outboundGate, scanSlack } from "../guard/outbound";
 import { safeEqual } from "../ids";
+import { textValue } from "../text";
 
 /** The Slack app's own credentials, stored with `kado slack connect`. */
-export interface SlackAppSettings {
-  readonly signingSecret: string;
-  readonly clientId: string;
-  readonly clientSecret: string;
-}
+export const SlackAppSettings = z.object({
+  signingSecret: z.string(),
+  clientId: z.string(),
+  clientSecret: z.string(),
+});
+export type SlackAppSettings = z.infer<typeof SlackAppSettings>;
 
 /** One workspace's install of the app: its bot token and who the bot is. */
-export interface SlackInstall {
-  readonly team: string;
-  readonly teamName?: string;
-  readonly botToken: string;
-  readonly botUserId: string;
-  readonly appId?: string;
-  readonly installedAt: string;
-}
+export const SlackInstall = z.object({
+  team: z.string(),
+  teamName: z.string().optional(),
+  botToken: z.string(),
+  botUserId: z.string(),
+  appId: z.string().optional(),
+  installedAt: z.string(),
+});
+export type SlackInstall = z.infer<typeof SlackInstall>;
+
+/** Every workspace's install, by team id, as the installs secret keeps them. */
+export const SlackInstalls = z.record(z.string(), SlackInstall);
+
+/**
+ * Where a held post went, as Slack answered: its channel and timestamp,
+ * so the notice can be replaced. Either may be missing from an answer.
+ */
+const HeldPostAnswer = z.object({
+  ts: z.string().optional(),
+  channel: z.string().optional(),
+});
 
 /** Bot tokens by workspace: Secrets Manager in the cloud, memory in specs. */
 export interface SlackInstallStore {
@@ -122,7 +138,8 @@ export class SlackApi {
     const scan = scanSlack(method, args);
     if (scan.kind === "held") {
       const result = await this.call<T>(method, token, scan.args);
-      const sent = result as unknown as { ts?: string; channel?: string };
+      const read = HeldPostAnswer.safeParse(result);
+      const sent = read.success ? read.data : {};
       const channel = String(sent.channel ?? args.channel ?? "");
       const ts = String(sent.ts ?? args.ts ?? "");
       await outboundGate()?.held({
@@ -270,6 +287,34 @@ export const linkRefs = (
     )
     .join("");
 
+/** A parenthetical that reads like an issue title: long, not a short status. */
+const looksLikeTitle = (paren: string): boolean => {
+  const inner = paren.trim().slice(1, -1).trim();
+  return inner.length > 30 || inner.split(/\s+/).length >= 4;
+};
+
+/**
+ * Check-in links read as `<url|repo#N>`: the owner prefix is dropped from a
+ * GitHub issue or PR link's label, and so is a title-like parenthetical after
+ * it. A label whose `#N` isn't the URL's number is left as written.
+ */
+export const shortenRefLabels = (text: string): string =>
+  text.replace(
+    /<(https:\/\/github\.com\/[^/|>\s]+\/([^/|>\s]+)\/(?:issues|pull)\/(\d+))\|([^|>\n]*#(\d+))>(\s*\([^()\n]*\))?/g,
+    (
+      whole,
+      url: string,
+      repo: string,
+      number: string,
+      label: string,
+      labelNumber: string,
+      paren?: string,
+    ) =>
+      labelNumber !== number || !/^(?:[\w.-]+\/)?(?:[\w.-]+)?#\d+$/.test(label)
+        ? whole
+        : `<${url}|${repo}#${number}>${paren && !looksLikeTitle(paren) ? paren : ""}`,
+  );
+
 /**
  * Issue and PR references still not links, outside code, URLs and Slack
  * links: `#12`, `repo#12` or `owner/repo#12`, as written.
@@ -349,12 +394,11 @@ export const linkedAfterRun = async (
   repository?: string,
   log: (line: Record<string, unknown>) => void = (line) =>
     console.log(JSON.stringify(line)),
+  repositories?: ReadonlyArray<string>,
 ): Promise<string> => {
-  const linked = mrkdwn(
-    text,
-    repository,
-    await workspaceRepositories(coordinator, team),
-  );
+  const known =
+    repositories ?? (await workspaceRepositories(coordinator, team));
+  const linked = mrkdwn(text, repository, known);
   const refs = unlinkedRefs(linked);
   if (refs.length) log({ msg: "kado.unlinked_refs", team, refs });
   return linked;
@@ -369,7 +413,9 @@ export const repositoryOf = (task: {
   readonly source: { readonly context?: Record<string, unknown> };
 }): string | undefined => {
   const c = task.source.context ?? {};
-  return c.owner && c.repo ? `${String(c.owner)}/${String(c.repo)}` : undefined;
+  return c.owner && c.repo
+    ? `${textValue.parse(c.owner)}/${textValue.parse(c.repo)}`
+    : undefined;
 };
 
 /** A Slack user mention's id: `<@U123>` or `<@U123|Name>`. */

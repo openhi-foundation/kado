@@ -8,7 +8,6 @@
     "deploy": "projen deploy",
     "destroy": "projen destroy",
     "diff": "projen diff",
-    "eslint": "projen eslint",
     "package": "projen package",
     "post-compile": "projen post-compile",
     "pre-compile": "projen pre-compile",
@@ -22,24 +21,18 @@
   "devDependencies": {
     "@types/bun": "*",
     "@types/node": "^24",
-    "@typescript-eslint/eslint-plugin": "^8",
-    "@typescript-eslint/parser": "^8",
     "aws-cdk": "2.1145.0",
     "esbuild": "^0.28.2",
-    "eslint": "^9",
-    "eslint-config-prettier": "^10.1.8",
-    "eslint-import-resolver-typescript": "^4.4.5",
-    "eslint-plugin-import": "^2.32.0",
-    "eslint-plugin-prettier": "^5.5.7",
-    "prettier": "^3.9.10",
     "ts-node": "^10.9.2",
     "typescript": "~5.9.3"
   },
   "dependencies": {
+    "@kado/aws": "workspace:*",
     "@kado/coordinator": "workspace:*",
     "@kado/protocol": "workspace:*",
     "aws-cdk-lib": "^2.273.0",
-    "constructs": "^10.5.1"
+    "constructs": "^10.5.1",
+    "zod": "^4.6.0"
   },
   "engines": {
     "node": ">= 24.0.0"

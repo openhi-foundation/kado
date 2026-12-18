@@ -12,8 +12,8 @@ OUT="$ROOT/dist/cli/$VERSION"
 [ -f "$OUT/install.sh" ] || { echo "REFUSING: build it first: scripts/release-cli.sh $VERSION" >&2; exit 3; }
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/base/kado/$VERSION"
-cp "$OUT"/*.gz "$OUT/SHA256SUMS" "$TMP/base/kado/$VERSION/"
+mkdir -p "$TMP/base/kado/releases/$VERSION"
+cp "$OUT"/*.gz "$OUT/SHA256SUMS" "$TMP/base/kado/releases/$VERSION/"
 KADO_DIST_BASE="file://$TMP/base" KADO_ROOT="$TMP/root" KADO_BIN="$TMP/bin" sh "$OUT/install.sh"
 bin="$TMP/root/$VERSION/bin/kado"
 if [ "$(uname -s)" = "Darwin" ]; then

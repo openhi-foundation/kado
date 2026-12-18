@@ -1,6 +1,8 @@
 import { execFile, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { JsonValue } from "@kado/protocol";
+import { z } from "zod";
 import {
   MAX_SCREENSHOTS,
   secretEnvName,
@@ -17,6 +19,7 @@ import type {
 } from "./adapter";
 import {
   agentEnv,
+  MODEL_CREDENTIALS,
   reapSandbox,
   sandboxedCommand,
   type AgentSandbox,
@@ -26,6 +29,12 @@ const exec = promisify(execFile);
 
 const STDERR_TAIL_BYTES = 4096;
 
+/** Human-readable JSON scalar; objects and arrays are not text summaries. */
+export const jsonText = z
+  .union([z.string(), z.number(), z.boolean()])
+  .transform(String)
+  .catch("");
+
 /**
  * What every run with a checkout hears about Kado's guard, so a refusal
  * ends the run cleanly instead of starting a search for a way around it.
@@ -34,24 +43,73 @@ export const GUARD_RULE =
   "- Kado checks each of your tool calls and posts before they run. If one is refused, the run stops there and a person is told what was refused and why. Don't retry it another way or look for a workaround.";
 const KILL_GRACE_MS = 10_000;
 
+export type PromptBuildContext = Pick<
+  RunContext,
+  | "assignment"
+  | "attachments"
+  | "environment"
+  | "qa"
+  | "screenshotsDir"
+  | "activePhase"
+  | "phaseInstructions"
+>;
+
+const isPromptBuildContext = (
+  value: PromptBuildContext | AssignmentSpec,
+): value is PromptBuildContext => "assignment" in value;
+
 /**
  * The instructions every coding agent gets. Kado commits and publishes, so
  * agents are told not to.
  */
-export const buildPrompt = (
+export function buildPrompt(context: PromptBuildContext): string;
+export function buildPrompt(
   assignment: AssignmentSpec,
   attachments?: Attachments,
   environment?: RunContext["environment"],
   qa?: QaContext,
-): string =>
-  [
+  screenshotsDir?: string,
+  activePhase?: RunContext["activePhase"],
+  phaseInstructions?: string,
+): string;
+export function buildPrompt(
+  contextOrAssignment: PromptBuildContext | AssignmentSpec,
+  attachmentsArg?: Attachments,
+  environmentArg?: RunContext["environment"],
+  qaArg?: QaContext,
+  screenshotsDirArg?: string,
+  activePhaseArg?: RunContext["activePhase"],
+  phaseInstructionsArg?: string,
+): string {
+  const {
+    assignment,
+    attachments,
+    environment,
+    qa,
+    screenshotsDir,
+    activePhase,
+    phaseInstructions,
+  }: PromptBuildContext = isPromptBuildContext(contextOrAssignment)
+    ? contextOrAssignment
+    : {
+        assignment: contextOrAssignment,
+        attachments: attachmentsArg,
+        environment: environmentArg,
+        qa: qaArg,
+        screenshotsDir: screenshotsDirArg,
+        activePhase: activePhaseArg,
+        phaseInstructions: phaseInstructionsArg,
+      };
+  const readOnlyPhase =
+    activePhase !== undefined && activePhase.permissions.writes !== "workspace";
+  const body = [
     assignment.kind === "converse"
       ? conversePrompt(assignment)
       : assignment.kind === "review"
         ? reviewPrompt(assignment)
         : assignment.kind === "qa"
           ? qaPrompt(assignment, qa)
-          : codePrompt(assignment, qa),
+          : codePrompt(assignment, qa, screenshotsDir, activePhase),
     // The role's own instructions, from the organization's role in Kado.
     ...(assignment.role?.instructions?.trim()
       ? [
@@ -67,9 +125,12 @@ export const buildPrompt = (
     (assignment.kind === "review" ||
       assignment.kind === "qa" ||
       (assignment.kind ?? "code") === "code")
-      ? ["", environmentSection(environment)]
+      ? ["", environmentSection(environment, readOnlyPhase)]
       : []),
   ].join("\n");
+
+  return phaseInstructions ? `${phaseInstructions}\n\n${body}` : body;
+}
 
 /**
  * What the machine has and how to get what it doesn't, so the agent builds
@@ -78,6 +139,7 @@ export const buildPrompt = (
  */
 export const environmentSection = (
   environment: NonNullable<RunContext["environment"]>,
+  readOnlyPhase = false,
 ): string => {
   const prepared = environment.lines;
   const denied = environment.denied ?? [];
@@ -92,7 +154,9 @@ export const environmentSection = (
     "## Environment",
     "",
     ...(prepared.length ? ["Before you started:", ...prepared, ""] : []),
-    "This machine has git, Node and npm, Bun, pnpm, Python 3, a JDK, a C toolchain and make, jq, ripgrep and the GitHub CLI. Build and run the tests before you finish.",
+    readOnlyPhase
+      ? "This machine has git, Node and npm, Bun, pnpm, Python 3, a JDK, a C toolchain and make, jq, ripgrep and the GitHub CLI."
+      : "This machine has git, Node and npm, Bun, pnpm, Python 3, a JDK, a C toolchain and make, jq, ripgrep and the GitHub CLI. Build and run the tests before you finish.",
     "- Other tool versions: `mise use <tool>@<version>` (Java, Python, Go, Ruby, Clojure, Terraform and many more). Installs are kept for later runs.",
     "- System packages: `sudo apt-get update && sudo apt-get install -y <package>`, unless the repository's `.claude/settings.json` denies `sudo`.",
     ...(denied.length
@@ -336,14 +400,31 @@ export const browserSection = (qa: QaContext): string =>
     "",
   ].join("\n");
 
-const codePrompt = (assignment: AssignmentSpec, qa?: QaContext): string =>
+/** A build run without the browser: where screenshots it took itself go. */
+export const screenshotsSection = (dir: string): string =>
   [
+    "## Screenshots",
+    "",
+    `- If you render the app or a preview and want to show it, save screenshots in ${dir} (absolute file names, PNG, JPEG or WebP, at most ${MAX_SCREENSHOTS}). Kado attaches them to the PR.`,
+    "",
+  ].join("\n");
+
+const codePrompt = (
+  assignment: AssignmentSpec,
+  qa?: QaContext,
+  screenshotsDir?: string,
+  activePhase?: RunContext["activePhase"],
+): string => {
+  const readOnlyPhase =
+    activePhase !== undefined && activePhase.permissions.writes !== "workspace";
+  return [
     `Task: ${assignment.title}`,
     "",
     assignment.instructions,
     "",
     ...(assignment.approach ? [assignment.approach.instructions] : []),
     ...(qa ? [browserSection(qa)] : []),
+    ...(!qa && screenshotsDir ? [screenshotsSection(screenshotsDir)] : []),
     ...(assignment.continueFrom?.length && !assignment.resume
       ? [
           "## Picking up earlier work",
@@ -373,7 +454,14 @@ const codePrompt = (assignment: AssignmentSpec, qa?: QaContext): string =>
       : [
           "- Work only inside the current directory, which is a git worktree made for this task.",
         ]),
-    "- Make the change, then stop. Do not commit, push, or open pull requests; Kado does that.",
+    ...(readOnlyPhase
+      ? [
+          "- Follow the active phase instructions above; do not edit repository source files in this phase.",
+          "- Do not commit, push, or open pull requests; Kado does that.",
+        ]
+      : [
+          "- Make the change, then stop. Do not commit, push, or open pull requests; Kado does that.",
+        ]),
     "- If you cannot complete the task, say why in your final message.",
     "- When something can't be read or a tool refuses, report what you saw (the error or refusal, quoted) and stop there. Don't turn it into a cause you haven't checked, such as \"the app isn't installed\" or \"the permissions need changing\"; say you don't know why when you don't.",
     "- If the work also needs something on GitHub beyond this change, such as a ticket in another repository or organization, a comment, or a reviewer, do it with `kado-assistant` (run it with no arguments to list its tools). Find repositories with it rather than asking: list_repositories and search_issues cover every organization Kado works in. Kado opens your PR and posts your status itself.",
@@ -389,6 +477,7 @@ const codePrompt = (assignment: AssignmentSpec, qa?: QaContext): string =>
     "- End with a short summary of what you changed, written for the person who reviews it. Do not mention commits, pushes, or these rules.",
     "- Then name who should review it, on its own line: `Reviewer: @login - why`. Pick the person best placed to judge this change: who knows the code you touched (recent authors and reviewers in `git log` and `git blame`, CODEOWNERS), who asked for the work, and what `kado-notes` says about the team. Add a second line only when the change spans areas different people own. A team works as `@org/team`. Never Kado. Leave it out if nobody stands out; Kado then asks the repository's usual reviewer once the checks pass.",
   ].join("\n");
+};
 
 /**
  * Report the version the tool itself prints. Never invented.
@@ -429,12 +518,9 @@ export interface ProcessResult {
 /**
  * Credentials an agent in a container gets from the worker's environment
  * when set there, by name only, so values never reach the command line.
+ * Reuses `MODEL_CREDENTIALS` from `./sandbox` as the single source of truth.
  */
-export const CONTAINER_CREDENTIALS = [
-  "ANTHROPIC_API_KEY",
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "OPENAI_API_KEY",
-];
+export const CONTAINER_CREDENTIALS = MODEL_CREDENTIALS;
 
 /** Where a container reaches its host: a model server on it, for one. */
 export const HOST_ALIAS = "host.docker.internal";
@@ -454,14 +540,21 @@ export const containerArgv = (
     cwd: string;
     env?: Record<string, string>;
     stdin?: boolean;
+    passCredentials?: boolean;
   },
   hostEnv: Record<string, string | undefined> = process.env,
 ): Array<string> => {
   const names = [
     ...Object.keys(run.env ?? {}),
-    ...CONTAINER_CREDENTIALS.filter((n) => hostEnv[n]),
+    ...(run.passCredentials === false
+      ? []
+      : CONTAINER_CREDENTIALS.filter((n) => hostEnv[n])),
   ].filter((n, i, all) => !/^(PATH|HOME)$/.test(n) && all.indexOf(n) === i);
   const mounts = [...new Set([run.cwd, ...container.mounts])];
+  const rwSet = new Set(mounts);
+  const readOnlyMounts = [...new Set(container.readOnlyMounts ?? [])].filter(
+    (m) => !rwSet.has(m),
+  );
   return [
     "run",
     "--rm",
@@ -469,6 +562,7 @@ export const containerArgv = (
     `--add-host=${HOST_ALIAS}:host-gateway`,
     ...(container.user ? ["--user", container.user] : []),
     ...mounts.flatMap((m) => ["-v", `${m}:${m}`]),
+    ...readOnlyMounts.flatMap((m) => ["-v", `${m}:${m}:ro`]),
     "-w",
     run.cwd,
     ...names.flatMap((n) => ["-e", n]),
@@ -489,6 +583,106 @@ export const processOptions = (
   ...(context.sandbox ? { sandbox: context.sandbox } : {}),
   passCredentials: context.modelCredentials !== "proxy",
 });
+
+const killProcessTree = (
+  child: ReturnType<typeof spawn>,
+  detached: boolean,
+  sig: NodeJS.Signals,
+): void => {
+  if (detached && child.pid !== undefined && child.pid > 0) {
+    try {
+      process.kill(-child.pid, sig);
+
+      return;
+    } catch {
+      // Process group already exited or ESRCH; fall back to child handle.
+    }
+  }
+
+  child.kill(sig);
+};
+
+const resolveProcessEnv = (
+  args: {
+    env?: Record<string, string>;
+    container?: ContainerRun;
+    sandbox?: AgentSandbox;
+    passCredentials?: boolean;
+  },
+  passCredentials: boolean,
+) => {
+  if (args.container) {
+    return { ...process.env, ...args.env };
+  }
+
+  return agentEnv(
+    args.sandbox
+      ? { env: args.env, sandbox: args.sandbox, passCredentials }
+      : { env: args.env, passCredentials },
+  );
+};
+
+const resolveProcessSpawn = (args: {
+  bin: string;
+  argv: ReadonlyArray<string>;
+  cwd: string;
+  stdin?: string;
+  env?: Record<string, string>;
+  container?: ContainerRun;
+  sandbox?: AgentSandbox;
+  passCredentials?: boolean;
+}) => {
+  const passCredentials = args.passCredentials ?? true;
+  const env = resolveProcessEnv(args, passCredentials);
+
+  if (args.container) {
+    return {
+      env,
+      detached: process.platform !== "win32",
+      bin: args.container.bin,
+      argv: containerArgv(args.container, {
+        bin: args.bin,
+        argv: args.argv,
+        cwd: args.cwd,
+        env: args.env,
+        stdin: args.stdin !== undefined,
+        passCredentials,
+      }),
+    };
+  }
+
+  const command = args.sandbox
+    ? sandboxedCommand(args.sandbox, args.bin, args.argv, env.PATH)
+    : { bin: args.bin, argv: [...args.argv] };
+
+  return {
+    env,
+    detached: !args.sandbox && process.platform !== "win32",
+    ...command,
+  };
+};
+
+const attachProcessIo = (opts: {
+  child: ReturnType<typeof spawn>;
+  stdin: string | undefined;
+  onLine: (line: string) => void;
+  onStderr: (chunk: Buffer) => void;
+}): void => {
+  if (opts.stdin !== undefined && opts.child.stdin) {
+    opts.child.stdin.on("error", () => undefined);
+    opts.child.stdin.end(opts.stdin);
+  }
+
+  if (opts.child.stdout) {
+    createInterface({ input: opts.child.stdout }).on("line", (line) => {
+      if (line.trim()) {
+        opts.onLine(line);
+      }
+    });
+  }
+
+  opts.child.stderr?.on("data", opts.onStderr);
+};
 
 export const runProcess = (args: {
   bin: string;
@@ -513,30 +707,12 @@ export const runProcess = (args: {
     // The agent's environment comes from the allowlist, never the worker's
     // whole environment. A per-run container still gets the runtime's own
     // environment, since `-e NAME` reads values from it.
-    const env = args.container
-      ? { ...process.env, ...args.env }
-      : agentEnv({
-          env: args.env,
-          ...(args.sandbox ? { sandbox: args.sandbox } : {}),
-          passCredentials: args.passCredentials ?? true,
-        });
-    const { bin, argv } = args.container
-      ? {
-          bin: args.container.bin,
-          argv: containerArgv(args.container, {
-            bin: args.bin,
-            argv: args.argv,
-            cwd: args.cwd,
-            env: args.env,
-            stdin: args.stdin !== undefined,
-          }),
-        }
-      : args.sandbox
-        ? sandboxedCommand(args.sandbox, args.bin, args.argv, env.PATH)
-        : { bin: args.bin, argv: [...args.argv] };
+    const { env, bin, argv, detached } = resolveProcessSpawn(args);
+
     const child = spawn(bin, argv, {
       cwd: args.cwd,
       env,
+      detached,
       stdio: [args.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     });
 
@@ -546,48 +722,64 @@ export const runProcess = (args: {
 
     const abort = () => {
       aborted = true;
-      child.kill("SIGTERM");
-      killTimer = setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS);
+      killProcessTree(child, detached, "SIGTERM");
+      killTimer = setTimeout(() => {
+        killProcessTree(child, detached, "SIGKILL");
+      }, KILL_GRACE_MS);
+      killTimer.unref?.();
     };
-    if (args.signal.aborted) abort();
-    else args.signal.addEventListener("abort", abort, { once: true });
 
-    if (args.stdin !== undefined && child.stdin) {
-      child.stdin.on("error", () => undefined);
-      child.stdin.end(args.stdin);
+    if (args.signal.aborted) {
+      abort();
+    } else {
+      args.signal.addEventListener("abort", abort, { once: true });
     }
 
-    createInterface({ input: child.stdout! }).on("line", (line) => {
-      if (line.trim()) args.onLine(line);
-    });
-    child.stderr!.on("data", (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString("utf8")).slice(
-        -STDERR_TAIL_BYTES,
-      );
+    attachProcessIo({
+      child,
+      stdin: args.stdin,
+      onLine: args.onLine,
+      onStderr: (chunk) => {
+        stderrTail = (stderrTail + chunk.toString("utf8")).slice(
+          -STDERR_TAIL_BYTES,
+        );
+      },
     });
 
     child.on("error", (error) => {
       stderrTail = `${stderrTail}\n${error.message}`.slice(-STDERR_TAIL_BYTES);
     });
     child.on("close", (exitCode, signal) => {
-      if (killTimer) clearTimeout(killTimer);
+      if (killTimer) {
+        clearTimeout(killTimer);
+      }
+
       args.signal.removeEventListener("abort", abort);
-      const done = () =>
-        resolve({ exitCode, signal, stderrTail: stderrTail.trim(), aborted });
+
+      const result = {
+        exitCode,
+        signal,
+        stderrTail: stderrTail.trim(),
+        aborted,
+      };
+
       // Nothing the agent started outlives its run.
-      if (args.sandbox) void reapSandbox(args.sandbox).then(done);
-      else done();
+      if (args.sandbox) {
+        void reapSandbox(args.sandbox).then(() => resolve(result));
+      } else {
+        resolve(result);
+      }
     });
   });
 
+/** A line of an agent CLI's JSON output: an object, read by its fields. */
+const JsonLine = z.record(z.string(), JsonValue);
+
 export const parseJson = (
   line: string,
-): Record<string, unknown> | undefined => {
+): Record<string, JsonValue> | undefined => {
   try {
-    const value: unknown = JSON.parse(line);
-    return typeof value === "object" && value !== null
-      ? (value as Record<string, unknown>)
-      : undefined;
+    return JsonLine.parse(JSON.parse(line));
   } catch {
     return undefined;
   }

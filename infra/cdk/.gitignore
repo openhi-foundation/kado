@@ -28,14 +28,11 @@ jspm_packages/
 *.tgz
 .yarn-integrity
 .cache
-!/.prettierignore
-!/.prettierrc.json
 !/test/
 !/tsconfig.json
 !/src/
 /lib
 /dist/
-!/.eslintrc.json
 /assets/
 !/cdk.json
 /cdk.out/

@@ -26,6 +26,16 @@ import {
   type GitHubPublisher,
 } from "../src";
 
+/** An attempt as a run leaves it, with what each check needs filled in. */
+const attemptWith = (fields: Partial<AttemptRecord>): AttemptRecord => ({
+  assignmentId: "asg_1",
+  attemptId: "att_1",
+  workerId: "wrk_1",
+  generation: 1,
+  claimedAt: "2026-01-01T00:00:00.000Z",
+  ...fields,
+});
+
 let dynamo: DynamoDbLocal;
 
 beforeAll(async () => {
@@ -349,13 +359,20 @@ describe("workspaces", () => {
       publisher,
       { owner: "mercuryco", repo: "mercury" } as never,
       assignment,
-      {
+      attemptWith({
         changesRef: "primary.json",
         workspaceChanges: [
-          { repository: "tailspin/gadgets", changesRef: "gadgets.json" },
+          {
+            repository: "tailspin/gadgets",
+            changesRef: "gadgets.json",
+            commitsRef: "gadgets.commits",
+            baseSha: "b".repeat(40),
+            headSha: "g".repeat(40),
+            branch: "kado/gadgets",
+          },
         ],
         result: { kind: "needs_input", summary: "Question: which?" },
-      } as unknown as AttemptRecord,
+      }),
     );
     expect(pushed).toEqual([
       { repo: "mercury", branch: `kado/wip/${taskId}`, changesRef: undefined },

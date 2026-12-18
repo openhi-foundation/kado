@@ -11,7 +11,7 @@ import {
   rmdir,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Checkout, FileChange } from "@kado/protocol";
 
@@ -30,7 +30,12 @@ export const redactGit = (text: string) =>
  * say why on stdout.
  */
 const gitFailure = (args: ReadonlyArray<string>, error: unknown) => {
-  const failed = error as { stdout?: string; stderr?: string; code?: unknown };
+  const failed = error as {
+    stdout?: string;
+    stderr?: string;
+    code?: string | number;
+  };
+
   const command = args.filter((a) => !/extraHeader=/i.test(a)).join(" ");
   const said = [failed.stderr, failed.stdout]
     .map((text) => (text ?? "").trim())
@@ -764,6 +769,33 @@ export const removeWorkspace = async (repoPath: string, workdir: string) => {
 };
 
 /**
+ * Keep Kado's own materialized skill folders out of the agent's commits.
+ * They live in the worktree so every harness discovers them, but they are
+ * not the repository's work; the exclude file belongs to the worker's git
+ * folder, not the agent-writable worktree, and is written before the run.
+ */
+export const excludeWorkspacePaths = async (
+  workspace: Workspace,
+  paths: ReadonlyArray<string>,
+): Promise<void> => {
+  const env = await inWorktree(workspace);
+  const named = await git(
+    workspace.workdir,
+    ["rev-parse", "--git-path", "info/exclude"],
+    env,
+  );
+  const path = isAbsolute(named) ? named : resolve(workspace.workdir, named);
+  await mkdir(dirname(path), { recursive: true });
+  const existing = await readFile(path, "utf8").catch(() => "");
+  const lines = new Set(existing.split("\n"));
+  const missing = paths.filter((p) => !lines.has(p));
+  if (!missing.length) return;
+  const prefix =
+    existing && !existing.endsWith("\n") ? `${existing}\n` : existing;
+  await writeFile(path, `${prefix}${missing.join("\n")}\n`);
+};
+
+/**
  * Settings the worker's own git always uses beside an agent of another
  * user: no hooks and no fsmonitor, whatever a repository's config says.
  * Set through the environment, which git counts as command-line config,
@@ -802,6 +834,8 @@ export const ownWorkdir = async (workdir: string): Promise<void> => {
     await exec("/usr/bin/sudo", ["-n", "/usr/local/sbin/kado-own", workdir]);
   } catch (error) {
     const said = (error as { stderr?: string }).stderr?.trim();
-    throw new Error(`kado-own failed${said ? `: ${said}` : ""}`);
+    throw new Error(`kado-own failed${said ? `: ${said}` : ""}`, {
+      cause: error,
+    });
   }
 };

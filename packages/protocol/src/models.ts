@@ -1,16 +1,14 @@
 import { z } from "zod";
+import { ModelSize, sizeRank } from "./roles";
 
 /**
- * How much model a request needs. Requests name a tier, never a model id;
- * each runtime (a pool's agents, a laptop's) maps tiers to its own models,
+ * How much model a request needs. Requests name a size, never a model id;
+ * each runtime (a pool's agents, a laptop's) maps sizes to its own models,
  * from whichever provider it uses.
  */
-export const MODEL_TIERS = ["small", "standard", "large"] as const;
-export const ModelTier = z.enum(MODEL_TIERS);
-export type ModelTier = z.infer<typeof ModelTier>;
 
-/** A runtime's models for each tier; a tier left out uses the agent's default. */
-export const TierModels = z.partialRecord(ModelTier, z.string().min(1));
+/** A runtime's models for each tier; a size left out uses the agent's default. */
+export const TierModels = z.partialRecord(ModelSize, z.string().min(1));
 export type TierModels = z.infer<typeof TierModels>;
 
 /** Where a model is served: Bedrock, the Anthropic API, or anything OpenAI-compatible (OpenAI, Azure, Ollama, LM Studio). */
@@ -21,7 +19,7 @@ export type ModelProvider = z.infer<typeof ModelProvider>;
  * The installation's models, set by cloud admins. The router is a small,
  * fast model that reads each message first and picks its tier. `assistant`
  * names the Bedrock models for conversation turns Kado answers itself,
- * without a machine: the standard tier, or small for an organization over
+ * without a machine: the medium size, or small for an organization over
  * its monthly cap.
  */
 export const ModelCatalog = z
@@ -39,11 +37,9 @@ export const ModelCatalog = z
   .strict();
 export type ModelCatalog = z.infer<typeof ModelCatalog>;
 
-const RANK: Record<ModelTier, number> = { small: 0, standard: 1, large: 2 };
-
-/** The lower of two tiers, for caps. */
-export const capTier = (tier: ModelTier, cap: ModelTier | undefined) =>
-  cap && RANK[tier] > RANK[cap] ? cap : tier;
+/** The lower of two sizes, for caps. */
+export const capTier = (size: ModelSize, cap: ModelSize | undefined) =>
+  cap && sizeRank(size) > sizeRank(cap) ? cap : size;
 
 /** What one model call or run used, by kind of token, as the provider counted it. */
 export interface TokenCounts {
@@ -113,23 +109,5 @@ export const fallbackRatesOf = (model: string): TokenRates | undefined => {
     if (/3-5-haiku/.test(id)) return rates(0.8, 4);
     return rates(1, 5);
   }
-  return undefined;
-};
-
-/**
- * Bedrock's rates for the models Kado runs, per million tokens, for when
- * the Price List API can't be read or doesn't list the model. Undefined
- * for any other model.
- */
-export const bedrockFallbackRatesOf = (
-  model: string,
-): TokenRates | undefined => {
-  const id = model.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-  if (/sonnet-5-5(?!\d)/.test(id))
-    return { input: 2.2, output: 11, cacheWrite: 2.75, cacheRead: 0.11 };
-  if (/haiku-5-5(?!\d)/.test(id))
-    return { input: 0.11, output: 0.55, cacheWrite: 0.1375, cacheRead: 0.011 };
-  if (/ergo-1-0(?!\d)/.test(id))
-    return { input: 1.1, output: 3.3, cacheWrite: 1.375, cacheRead: 0.033 };
   return undefined;
 };

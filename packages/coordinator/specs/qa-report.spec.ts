@@ -43,7 +43,9 @@ describe("QA report outcomes", () => {
       "fail",
       "blocked",
       "not-verified",
+      "not-verified",
     ]);
+    expect(report.steps[4].note).toContain("maybe");
     expect(report.steps[0].evidence).toBe("ci");
     expect(report.links).toEqual(["https://github.com/o/r/actions/runs/1"]);
     expect(report.commit).toBe("abc1234def");

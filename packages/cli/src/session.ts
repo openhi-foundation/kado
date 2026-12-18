@@ -1,52 +1,48 @@
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import type {
-  DeviceStartResponse,
-  DeviceTokenResponse,
-  JoinResult,
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  ModelSize,
+  type AuthConfig,
+  type DeviceStartResponse,
+  type DeviceTokenResponse,
+  type JoinResult,
 } from "@kado/protocol";
-import { kadoHome, type WorkerConfig } from "@kado/worker";
+import { kadoHome, WorkerConfig } from "@kado/worker";
+import { z } from "zod";
+import {
+  type StoredSession,
+  readJson,
+  dropProfile,
+  nameForSignIn,
+  pickProfile,
+  readProfiles,
+  saveProfile,
+  writePrivate,
+} from "./profiles";
 
-/** Who is signed in from this computer, and to which installation. */
-export interface StoredSession {
-  readonly url: string;
-  readonly token: string;
-  readonly login: string;
-  readonly expiresAt: string;
-}
+export { readJson, type StoredSession, writePrivate } from "./profiles";
 
-export const sessionPath = (home = kadoHome()) => join(home, "session.json");
-
-const writePrivate = async (path: string, value: unknown) => {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  await chmod(path, 0o600);
-};
-
-const readJson = async <T>(path: string): Promise<T | undefined> => {
-  try {
-    return JSON.parse(await readFile(path, "utf8")) as T;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-};
-
-export const readSession = (home = kadoHome()) =>
-  readJson<StoredSession>(sessionPath(home));
+/** The session of the profile this run uses (see `pickProfile`), if any. */
+export const readSession = async (home = kadoHome()) =>
+  pickProfile(await readProfiles(home))?.session;
 
 /** The session token is a credential: readable by its owner only. */
 export const writeSession = async (
   session: StoredSession,
   home = kadoHome(),
-) => {
-  const path = sessionPath(home);
-  await writePrivate(path, session);
-  return path;
-};
+  profile?: string,
+) =>
+  saveProfile(
+    nameForSignIn(await readProfiles(home), session.url, profile),
+    session,
+    home,
+  );
 
-export const removeSession = (home = kadoHome()) =>
-  rm(sessionPath(home), { force: true });
+/** End this run's profile's session on this computer. */
+export const removeSession = async (home = kadoHome()) => {
+  const picked = pickProfile(await readProfiles(home));
+  if (picked) await dropProfile(picked.name, home);
+};
 
 export class HttpError extends Error {
   public constructor(
@@ -65,7 +61,11 @@ export const callJson = async <T>(
   path: string,
   options: { token?: string; body?: unknown; fetcher?: typeof fetch } = {},
 ): Promise<T> => {
-  const response = await (options.fetcher ?? fetch)(new URL(path, url), {
+  const target = new URL(path, url);
+  if (target.origin !== new URL(url).origin) {
+    throw new Error(`${path} would leave ${url}; not calling it`);
+  }
+  const response = await (options.fetcher ?? fetch)(target, {
     method,
     headers: {
       "content-type": "application/json",
@@ -80,8 +80,8 @@ export const callJson = async <T>(
   if (!response.ok) {
     throw new HttpError(
       response.status,
-      String(json.error ?? "error"),
-      String(json.message ?? response.statusText),
+      z.string().catch("error").parse(json.error),
+      z.string().catch(response.statusText).parse(json.message),
     );
   }
   return json as T;
@@ -95,18 +95,24 @@ export const callJson = async <T>(
 export const signIn = async (args: {
   readonly url: string;
   readonly machineName?: string;
+  /** The installation's own sign-in endpoints, when it said what they are. */
+  readonly config?: AuthConfig;
   readonly show: (code: string, link: string) => void;
   readonly fetcher?: typeof fetch;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly now?: () => number;
 }): Promise<StoredSession> => {
   const sleep =
-    args.sleep ?? ((ms: number) => new Promise((wake) => setTimeout(wake, ms)));
+    args.sleep ??
+    ((ms: number) =>
+      new Promise((wake) => {
+        setTimeout(wake, ms);
+      }));
   const now = args.now ?? Date.now;
   const start = await callJson<DeviceStartResponse>(
     args.url,
     "POST",
-    "/v1/auth/device",
+    args.config?.signIn.deviceStart ?? "/v1/auth/device",
     {
       body: args.machineName ? { machineName: args.machineName } : {},
       fetcher: args.fetcher,
@@ -119,7 +125,7 @@ export const signIn = async (args: {
     const polled = await callJson<DeviceTokenResponse>(
       args.url,
       "POST",
-      "/v1/auth/device/token",
+      args.config?.signIn.deviceToken ?? "/v1/auth/device/token",
       { body: { deviceCode: start.deviceCode }, fetcher: args.fetcher },
     );
     if (polled.status === "approved") {
@@ -128,17 +134,18 @@ export const signIn = async (args: {
         token: polled.token,
         login: polled.login,
         expiresAt: polled.expiresAt,
+        ...(args.config ? { config: args.config } : {}),
       };
     }
   }
-  throw new Error("the sign-in expired; run kado auth login again");
+  throw new Error("the sign-in expired; run kado login again");
 };
 
 /** Calls as the person signed in on this computer. */
 export class UserClient {
   public static async connect(home = kadoHome()): Promise<UserClient> {
     const session = await readSession(home);
-    if (!session) throw new Error("not signed in; run kado auth login");
+    if (!session) throw new Error("not signed in; run kado login");
     return new UserClient(session);
   }
 
@@ -160,16 +167,18 @@ export class UserClient {
  * A computer whose request to join a pool waits for an admin: its settings
  * are ready, it has no credentials yet. `kado worker start` waits on it.
  */
-export interface PendingJoin {
-  readonly requestId: string;
-  readonly pool: string;
-  readonly config: Omit<WorkerConfig, "workerId" | "token">;
-}
+export const PendingJoin = z.object({
+  requestId: z.string(),
+  pool: z.string(),
+  sizes: z.array(ModelSize).optional(),
+  config: WorkerConfig.omit({ workerId: true, token: true }),
+});
+export type PendingJoin = z.infer<typeof PendingJoin>;
 
 export const pendingJoinPath = (home = kadoHome()) => join(home, "join.json");
 
 export const readPendingJoin = (home = kadoHome()) =>
-  readJson<PendingJoin>(pendingJoinPath(home));
+  readJson(PendingJoin, pendingJoinPath(home));
 
 export const writePendingJoin = (pending: PendingJoin, home = kadoHome()) =>
   writePrivate(pendingJoinPath(home), pending);
@@ -192,7 +201,10 @@ export const waitForApproval = async (
 ): Promise<Extract<JoinResult, { status: "enrolled" }>> => {
   const sleep =
     options.sleep ??
-    ((ms: number) => new Promise((wake) => setTimeout(wake, ms)));
+    ((ms: number) =>
+      new Promise((wake) => {
+        setTimeout(wake, ms);
+      }));
   for (;;) {
     const result = await client.call<JoinResult>(
       "GET",

@@ -1,14 +1,19 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import type { RateLookup } from "@kado/protocol";
-import { CliAccess, orgRoleCheck } from "../access";
+import { decoyKeyFromEnv, setDecoyKey, type RateLookup } from "@kado/protocol";
+import { CliAccess, orgInstalledCheck, orgRoleCheck } from "../access";
+import { EngineCards } from "../engine-cards";
 import { FileArtifactStore } from "../artifacts";
 import type { AssistantToolHost } from "../assistant/host";
 import type { CheckoutProvider } from "../checkout";
 import { createDocumentClient } from "../client";
 import { memoryProviderOf } from "../contextnest";
 import { Coordinator } from "../coordinator";
+import {
+  boardAdapterTargets,
+  type BoardAdapterRegistration,
+} from "../board-adapter";
 import { Dispatcher, LogDeliveryTarget } from "../delivery";
 import {
   GitHubApp,
@@ -28,6 +33,7 @@ import { IngressProcessor, IntegrationRegistry } from "../ingress";
 import { MemoryDeliveryTarget, OrgMemory } from "../memory";
 import { routedMemory } from "../memory-provider";
 import { Router } from "../router";
+import { textValue } from "../text";
 import { MemorySecretValues, SecretStore } from "../secrets";
 import { DynamoWorkflowRunStore } from "../workflows";
 import { installGfl } from "../workflows/gfl-loader";
@@ -41,6 +47,8 @@ export interface LocalCoordinatorOptions {
   readonly adminToken?: string;
   readonly leaseMs?: number;
   readonly idlePollMs?: number;
+  /** Boards a product adds beside GitHub; each delivers its own source kind. */
+  readonly boardAdapters?: ReadonlyArray<BoardAdapterRegistration>;
   /** The provider's published rates, to price what models used. */
   readonly rates?: RateLookup;
   /** Each organization's monthly cap in dollars until one is set. */
@@ -80,6 +88,8 @@ const readBody = (request: IncomingMessage) =>
 export const startLocalCoordinator = async (
   options: LocalCoordinatorOptions,
 ): Promise<LocalCoordinator> => {
+  const envDecoyKey = decoyKeyFromEnv(process.env);
+  if (envDecoyKey) setDecoyKey(envDecoyKey);
   const adminToken = options.adminToken ?? `kat_${newSecret()}`;
   const artifacts = new FileArtifactStore(join(options.dataDir, "artifacts"));
   const app = options.github ? new GitHubApp(options.github) : undefined;
@@ -185,6 +195,7 @@ export const startLocalCoordinator = async (
             ).withQa({ secrets }),
           ]
         : []),
+      ...boardAdapterTargets(coordinator, options.boardAdapters),
     ],
     new LogDeliveryTarget(options.log),
   );
@@ -212,6 +223,7 @@ export const startLocalCoordinator = async (
             : {}),
           stateKey: sha256(`kado-cli-sign-in:${adminToken}`),
           role: orgRoleCheck(app),
+          installed: orgInstalledCheck(app),
         })
       : undefined;
   installGfl();
@@ -222,6 +234,13 @@ export const startLocalCoordinator = async (
       : {}),
     adminToken: async () => adminToken,
     access,
+    engine: new EngineCards(
+      createDocumentClient({
+        ...LOCAL_AWS_CONFIG,
+        endpoint: options.dynamoEndpoint,
+      }),
+      options.tableName,
+    ),
     integrations,
     checkout: app ? new GitHubCheckout(app) : options.checkout,
     secrets,
@@ -255,7 +274,7 @@ export const startLocalCoordinator = async (
       response.end(
         headers["content-type"] === "application/json"
           ? JSON.stringify(result.body)
-          : String(result.body ?? ""),
+          : textValue.parse(result.body ?? ""),
       );
       // Locally the outbox is dispatched right after each request; in AWS the
       // table stream does this.
@@ -267,9 +286,9 @@ export const startLocalCoordinator = async (
     });
   });
 
-  await new Promise<void>((resolve) =>
-    server.listen(options.port ?? 0, "127.0.0.1", resolve),
-  );
+  await new Promise<void>((resolve) => {
+    server.listen(options.port ?? 0, "127.0.0.1", resolve);
+  });
   const { port } = server.address() as AddressInfo;
 
   const recover = async () => {
@@ -279,7 +298,12 @@ export const startLocalCoordinator = async (
   };
   const timer = options.recoveryIntervalMs
     ? setInterval(
-        () => void recover().catch(() => undefined),
+        () =>
+          void recover().catch((error: unknown) => {
+            options.log?.(
+              `recovery failed: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }),
         options.recoveryIntervalMs,
       )
     : undefined;
@@ -292,7 +316,9 @@ export const startLocalCoordinator = async (
     close: async () => {
       if (timer) clearInterval(timer);
       server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
     },
   };
 };

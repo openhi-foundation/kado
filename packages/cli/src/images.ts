@@ -1,6 +1,11 @@
 import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { basename, join, relative, resolve } from "node:path";
 import { IMAGES_DIR, MAX_SOURCE_IMAGE_BYTES } from "@kado/protocol";
+import type { JsonValue } from "@kado/protocol";
+import { z } from "zod";
+
+/** The image tool's input: the coordinator checks it, so any fields pass. */
+const ToolInput = z.record(z.string(), z.unknown());
 
 /**
  * The image tool's input as sent: a `source` path in the workspace becomes
@@ -11,19 +16,20 @@ export const imageInput = async (
   input: string | undefined,
   cwd: string,
 ): Promise<string> => {
-  const parsed = JSON.parse(input ?? "{}") as Record<string, unknown>;
-  if (typeof parsed.source !== "string") return JSON.stringify(parsed);
+  const parsed = ToolInput.parse(JSON.parse(input ?? "{}"));
+  const source = parsed.source;
+  if (typeof source !== "string") return JSON.stringify(parsed);
   const root = await realpath(cwd);
-  const file = await realpath(resolve(root, parsed.source)).catch(() => {
-    throw new Error(`source ${parsed.source} isn't in the workspace`);
+  const file = await realpath(resolve(root, source)).catch(() => {
+    throw new Error(`source ${source} isn't in the workspace`);
   });
   const inside = relative(root, file);
   if (inside.startsWith("..") || resolve(inside) === inside) {
-    throw new Error(`source ${parsed.source} is outside the workspace`);
+    throw new Error(`source ${source} is outside the workspace`);
   }
   if ((await lstat(file)).size > MAX_SOURCE_IMAGE_BYTES) {
     throw new Error(
-      `source ${parsed.source} is over ${MAX_SOURCE_IMAGE_BYTES / 1024 / 1024} MB`,
+      `source ${source} is over ${MAX_SOURCE_IMAGE_BYTES / 1024 / 1024} MB`,
     );
   }
   const { source: _source, ...rest } = parsed;
@@ -38,11 +44,11 @@ export const imageInput = async (
  * kado-images folder and its bytes taken out of what's printed.
  */
 export const saveImages = async (
-  result: unknown,
+  result: JsonValue | undefined,
   cwd: string,
-): Promise<unknown> => {
+): Promise<JsonValue | undefined> => {
   const out = result as {
-    images?: Array<{ name: string; data?: string } & Record<string, unknown>>;
+    images?: Array<{ name: string; data?: string } & Record<string, JsonValue>>;
   } | null;
   if (!out?.images) return result;
   const dir = join(cwd, IMAGES_DIR);

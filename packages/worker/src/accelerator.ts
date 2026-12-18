@@ -2,6 +2,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdir, readFile } from "node:fs/promises";
 import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
+import { z } from "zod";
+
+/** What a lock's holder may write in the file, for people to read. */
+const LockOwner = z.object({
+  owner: z.unknown().optional(),
+  name: z.unknown().optional(),
+  pid: z.union([z.string(), z.number()]).optional(),
+});
 
 /**
  * The machine-wide lock on a computer's accelerator (its GPU or Apple
@@ -53,7 +61,7 @@ export const ownerOf = async (file: string): Promise<string | undefined> => {
     const text = (await readFile(file, "utf8")).trim();
     if (!text) return undefined;
     try {
-      const meta = JSON.parse(text) as Record<string, unknown>;
+      const meta = LockOwner.parse(JSON.parse(text));
       const name = meta.owner ?? meta.name;
       if (typeof name === "string" && name) {
         return meta.pid ? `${name} (pid ${String(meta.pid)})` : name;
@@ -125,9 +133,9 @@ export const holdLock = async (
       KADO_LOCK_FILE: file,
     },
   });
-  const exited = new Promise<number>((resolve) =>
-    child.once("exit", (code) => resolve(code ?? 1)),
-  );
+  const exited = new Promise<number>((resolve) => {
+    child.once("exit", (code) => resolve(code ?? 1));
+  });
   const held = await new Promise<boolean>((resolve, reject) => {
     let out = "";
     child.once("error", reject);

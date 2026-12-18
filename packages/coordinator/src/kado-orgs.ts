@@ -10,11 +10,11 @@ import {
 import {
   Connection,
   DEFAULT_CAPABILITIES,
-  isAwsEgressName,
   isPublicSuffixWildcard,
   KadoOrg,
   KadoOrgId,
   OrgSettings,
+  SKILLS_PER_ORG_MAX,
   StoredOrgSettings,
   type ConnectRequest,
   type ConnectionProvider,
@@ -23,12 +23,24 @@ import {
   type MigrationReport,
   type MigrationStep,
 } from "@kado/protocol";
+import { isAwsEgressName } from "./egress/aws";
+import { inCloud } from "./mcp-connector";
 import {
   cancelledIndexes,
   CoordinatorError,
   isConditionalFailure,
 } from "./errors";
-import { accountKey, githubOrgPk, itemsOfType, kadoOrgPk, key } from "./table";
+import { withOwner, type StatementResources } from "./ohir";
+import {
+  accountKey,
+  githubOrgPk,
+  itemsOfType,
+  kadoOrgPk,
+  key,
+  storedRecord,
+  storedRecords,
+} from "./table";
+import { textValue } from "./text";
 
 /** How long a resolved Kado org is kept before it's read again. */
 export const KADO_ORGS_TTL_MS = 30_000;
@@ -94,6 +106,11 @@ const strip = (item: Record<string, unknown>) => {
   const { pk: _pk, sk: _sk, type: _type, ...rest } = item;
   return rest;
 };
+
+const readKadoOrg = storedRecord(KadoOrg, "Kado org");
+const readKadoOrgs = storedRecords(KadoOrg, "Kado org");
+const readConnection = storedRecord(Connection, "connection");
+const readConnections = storedRecords(Connection, "connection");
 
 type Query = { kind: "id" | "github" | "slack"; value: string };
 
@@ -240,11 +257,37 @@ export class KadoOrgs implements KadoOrgResolver {
     const found = new Map<string, Record<string, unknown>>();
     for (const pk of [scope.pk, ...scope.fallback]) {
       for (const item of await this.queryPrefix(pk, prefix)) {
-        const sk = String(item.sk);
+        const sk = textValue.parse(item.sk);
         if (!found.has(sk)) found.set(sk, item);
       }
     }
     return [...found.values()];
+  }
+
+  /** Sort keys under a prefix, same lookup order as `queryScoped`, without reading the records. */
+  public async queryScopedKeys(
+    scope: KadoOrgScope,
+    prefix: string,
+  ): Promise<Array<string>> {
+    const found = new Set<string>();
+    for (const pk of [scope.pk, ...scope.fallback]) {
+      let start: Record<string, unknown> | undefined;
+      do {
+        const page = await this.client.send(
+          new QueryCommand({
+            TableName: this.tableName,
+            KeyConditionExpression: "pk = :pk AND begins_with(sk, :sk)",
+            ExpressionAttributeValues: { ":pk": pk, ":sk": prefix },
+            ProjectionExpression: "sk",
+            ExclusiveStartKey: start,
+          }),
+        );
+        for (const item of page.Items ?? [])
+          found.add(textValue.parse(item.sk));
+        start = page.LastEvaluatedKey;
+      } while (start);
+    }
+    return [...found];
   }
 
   private async queryPrefix(
@@ -282,19 +325,17 @@ export class KadoOrgs implements KadoOrgResolver {
     const { Item } = await this.client.send(
       new GetCommand({ TableName: this.tableName, Key: key.kadoOrg(id) }),
     );
-    return Item ? (strip(Item) as unknown as KadoOrg) : undefined;
+    return Item ? readKadoOrg(Item) : undefined;
   }
 
   public async list(): Promise<Array<KadoOrg>> {
-    return (
-      (await this.scanType("kado_org")) as unknown as Array<KadoOrg>
-    ).sort((a, b) => a.id.localeCompare(b.id));
+    return readKadoOrgs(await this.scanType("kado_org")).sort((a, b) =>
+      a.id.localeCompare(b.id),
+    );
   }
 
   public async connections(id: string): Promise<Array<Connection>> {
-    return (await this.queryPrefix(kadoOrgPk(id), "CONN#")).map(
-      (i) => strip(i) as unknown as Connection,
-    );
+    return readConnections(await this.queryPrefix(kadoOrgPk(id), "CONN#"));
   }
 
   /** A Kado org with its connections; a GitHub login shows its Kado org of one. */
@@ -500,7 +541,7 @@ export class KadoOrgs implements KadoOrgResolver {
         Key: key.connection(id, provider, account),
       }),
     );
-    return Item ? (strip(Item) as unknown as Connection) : undefined;
+    return Item ? readConnection(Item) : undefined;
   }
 
   /**
@@ -539,6 +580,12 @@ export class KadoOrgs implements KadoOrgResolver {
   ): Promise<Connection> {
     const org = await this.get(id);
     if (!org) throw new CoordinatorError("not_found", `no Kado org ${id}`);
+    if (request.url && inCloud() && !/^https:/i.test(request.url)) {
+      throw new CoordinatorError(
+        "bad_request",
+        "a connection's URL must be https in the cloud",
+      );
+    }
     const provider: ConnectionProvider = request.provider;
     const accountId = accountKey(provider, request.accountId);
     const existing = await this.getConnection(org.id, provider, accountId);
@@ -569,6 +616,9 @@ export class KadoOrgs implements KadoOrgResolver {
       // Reconnecting keeps where the Designer may write; null takes it away.
       ...(provider === "figma" && figmaWrite ? { figmaWrite } : {}),
       ...(existing?.figmaFrames ? { figmaFrames: existing.figmaFrames } : {}),
+      ...((request.mcpTools ?? existing?.mcpTools)
+        ? { mcpTools: request.mcpTools ?? existing?.mcpTools }
+        : {}),
     });
     const indexed = provider === "github" || provider === "slack";
     const items: Array<
@@ -791,7 +841,7 @@ export class KadoOrgs implements KadoOrgResolver {
     const teams = new Map<string, { name?: string; logins: Set<string> }>();
     for (const ws of await this.scanType("slack_workspace")) {
       teams.set(String(ws.team), {
-        ...(ws.name ? { name: String(ws.name) } : {}),
+        ...(ws.name ? { name: textValue.parse(ws.name) } : {}),
         logins: new Set(
           ((ws.owners as Array<string> | undefined) ?? []).map((o) =>
             o.toLowerCase(),
@@ -929,11 +979,12 @@ export class KadoOrgs implements KadoOrgResolver {
     >();
     for (const login of logins) {
       for (const item of await this.queryPrefix(githubOrgPk(login), "")) {
-        const sk = String(item.sk);
+        const sk = textValue.parse(item.sk);
         const wanted =
           sk === "SETTINGS" ||
           sk === "MODELS" ||
           sk.startsWith("ROLE#") ||
+          sk.startsWith("SKILL#") ||
           sk.startsWith("SECRET#") ||
           (sk.startsWith("NOTE#") && !item.repository);
         if (!wanted) continue;
@@ -949,7 +1000,20 @@ export class KadoOrgs implements KadoOrgResolver {
         await this.client.send(
           new PutCommand({
             TableName: this.tableName,
-            Item: { ...item, pk, sk, owner: id },
+            Item: {
+              ...item,
+              ...(item.resources
+                ? {
+                    resources: withOwner(
+                      item.resources as StatementResources,
+                      id,
+                    ),
+                  }
+                : {}),
+              pk,
+              sk,
+              owner: id,
+            },
             ConditionExpression: "attribute_not_exists(pk)",
           }),
         );
@@ -958,6 +1022,9 @@ export class KadoOrgs implements KadoOrgResolver {
         if (!isConditionalFailure(error)) throw error;
       }
     };
+    let skillCount = [...own.keys()].filter((k) =>
+      k.startsWith("SKILL#"),
+    ).length;
     for (const [sk, found] of [...candidates].sort((a, b) =>
       a[0].localeCompare(b[0]),
     )) {
@@ -973,7 +1040,9 @@ export class KadoOrgs implements KadoOrgResolver {
             ? `QA login ${item.name}`
             : item.kind === "NOTE"
               ? `note ${item.name}`
-              : "models";
+              : item.kind === "SKILL"
+                ? `skill ${item.name}`
+                : "models";
       const action: MigrationStep["action"] =
         item.kind === "ROLE"
           ? "role"
@@ -981,24 +1050,45 @@ export class KadoOrgs implements KadoOrgResolver {
             ? "secret"
             : item.kind === "NOTE"
               ? "note"
-              : "models";
+              : item.kind === "SKILL"
+                ? "skill"
+                : "models";
       // What tells two apart: the text for roles and models, where the
       // value is kept for QA logins (values are never read here), the id
       // for notes.
       const sameness = (c: { from: string; item: Record<string, unknown> }) =>
         item.kind === "SECRET"
-          ? String(c.item.valueId ?? `${c.from}/${item.name}`)
+          ? textValue.parse(c.item.valueId ?? `${c.from}/${item.name}`)
           : item.kind === "NOTE"
             ? sk
-            : String(c.item.text ?? "");
+            : item.kind === "SKILL"
+              ? skillFingerprint(c.item)
+              : textValue.parse(c.item.text ?? "");
       const kept = own.get(sk);
+      if (!kept && item.kind === "SKILL") {
+        if (skillCount >= SKILLS_PER_ORG_MAX) {
+          conflicts.push({
+            kadoOrg: id,
+            item: label,
+            kept: id,
+            others: found.map((c) => ({
+              from: c.from,
+              value: `not copied: the org already has ${SKILLS_PER_ORG_MAX} skills`,
+            })),
+          });
+          continue;
+        }
+        skillCount++;
+      }
       if (kept) {
         const keptValue =
           item.kind === "SECRET"
-            ? String(kept.valueId ?? `${id}/${item.name}`)
+            ? textValue.parse(kept.valueId ?? `${id}/${item.name}`)
             : item.kind === "NOTE"
               ? sk
-              : String(kept.text ?? "");
+              : item.kind === "SKILL"
+                ? skillFingerprint(kept)
+                : textValue.parse(kept.text ?? "");
         const others = found.filter((c) => sameness(c) !== keptValue);
         if (others.length) {
           conflicts.push({
@@ -1014,9 +1104,11 @@ export class KadoOrgs implements KadoOrgResolver {
         continue;
       }
       const newest = [...found].sort((a, b) =>
-        String(b.item.updatedAt ?? b.item.lastSeenAt ?? "").localeCompare(
-          String(a.item.updatedAt ?? a.item.lastSeenAt ?? ""),
-        ),
+        textValue
+          .parse(b.item.updatedAt ?? b.item.lastSeenAt ?? "")
+          .localeCompare(
+            textValue.parse(a.item.updatedAt ?? a.item.lastSeenAt ?? ""),
+          ),
       )[0];
       const others = found.filter(
         (c) => c !== newest && sameness(c) !== sameness(newest),
@@ -1042,7 +1134,7 @@ export class KadoOrgs implements KadoOrgResolver {
         ...newest.item,
         ...(item.kind === "SECRET"
           ? {
-              valueId: String(
+              valueId: textValue.parse(
                 newest.item.valueId ?? `${newest.from}/${item.name}`,
               ),
             }
@@ -1092,9 +1184,9 @@ export class KadoOrgs implements KadoOrgResolver {
       return;
     }
     const newestFirst = [...found].sort((a, b) =>
-      String(b.item.updatedAt ?? "").localeCompare(
-        String(a.item.updatedAt ?? ""),
-      ),
+      textValue
+        .parse(b.item.updatedAt ?? "")
+        .localeCompare(textValue.parse(a.item.updatedAt ?? "")),
     );
     const merged: Record<string, unknown> = { ...defaults };
     const chosen: Array<string> = [];
@@ -1166,11 +1258,19 @@ export class KadoOrgs implements KadoOrgResolver {
   }
 }
 
+/** What tells two skills apart: their description and source. */
+const skillFingerprint = (item: Record<string, unknown>): string =>
+  JSON.stringify([item.description ?? "", item.source ?? null]);
+
 /** A conflicting record, briefly, never a secret's values. */
 const describe = (kind: string, item: Record<string, unknown>): string => {
-  if (kind === "SECRET") {
-    return `fields ${((item.fields as Array<string> | undefined) ?? []).join(", ")}, set ${String(item.updatedAt ?? "")}`;
+  if (kind === "SKILL") {
+    const text = textValue.parse(item.description ?? "").replace(/\s+/g, " ");
+    return `${text.slice(0, 80)}${text.length > 80 ? "..." : ""} (set ${textValue.parse(item.updatedAt ?? "")})`;
   }
-  const text = String(item.text ?? "").replace(/\s+/g, " ");
-  return `${text.slice(0, 80)}${text.length > 80 ? "..." : ""} (set ${String(item.updatedAt ?? "")})`;
+  if (kind === "SECRET") {
+    return `fields ${((item.fields as Array<string> | undefined) ?? []).join(", ")}, set ${textValue.parse(item.updatedAt ?? "")}`;
+  }
+  const text = textValue.parse(item.text ?? "").replace(/\s+/g, " ");
+  return `${text.slice(0, 80)}${text.length > 80 ? "..." : ""} (set ${textValue.parse(item.updatedAt ?? "")})`;
 };

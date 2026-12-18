@@ -1,6 +1,10 @@
 import { GetProductsCommand, PricingClient } from "@aws-sdk/client-pricing";
 import {
-  bedrockFallbackRatesOf,
+  GetCommand,
+  UpdateCommand,
+  type DynamoDBDocumentClient,
+} from "@aws-sdk/lib-dynamodb";
+import {
   costOf,
   fallbackRatesOf,
   type ModelTokens,
@@ -8,6 +12,26 @@ import {
   type TokenRates,
   type Usage,
 } from "@kado/protocol";
+import { z } from "zod";
+import { key as tableKey } from "../table";
+
+/**
+ * Bedrock's rates for the models Kado runs, per million tokens, for when
+ * the Price List API can't be read or doesn't list the model. Undefined
+ * for any other model.
+ */
+export const bedrockFallbackRatesOf = (
+  model: string,
+): TokenRates | undefined => {
+  const id = model.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  if (/sonnet-5-5(?!\d)/.test(id))
+    return { input: 2.2, output: 11, cacheWrite: 2.75, cacheRead: 0.11 };
+  if (/haiku-5-5(?!\d)/.test(id))
+    return { input: 0.11, output: 0.55, cacheWrite: 0.1375, cacheRead: 0.011 };
+  if (/ergo-1-0(?!\d)/.test(id))
+    return { input: 1.1, output: 3.3, cacheWrite: 1.375, cacheRead: 0.033 };
+  return undefined;
+};
 
 /** Rounded to a hundredth of a cent, which is all a cap needs. */
 export const roundCents = (usd: number) => Math.round(usd * 10_000) / 10_000;
@@ -102,23 +126,32 @@ export const usageOf = (
 /* ------------------------------------------------------------------------ */
 
 /** A product the Price List API returns: attributes and its on-demand terms. */
-export interface PriceListProduct {
-  readonly product?: { readonly attributes?: Record<string, string> };
-  readonly terms?: {
-    readonly OnDemand?: Record<
-      string,
-      {
-        readonly priceDimensions?: Record<
-          string,
-          {
-            readonly unit?: string;
-            readonly pricePerUnit?: Record<string, string>;
-          }
-        >;
-      }
-    >;
-  };
-}
+export const PriceListProduct = z.object({
+  product: z
+    .object({ attributes: z.record(z.string(), z.string()).optional() })
+    .optional(),
+  terms: z
+    .object({
+      OnDemand: z
+        .record(
+          z.string(),
+          z.object({
+            priceDimensions: z
+              .record(
+                z.string(),
+                z.object({
+                  unit: z.string().optional(),
+                  pricePerUnit: z.record(z.string(), z.string()).optional(),
+                }),
+              )
+              .optional(),
+          }),
+        )
+        .optional(),
+    })
+    .optional(),
+});
+export type PriceListProduct = z.infer<typeof PriceListProduct>;
 
 /**
  * A model's family and version, from a Bedrock model id or a Price List
@@ -263,15 +296,20 @@ export const priceListProducts =
       );
       for (const item of page.PriceList ?? []) {
         out.push(
-          (typeof item === "string"
-            ? JSON.parse(item)
-            : item) as PriceListProduct,
+          typeof item === "string"
+            ? PriceListProduct.parse(JSON.parse(item))
+            : PriceListProduct.parse(item),
         );
       }
       next = page.NextToken;
     } while (next);
     return out;
   };
+
+const sameRates = (a: TokenRates | undefined, b: TokenRates) =>
+  !!a &&
+  (Object.keys(b) as Array<keyof TokenRates>).every((k) => a[k] === b[k]) &&
+  (Object.keys(a) as Array<keyof TokenRates>).every((k) => a[k] === b[k]);
 
 /** The wait after a failed read, doubled for each failure in a row up to the cap. */
 const RETRY_BASE_MS = 30_000;
@@ -280,23 +318,107 @@ const RETRY_MAX_MS = 30 * 60_000;
 /** How long published rates are kept before they're read again. */
 const RATES_TTL_MS = 6 * 60 * 60_000;
 
+/** Whether a stored value is four finite, positive rates, safe to price with. */
+const isTokenRates = (value: unknown): value is TokenRates => {
+  if (!value || typeof value !== "object") return false;
+  const rates = value as Record<string, unknown>;
+  return (["input", "output", "cacheRead", "cacheWrite"] as const).every(
+    (k) =>
+      typeof rates[k] === "number" &&
+      Number.isFinite(rates[k]) &&
+      (rates[k] as number) > 0,
+  );
+};
+
+/** Where the last good rates are kept so they outlive a cold start. */
+export interface RatesStore {
+  load(region: string): Promise<Record<string, TokenRates> | undefined>;
+  /** Saves one model's rates, leaving every other model's as they are. */
+  save(region: string, model: string, rates: TokenRates): Promise<void>;
+}
+
+/** The last good rates in the coordinator's table. */
+export class DynamoRatesStore implements RatesStore {
+  public constructor(
+    private readonly client: DynamoDBDocumentClient,
+    private readonly tableName: string,
+  ) {}
+
+  public async load(region: string) {
+    const { Item } = await this.client.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: tableKey.bedrockRates(region),
+      }),
+    );
+    const stored: unknown = Item?.rates;
+    if (!stored || typeof stored !== "object") return undefined;
+    // A malformed entry is dropped, not trusted, so it can't yield NaN costs.
+    return Object.fromEntries(
+      Object.entries(stored).filter(([, rates]) => isTokenRates(rates)),
+    ) as Record<string, TokenRates>;
+  }
+
+  public async save(region: string, model: string, rates: TokenRates) {
+    const Key = tableKey.bedrockRates(region);
+    // Create the map if it's absent, then set the one model in it, so
+    // containers saving different models never overwrite each other.
+    await this.client.send(
+      new UpdateCommand({
+        TableName: this.tableName,
+        Key,
+        UpdateExpression: "SET #rates = if_not_exists(#rates, :empty)",
+        ExpressionAttributeNames: { "#rates": "rates" },
+        ExpressionAttributeValues: { ":empty": {} },
+      }),
+    );
+    await this.client.send(
+      new UpdateCommand({
+        TableName: this.tableName,
+        Key,
+        UpdateExpression: "SET #rates.#model = :rates",
+        ExpressionAttributeNames: { "#rates": "rates", "#model": model },
+        ExpressionAttributeValues: { ":rates": rates },
+      }),
+    );
+  }
+}
+
 /**
  * Bedrock's published rates for a model, from the Price List API for the
- * region Kado runs in, kept for a few hours. Never read from a table in
- * the code: when the API can't be read or doesn't list the model, the
+ * region Kado runs in, kept for a few hours. Rates are never hard-coded;
+ * only rates the Price List gave, saved by a `store`, are read back. When the API can't be read or doesn't list the model, the
  * last rates it gave for that model stand, and a model it never gave
- * has none (the caller's own fallbacks price it).
+ * has none (the caller's own fallbacks price it). With a `store`, the
+ * last good rates are saved as they change and read back after a cold
+ * start, so an outage then doesn't drop a model to list prices.
  */
 export const bedrockRates = (
   region: string,
   products: ProductSource = priceListProducts(),
   now: () => number = Date.now,
+  store?: RatesStore,
 ): RateLookup => {
   let cached: { at: number; products: ReadonlyArray<PriceListProduct> };
   const lastGood = new Map<string, TokenRates>();
   let failures = 0;
   let retryAt = 0;
+  let restoring: Promise<void> | undefined = store
+    ? undefined
+    : Promise.resolve();
   return async (model) => {
+    // One load shared by every lookup; a failed one is tried again next time.
+    restoring ??= (async () => {
+      for (const [id, rates] of Object.entries(
+        (await store?.load(region)) ?? {},
+      )) {
+        if (!lastGood.has(id) && isTokenRates(rates)) lastGood.set(id, rates);
+      }
+    })().catch((error: unknown) => {
+      restoring = undefined;
+      console.warn("Saved Bedrock rates could not be read", error);
+    });
+    await restoring;
     if ((!cached || now() - cached.at > RATES_TTL_MS) && now() >= retryAt) {
       try {
         cached = { at: now(), products: await products(region) };
@@ -310,7 +432,16 @@ export const bedrockRates = (
     }
     if (!cached) return lastGood.get(model);
     const rates = ratesFromProducts(model, cached.products);
-    if (rates) lastGood.set(model, rates);
+    if (rates && !sameRates(lastGood.get(model), rates)) {
+      lastGood.set(model, rates);
+      // Not awaited: a slow or failing save never delays or fails a lookup.
+      // Keeping them in memory still serves this container.
+      void Promise.resolve()
+        .then(() => store?.save(region, model, rates))
+        .catch((error: unknown) => {
+          console.warn("Bedrock rates could not be saved", error);
+        });
+    }
     return rates ?? lastGood.get(model);
   };
 };

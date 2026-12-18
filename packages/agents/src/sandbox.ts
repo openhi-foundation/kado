@@ -110,7 +110,7 @@ const AGENT_ENV_PREFIXES = ["LC_", "XDG_"];
  * the agent's own tools read.
  */
 export const NEVER_TO_AGENT =
-  /^(AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|SECURITY_TOKEN|BEARER_TOKEN_.*|CONTAINER_.*|WEB_IDENTITY_TOKEN_FILE|ROLE_ARN|ROLE_SESSION_NAME|PROFILE|SHARED_CREDENTIALS_FILE|CONFIG_FILE)|ECS_CONTAINER_METADATA_URI.*|AZURE_.*|GOOGLE_APPLICATION_CREDENTIALS|GH_TOKEN|GITHUB_TOKEN|KADO_(?!URL$|NOTES_TOKEN$|PLAYWRIGHT_MCP$|CACHE$|REPOSITORY$|WORKSPACE$).*)$/;
+  /^(AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|SECURITY_TOKEN|BEARER_TOKEN_.*|CONTAINER_.*|WEB_IDENTITY_TOKEN_FILE|ROLE_ARN|ROLE_SESSION_NAME|PROFILE|SHARED_CREDENTIALS_FILE|CONFIG_FILE)|ECS_CONTAINER_METADATA_URI.*|AZURE_.*|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_OAUTH_ACCESS_TOKEN|GOOGLE_API_KEY|GOOGLE_CLOUD_API_KEY|GEMINI_API_KEY|CLOUDSDK_AUTH_.*|CLOUDSDK_CONFIG|GH_TOKEN|GITHUB_TOKEN|KADO_(?!URL$|NOTES_TOKEN$|PLAYWRIGHT_MCP$|CACHE$|REPOSITORY$|WORKSPACE$).*)$/;
 
 /**
  * Model credentials an agent finds in the environment of a machine that
@@ -122,6 +122,7 @@ export const MODEL_CREDENTIALS: ReadonlyArray<string> = [
   "ANTHROPIC_AUTH_TOKEN",
   "CLAUDE_CODE_OAUTH_TOKEN",
   "OPENAI_API_KEY",
+  "CODEX_API_KEY",
 ];
 
 /**
@@ -349,7 +350,9 @@ export const reapSandbox = async (
       sandbox.user,
     ]);
     if (found !== 0) return false;
-    await new Promise((resolve) => setTimeout(resolve, opts.pauseMs ?? 50));
+    await new Promise((resolve) => {
+      setTimeout(resolve, opts.pauseMs ?? 50);
+    });
   }
   return false;
 };
@@ -383,22 +386,21 @@ export const instanceMetadataAnswers = (
 ): Promise<string | undefined> => {
   const timeoutMs = opts.timeoutMs ?? 2_000;
   const hosts = opts.hosts ?? INSTANCE_METADATA;
+  const port = opts.port ?? 80;
   const script = `
-const http = require("node:http");
 const hosts = ${JSON.stringify(hosts)};
-let left = hosts.length;
-const end = (host) => { process.stdout.write(host); process.exit(0); };
-setTimeout(() => end(""), ${timeoutMs + 1_000});
-for (const host of hosts) {
-  const req = http.request(
-    { host, port: ${opts.port ?? 80}, path: "/", method: "GET", timeout: ${timeoutMs} },
-    (res) => { res.resume(); end(host); },
-  );
-  const failed = () => { if (--left === 0) end(""); };
-  req.on("timeout", () => req.destroy());
-  req.on("error", failed);
-  req.end();
-}`;
+const ac = new AbortController();
+const signal = AbortSignal.any([AbortSignal.timeout(${timeoutMs}), ac.signal]);
+Promise.any(
+  hosts.map(async (host) => {
+    const h = host.includes(":") && !host.startsWith("[") ? "[" + host + "]" : host;
+    const res = await fetch("http://" + h + ":${port}/", { signal });
+    await res.body?.cancel().catch(() => {});
+    return host;
+  }),
+)
+  .then((host) => { ac.abort(); process.stdout.write(host); })
+  .catch(() => {});`;
   const env = agentEnv({ base: process.env, sandbox });
   for (const name of PROXY_ENV_NAMES) delete env[name];
   const cmd = sandboxedCommand(

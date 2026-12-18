@@ -3,12 +3,13 @@ import {
   GetSecretValueCommand,
   SecretsManagerClient,
 } from "@aws-sdk/client-secrets-manager";
-import type { AgentSandbox, AgentsConfig } from "@kado/agents";
+import { AgentsConfig, type AgentSandbox } from "@kado/agents";
 import type {
   AwsCredentials,
   ModelUpstreams,
   WorkerConfig,
 } from "@kado/worker";
+import { z } from "zod";
 
 /**
  * Environment a cloud worker container is given by the CDK construct. Values
@@ -71,7 +72,7 @@ export const cloudEnvironment = (
     egressProxy: env.KADO_EGRESS_PROXY || undefined,
     noProxy: env.KADO_EGRESS_NO_PROXY || undefined,
     egressEnforce: env.KADO_EGRESS_PROXY
-      ? env.KADO_EGRESS_ENFORCE === "1"
+      ? env.KADO_EGRESS_ENFORCE !== "0"
       : undefined,
   };
 };
@@ -119,6 +120,12 @@ export const useEgressProxy = (
 const secrets = (client?: SecretsManagerClient) =>
   client ?? new SecretsManagerClient({});
 
+/** A secret kept as a JSON object, read field by field by its callers. */
+const JsonSecret = z.record(z.string(), z.unknown());
+
+/** The pool's worker settings, from KADO_WORKER_SETTINGS. */
+const CloudSettings = z.object({ agents: AgentsConfig.optional() });
+
 const readJsonSecret = async (
   arn: string,
   client?: SecretsManagerClient,
@@ -127,10 +134,8 @@ const readJsonSecret = async (
     new GetSecretValueCommand({ SecretId: arn }),
   );
   try {
-    const parsed: unknown = JSON.parse(SecretString ?? "{}");
-    return typeof parsed === "object" && parsed !== null
-      ? (parsed as Record<string, unknown>)
-      : {};
+    const parsed = JsonSecret.safeParse(JSON.parse(SecretString ?? "{}"));
+    return parsed.success ? parsed.data : {};
   } catch {
     return {};
   }
@@ -323,6 +328,8 @@ export const modelUpstreams = (args: {
   readonly credentials: Record<string, string | undefined>;
   readonly env?: NodeJS.ProcessEnv;
   readonly aws?: () => Promise<AwsCredentials>;
+  /** Mints a token from the worker's Google identity, for Gemini on Vertex. */
+  readonly google?: () => Promise<string>;
   /**
    * A laptop's local model server, when it wants a key: the key stays
    * with the model proxy, and the agent gets the proxy's URL.
@@ -353,6 +360,16 @@ export const modelUpstreams = (args: {
     // OpenCode's OpenRouter models.
     ...(c.OPENROUTER_API_KEY
       ? { openrouter: { apiKey: c.OPENROUTER_API_KEY } }
+      : {}),
+    // Gemini through Vertex AI, with the worker's own Google identity.
+    ...(env.GOOGLE_CLOUD_PROJECT && args.google
+      ? {
+          vertex: {
+            project: env.GOOGLE_CLOUD_PROJECT,
+            location: env.GOOGLE_CLOUD_LOCATION ?? "global",
+            token: args.google,
+          },
+        }
       : {}),
     ...(args.local?.apiKey
       ? {
@@ -425,7 +442,7 @@ export const cloudWorkerConfig = (args: {
   machineName: string;
 }): WorkerConfig => {
   const settings = args.environment.settings
-    ? (JSON.parse(args.environment.settings) as { agents?: AgentsConfig })
+    ? CloudSettings.parse(JSON.parse(args.environment.settings))
     : {};
   return {
     kind: "cloud",

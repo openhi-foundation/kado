@@ -45,21 +45,21 @@ const V2_NO_LEAD_NO_QA = JSON.stringify({
                 id: "1",
                 type: "wait",
                 title: "Ready",
-                lane: "pm",
+                swimlane: "pm",
                 edges: [{ target: "2" }],
               },
               {
                 id: "2",
                 type: "task",
                 title: "Implement",
-                lane: "engineer",
+                swimlane: "engineer",
                 edges: [{ target: "3" }],
               },
               {
                 id: "3",
                 type: "decision",
                 title: "Approve?",
-                lane: "reviewer",
+                swimlane: "reviewer",
                 edges: [
                   { target: "4", label: "yes" },
                   { target: "2", label: "no" },
@@ -69,10 +69,10 @@ const V2_NO_LEAD_NO_QA = JSON.stringify({
                 id: "4",
                 type: "wait",
                 title: "Merged",
-                lane: "delivery-system",
+                swimlane: "delivery-system",
                 edges: [{ target: "5" }],
               },
-              { id: "5", type: "milestone", title: "Done", lane: "pm" },
+              { id: "5", type: "milestone", title: "Done", swimlane: "pm" },
             ],
           },
         },
@@ -213,8 +213,8 @@ describe("editable default software-delivery GFL workflow (#208)", () => {
           issueNumber: 10,
           issueNodeId: "I_SKIP",
           installationId: 1,
-          checks: JSON.stringify({ draft: ["ci"], ready: ["ci"] }),
         },
+        checks: { draft: ["ci"], ready: ["ci"] },
       },
       title: "Card Skip",
       instructions: "do skip",
@@ -281,6 +281,10 @@ describe("editable default software-delivery GFL workflow (#208)", () => {
     // 2. Lead review skipped on PR reconcile when v2 has no Lead review step.
     let leadReadCalled = false;
     const requestedReviewers: Array<string> = [];
+    // GitHub's draft state per PR: the ready mutation changes it, and the
+    // re-read after the mutation must see that change.
+    const draftByPr = new Map<string, boolean>();
+    const isDraft = (id: string) => draftByPr.get(id) ?? true;
     const prApp = {
       accountLogin: "kado",
       botLogin: "kado[bot]",
@@ -295,7 +299,7 @@ describe("editable default software-delivery GFL workflow (#208)", () => {
           return {
             node_id: "PR_10",
             state: "open",
-            draft: true,
+            draft: isDraft("PR_10"),
             mergeable: true,
             mergeable_state: "clean",
             head: { sha: "a".repeat(40), ref: "kado/10" },
@@ -331,12 +335,15 @@ describe("editable default software-delivery GFL workflow (#208)", () => {
         return {};
       },
       graphql: async (_inst: number, query: string) => {
-        if (query.includes("markPullRequestReadyForReview")) return {};
+        if (query.includes("markPullRequestReadyForReview")) {
+          draftByPr.set("PR_10", false);
+          return {};
+        }
         return {
           repository: {
             pullRequest: {
               id: "PR_10",
-              isDraft: true,
+              isDraft: isDraft("PR_10"),
               state: "OPEN",
               headRefOid: "a".repeat(40),
               baseRefName: "main",
@@ -394,5 +401,112 @@ describe("editable default software-delivery GFL workflow (#208)", () => {
     expect(phase).toBe("validated");
     expect(leadReadCalled).toBe(false);
     expect(requestedReviewers).toEqual(["alice"]);
+
+    // 3. With Lead review off, only an up-to-date draft PR leaves draft. The
+    // Lead is wired in, so it's the task's pinned policy that skips it.
+    expect(
+      (await coordinator.getTask(created.taskId))?.workflow?.policy.leadReview,
+    ).toBe(false);
+    const reconcileDraft = async (
+      number: number,
+      state: { mergeable: "MERGEABLE" | "CONFLICTING"; behind?: boolean },
+    ) => {
+      const readied: Array<string> = [];
+      let leadRead = false;
+      const id = `PR_${number}`;
+      const app = {
+        ...prApp,
+        request: async (
+          inst: number,
+          method: string,
+          path: string,
+          body?: Record<string, unknown>,
+        ) => {
+          if (method === "GET" && path.endsWith(`/pulls/${number}`)) {
+            return {
+              node_id: id,
+              state: "open",
+              draft: isDraft(id),
+              mergeable: state.mergeable === "MERGEABLE",
+              mergeable_state: state.behind
+                ? "behind"
+                : state.mergeable === "MERGEABLE"
+                  ? "clean"
+                  : "dirty",
+              head: { sha: "a".repeat(40), ref: `kado/${number}` },
+              base: { ref: "main", sha: "b".repeat(40) },
+              user: { login: "kado[bot]" },
+              requested_reviewers: [],
+              requested_teams: [],
+            };
+          }
+          if (method === "GET" && path.includes("/branches/")) {
+            return { commit: { sha: "c".repeat(40) } };
+          }
+          if (method === "GET" && path.includes("/compare/")) {
+            return { behind_by: state.behind ? 2 : 0 };
+          }
+          return prApp.request(inst, method, path, body);
+        },
+        graphql: async (inst: number, query: string, vars?: never) => {
+          if (query.includes("markPullRequestReadyForReview")) {
+            readied.push(id);
+            draftByPr.set(id, false);
+            return {};
+          }
+          const res = (await prApp.graphql(inst, query, vars)) as {
+            repository: { pullRequest: Record<string, unknown> };
+          };
+          res.repository.pullRequest = {
+            ...res.repository.pullRequest,
+            id,
+            isDraft: isDraft(id),
+            mergeable: state.mergeable,
+          };
+          return res;
+        },
+      } as unknown as GitHubApp;
+      const record = {
+        ...prRecord,
+        number,
+        branch: `kado/${number}`,
+      };
+      await coordinator.putPullRequest(record);
+      await new GitHubPullRequests(app, coordinator)
+        .withLead({
+          readPull: async () => {
+            leadRead = true;
+            return { state: "ready", note: "ok" };
+          },
+          note: async () => {},
+        } as never)
+        .reconcile(record);
+      // Nothing is running on the PR, so it's never held as busy.
+      const stored = await coordinator.getPullRequest("acme/app", number);
+      expect(stored?.followUp?.assignmentId).toBeUndefined();
+      expect(stored?.fix).toBeUndefined();
+      expect(leadRead).toBe(false);
+      return readied;
+    };
+    // Control: the same PR, mergeable, is marked ready.
+    expect(await reconcileDraft(11, { mergeable: "MERGEABLE" })).toEqual([
+      "PR_11",
+    ]);
+    // Conflicting: stays draft.
+    expect(await reconcileDraft(12, { mergeable: "CONFLICTING" })).toEqual([]);
+    // Behind its base: the pinned workflow has no update-base step, so
+    // Kado doesn't merge the base in and the repository's own setting is
+    // not read. (Merging for "behind" is covered in pulls.spec.ts.)
+    expect(
+      (await coordinator.getTask(created.taskId))?.workflow?.policy.baseUpdates,
+    ).toBe("never");
+    await coordinator.putRepository("acme/app", {
+      branch: "{type}/{slug}-{id}",
+      notes: "",
+      baseUpdates: "behind",
+    } as never);
+    expect(
+      await reconcileDraft(13, { mergeable: "MERGEABLE", behind: true }),
+    ).toEqual(["PR_13"]);
   });
 });

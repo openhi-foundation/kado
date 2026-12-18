@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { DynamoDbLocal } from "@kado/coordinator";
+import { StoredChanges } from "@kado/protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import {
   enrollWorker,
@@ -71,11 +72,9 @@ describe("workspaces", () => {
       assignment.currentAttemptId!,
     ))!;
     const files = async (ref: string) =>
-      (
-        JSON.parse(await readFile(ref, "utf8")) as {
-          files: Array<{ path: string }>;
-        }
-      ).files.map((f) => f.path);
+      StoredChanges.parse(JSON.parse(await readFile(ref, "utf8"))).files.map(
+        (f) => f.path,
+      );
     expect(await files(attempt.changesRef!)).toEqual(["uses-lib.txt"]);
     expect(attempt.workspaceChanges).toHaveLength(1);
     expect(attempt.workspaceChanges![0]).toMatchObject({ repository: "lib" });
@@ -122,9 +121,11 @@ describe("workspaces", () => {
     const [attempt] = (await c.describeAssignment(assignmentId)).attempts;
     expect(attempt.partialChangesRef).toBeDefined();
     expect(attempt.partialWorkspace).toHaveLength(1);
-    const saved = JSON.parse(
-      await readFile(attempt.partialWorkspace![0].changesRef, "utf8"),
-    ) as { files: Array<{ path: string }> };
+    const saved = StoredChanges.parse(
+      JSON.parse(
+        await readFile(attempt.partialWorkspace![0].changesRef, "utf8"),
+      ),
+    );
     expect(saved.files.map((f) => f.path)).toEqual(["half.txt"]);
 
     // The next attempt starts from both repositories' saved work and
@@ -148,12 +149,8 @@ describe("workspaces", () => {
       done.currentAttemptId!,
     ))!;
     const paths = async (ref: string) =>
-      (
-        JSON.parse(await readFile(ref, "utf8")) as {
-          files: Array<{ path: string }>;
-        }
-      ).files
-        .map((f) => f.path)
+      StoredChanges.parse(JSON.parse(await readFile(ref, "utf8")))
+        .files.map((f) => f.path)
         .sort();
     expect(await paths(finished.changesRef!)).toEqual(["half.txt", "rest.txt"]);
     expect(await paths(finished.workspaceChanges![0].changesRef)).toEqual([

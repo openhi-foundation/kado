@@ -52,15 +52,53 @@ const checkinObject = z.object({
   enabled: z.boolean().default(true),
 });
 
+const replenishFields = {
+  /** Target number of cards to keep in the board's first ready column. */
+  targetReadyCount: z.int().min(1).max(100),
+  /** Source column name(s) to pull backlog cards from, in priority order. */
+  from: z.array(z.string().min(1)).min(1).max(20),
+  /** "auto" moves cards directly; "propose" surfaces a batch promotion without moving. */
+  mode: z.enum(["auto", "propose"]).default("propose"),
+  /** Optional cap on cards moved or proposed in a single sweep. */
+  maxPerSweep: z.int().min(1).max(50).optional(),
+};
+
+export const ReplenishPolicy = z.strictObject(replenishFields);
+
+/** ReplenishPolicy as read back from storage: unknown keys are stripped. */
+export const StoredReplenishPolicy = z.object(replenishFields).strip();
+
+export type ReplenishPolicy = z.infer<typeof ReplenishPolicy>;
+
+const baseCiFields = {
+  /** Whether Lead sweeps auto-file fix cards when base-branch CI blocks open PRs. */
+  enabled: z.boolean().default(false),
+  /** Minimum distinct open PRs failing the same default-branch check before filing. */
+  minBlockedPulls: z.int().min(2).max(50).default(2),
+  /** Maximum distinct open-PR head SHAs whose check runs are queried per repository sweep. */
+  maxOpenPullShas: z.int().min(1).max(100).default(20),
+  /** Maximum new base-CI fix cards opened per sweep. */
+  maxCardsPerSweep: z.int().min(1).max(10).default(1),
+};
+
+export const BaseCiPolicy = z.strictObject(baseCiFields);
+
+/** BaseCiPolicy as read back from storage: unknown keys are stripped. */
+export const StoredBaseCiPolicy = z.object(baseCiFields).strip();
+
+export type BaseCiPolicy = z.infer<typeof BaseCiPolicy>;
+
 /** Drops column keys that are not board states, for reads of stored rows. */
-const dropUnknownStates = (value: unknown) =>
-  value && typeof value === "object" && !Array.isArray(value)
-    ? Object.fromEntries(
-        Object.entries(value).filter(([k]) =>
-          (BOARD_STATES as readonly string[]).includes(k),
-        ),
-      )
-    : value;
+const StoredColumns = z
+  .record(z.string(), z.unknown())
+  .transform((value) =>
+    Object.fromEntries(
+      Object.entries(value).filter(([k]) =>
+        (BOARD_STATES as readonly string[]).includes(k),
+      ),
+    ),
+  )
+  .pipe(z.partialRecord(BoardState, z.string().min(1)));
 
 const boardSettingsShape = <S extends boolean>(strict: S) => {
   const shape = {
@@ -68,10 +106,7 @@ const boardSettingsShape = <S extends boolean>(strict: S) => {
     field: z.string().min(1).default("Status"),
     columns: (strict
       ? z.partialRecord(BoardState, z.string().min(1))
-      : z.preprocess(
-          dropUnknownStates,
-          z.partialRecord(BoardState, z.string().min(1)),
-        )
+      : StoredColumns
     ).default({}),
     /**
      * Columns a card must be in for Kado to start. Assigned or mentioned
@@ -115,6 +150,16 @@ const boardSettingsShape = <S extends boolean>(strict: S) => {
       ? checkinObject.strict()
       : checkinObject.strip()
     ).optional(),
+    /**
+     * Opt-in backlog-to-ready replenishment policy: keeps the board's first
+     * ready column fed from backlog columns when WIP slots are idle. Left out, off.
+     */
+    replenish: (strict ? ReplenishPolicy : StoredReplenishPolicy).optional(),
+    /**
+     * Opt-in base-branch CI breakage auto-filing policy: opens a fix card when
+     * open PRs fail a check that is also failing on the default branch. Left out, off.
+     */
+    baseCi: (strict ? BaseCiPolicy : StoredBaseCiPolicy).optional(),
   };
   return strict ? z.object(shape).strict() : z.object(shape).strip();
 };

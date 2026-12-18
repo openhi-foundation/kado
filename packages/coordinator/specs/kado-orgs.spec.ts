@@ -4,11 +4,13 @@ import { join } from "node:path";
 import { PutCommand } from "@aws-sdk/lib-dynamodb";
 import {
   BoardSettings,
+  OrgSettings,
   PROTOCOL_VERSION,
   type LeaseRef,
   type MigrationReport,
   type OrgSpend,
   type Usage,
+  parseRoleFile,
 } from "@kado/protocol";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
@@ -480,6 +482,39 @@ describe("Kado orgs", () => {
     ).toBe(false);
   });
 
+  it("treats case-only moveOwner as a no-op without wiping the partition", async () => {
+    const s = await setup();
+    await s.coordinator.linkOrg("acme", "T1", "alice");
+    await s.coordinator.putOrgSettings(
+      "acme",
+      OrgSettings.parse({ timeZone: "Europe/London" }),
+    );
+    await s.memory.learn("acme", {
+      kind: "flaky",
+      repository: "app",
+      subject: "e2e",
+      ref: "acme/app#5@abc",
+    });
+
+    expect(await s.coordinator.moveOwner("Acme", "acme", "T1")).toBe(0);
+    expect((await s.coordinator.getOrgSettings("acme")).timeZone).toBe(
+      "Europe/London",
+    );
+    expect((await s.memory.list("acme")).map((n) => n.subject)).toEqual([
+      "e2e",
+    ]);
+    expect((await s.coordinator.getOrgLink("acme"))?.team).toBe("T1");
+    expect(
+      (await s.coordinator.kadoOrgFor({ slackTeam: "T1" }))?.githubOrgs,
+    ).toEqual(["acme"]);
+    expect((await s.coordinator.getSlackWorkspace("T1"))?.owners).toEqual([
+      "acme",
+    ]);
+    await expect(
+      s.coordinator.moveOwner("Acme", "acme", "T2"),
+    ).rejects.toMatchObject({ code: "bad_request" });
+  });
+
   it("does not copy or report retired settings keys when migrating", async () => {
     const s = await setup();
     await s.coordinator.putSlackWorkspace("T1", {
@@ -570,6 +605,7 @@ describe("Kado orgs", () => {
         owner: login,
         name: "designer",
         text,
+        role: parseRoleFile("designer", text),
         updatedAt: at,
       });
     }
@@ -794,6 +830,25 @@ describe("Figma write scope on the Connection", () => {
       figmaWrite: scope,
       figmaFrames: ["K:1:2"],
     });
+  });
+
+  it("links all GitHub orgs to a Slack workspace without dropping owners", async () => {
+    const s = await setup();
+    await s.coordinator.kadoOrgs.create({ id: "mercury", name: "Mercury" });
+    for (const login of ["acme", "globex", "initech"]) {
+      await s.coordinator.connectKadoOrg(
+        "mercury",
+        { provider: "github", accountId: login },
+        "admin",
+      );
+    }
+    await s.coordinator.connectKadoOrg(
+      "mercury",
+      { provider: "slack", accountId: "T1" },
+      "admin",
+    );
+    const ws = await s.coordinator.getSlackWorkspace("T1");
+    expect(ws?.owners).toEqual(["acme", "globex", "initech"]);
   });
 });
 

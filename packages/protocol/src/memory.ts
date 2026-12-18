@@ -76,6 +76,11 @@ export const OrgNote = z.object({
   subject: z.string().min(1).max(200),
   /** The repository it's about; absent means the whole organization. */
   repository: RepoName.optional(),
+  /**
+   * The work item it's about, when it isn't tied to a repository. Memory
+   * is not git-specific: a note can belong to any piece of work.
+   */
+  workItem: z.string().min(1).max(200).optional(),
   text: z.string().max(4000),
   source: NoteSource,
   /**
@@ -102,6 +107,20 @@ export const OrgNote = z.object({
   coveredUntil: z.string().optional(),
   /** The help request, PR or commit that last counted, so a retry doesn't again. */
   lastRef: z.string().optional(),
+  /** Who accepted a proposal, and when: the accountable person. */
+  acceptedBy: z.string().max(200).optional(),
+  acceptedAt: z.string().optional(),
+  /**
+   * For a note imported as an Open Memory Protocol object: the exporting
+   * store's origin, the memory's identifier and version there, its checksum,
+   * its provenance (the exporter's claims, not verified), and when it came in.
+   */
+  origin: z.string().max(500).optional(),
+  originId: z.string().max(500).optional(),
+  originVersion: z.union([z.string().max(200), z.number()]).optional(),
+  originChecksum: z.string().max(200).optional(),
+  originProvenance: z.array(z.record(z.string(), z.unknown())).optional(),
+  importedAt: z.string().optional(),
   createdAt: z.string(),
   lastSeenAt: z.string(),
 });
@@ -113,6 +132,7 @@ export const AddNoteRequest = z
     kind: WritableNoteKind,
     subject: z.string().min(1).max(200),
     repository: RepoName.optional(),
+    workItem: z.string().min(1).max(200).optional(),
     text: z.string().min(1).max(MAX_NOTE_TEXT),
     by: Login.optional(),
     said: z.string().max(500).optional(),

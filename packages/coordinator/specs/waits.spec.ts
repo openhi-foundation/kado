@@ -1,7 +1,16 @@
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  APPROVED_PROMPT,
+  PLAN_MARKER,
+  planPending,
+  PROTOCOL_VERSION,
+} from "@kado/protocol";
+import { UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import type { OcelEventInput } from "../src";
+import { key } from "../src/table";
 import {
   actionTools,
   Coordinator,
@@ -45,7 +54,12 @@ type Issues = Record<
   { state: string; state_reason?: string; merged?: boolean; pr?: boolean }
 >;
 
-const fakeApp = (issues: Issues, failPosts = { count: 0 }) => {
+const fakeApp = (
+  issues: Issues,
+  failPosts = { count: 0 },
+  /** The labels the repository has. */
+  labels: Array<string> = ["blocked"],
+) => {
   const posted: Array<{ method: string; path: string; body?: unknown }> = [];
   const app = {
     serves: () => true,
@@ -68,6 +82,13 @@ const fakeApp = (issues: Issues, failPosts = { count: 0 }) => {
             ? { pull_request: { merged_at: found.merged ? "now" : null } }
             : {}),
         };
+      }
+      const label = /\/labels\/([^/]+)$/.exec(path);
+      if (method === "GET" && label) {
+        if (!labels.includes(decodeURIComponent(label[1]))) {
+          throw new Error("404 Not Found");
+        }
+        return { name: decodeURIComponent(label[1]) };
       }
       if (method === "POST" && failPosts.count > 0) {
         failPosts.count--;
@@ -92,7 +113,9 @@ const fakeCoordinator = (waiting: WaitingRecord | undefined) => {
   };
   const room = { used: 0, limit: 4 };
   const coordinator = {
-    drinking: async () => room,
+    pools: {
+      drinking: async () => room,
+    },
     markWaitLanded: async () => {
       if (task.waiting) task.waiting = { ...task.waiting, landed: true };
     },
@@ -458,6 +481,7 @@ describe("delivering a run that waits", () => {
         setTaskWaiting: async (_t: string, w: WaitingRecord) => {
           waiting = w;
         },
+        noteBlocked: async () => undefined,
         setTaskReply: async () => true,
         putWaitOn: async () => undefined,
         waitersOn: async () => [],
@@ -499,6 +523,126 @@ describe("delivering a run that waits", () => {
       path: "/repos/tailspin/toys/issues/13/labels",
       body: { labels: ["blocked"] },
     });
+  });
+
+  const blockedRun = async (
+    opts: {
+      labels?: Array<string>;
+      state?: string;
+      result?: Record<string, unknown>;
+      blockedAt?: string;
+    } = {},
+  ) => {
+    const { app, posted } = fakeApp({}, { count: 0 }, opts.labels);
+    let waiting: WaitingRecord | undefined;
+    const moved: Array<[string, string]> = [];
+    const noted: Array<string | undefined> = [];
+    const state = opts.state ?? "succeeded";
+    const target = new GitHubDeliveryTarget(
+      app,
+      {
+        getAssignment: async () => ({
+          assignmentId: "asg_1",
+          taskId: "tsk_1",
+          state,
+          currentAttemptId: "att_1",
+          instructions: "Fix the form.",
+          source: { context: {} },
+        }),
+        getAttempt: async () => ({
+          attemptId: "att_1",
+          result: opts.result ?? {
+            kind: "needs_input",
+            summary: "Which captcha should the form use?",
+            question: "Which captcha should the form use?",
+          },
+        }),
+        getTask: async () => ({
+          taskId: "tsk_1",
+          assignmentIds: ["asg_1"],
+          waiting,
+          blockedAt: opts.blockedAt,
+        }),
+        setTaskWaiting: async (_t: string, w: WaitingRecord) => {
+          waiting = w;
+        },
+        noteBlocked: async (_t: string, at: string | undefined) => {
+          noted.push(at);
+        },
+        setTaskReply: async () => true,
+        putWaitOn: async () => undefined,
+        waitersOn: async () => [],
+        removeWaitOn: async () => undefined,
+        claimEvent: async () => true,
+      } as unknown as Coordinator,
+      new FileArtifactStore(await mkdtemp(join(tmpdir(), "kado-art-"))),
+      {
+        move: async (contentId: string, to: string) => {
+          moved.push([contentId, to]);
+        },
+        unmovable: async () => [],
+        blockedLabel: async () => "blocked",
+      } as unknown as GitHubBoards,
+    );
+    await target.deliver({
+      outboxId: "o",
+      taskId: "tsk_1",
+      assignmentId: "asg_1",
+      state,
+      source: {
+        kind: "github",
+        context: {
+          installationId: 7,
+          owner: "tailspin",
+          repo: "toys",
+          defaultBranch: "main",
+          issueNumber: 13,
+          issueNodeId: "I_13",
+        },
+      },
+    } as never);
+    return { posted, moved, noted };
+  };
+
+  it("records when a card was blocked", async () => {
+    const { noted } = await blockedRun();
+    expect(noted.length).toBe(1);
+    expect(Number.isNaN(Date.parse(noted[0]!))).toBe(false);
+  });
+
+  it("moves the card but creates no label the repository lacks", async () => {
+    const { moved, posted } = await blockedRun({ labels: [] });
+    expect(moved).toEqual([["I_13", "blocked"]]);
+    expect(posted.some((p) => p.path.endsWith("/labels"))).toBe(false);
+  });
+
+  it("blocks a card whose run gave up", async () => {
+    const { moved, posted } = await blockedRun({
+      state: "failed",
+      result: { kind: "failed", summary: "It broke twice." },
+    });
+    expect(moved.at(-1)).toEqual(["I_13", "blocked"]);
+    expect(posted.some((p) => p.path.endsWith("/labels"))).toBe(true);
+  });
+
+  it("moves a card whose run finished with no changes to testing", async () => {
+    const { moved } = await blockedRun({
+      result: { kind: "no_changes", summary: "Nothing to do." },
+    });
+    expect(moved.at(-1)).toEqual(["I_13", "testing"]);
+  });
+
+  it("takes the label off and moves the card back when the run resumes", async () => {
+    const { moved, posted, noted } = await blockedRun({
+      state: "running",
+      result: { kind: "no_changes", summary: "" },
+      blockedAt: "2026-12-01T00:00:00.000Z",
+    });
+    expect(moved).toEqual([["I_13", "working"]]);
+    expect(noted).toEqual([undefined]);
+    expect(posted.find((p) => p.method === "DELETE")?.path).toBe(
+      "/repos/tailspin/toys/issues/13/labels/blocked",
+    );
   });
 
   it("says what it waits on instead of Done, and remembers it", async () => {
@@ -708,18 +852,21 @@ describe("waiting from a conversation", () => {
 });
 
 describe("assigned while waiting", () => {
-  it("goes ahead with the saved work instead of starting a second task", async () => {
+  it("preserves open dependency waits by default and only overrides when explicitly requested", async () => {
     const { coordinator, answers } = fakeCoordinator(
       waitingOn(["tailspin/toys#11"]),
     );
     (coordinator as unknown as Record<string, unknown>).taskForConversation =
       async () => coordinator.getTask("tsk_1");
     const app = {
+      servesRepository: () => true,
       installationFor: async () => 7,
       request: async (_i: number, _m: string, path: string) =>
         path.endsWith("/issues/14")
           ? { number: 14, node_id: "I_14", state: "open", title: "t", body: "" }
-          : { full_name: "tailspin/toys", default_branch: "main" },
+          : path.endsWith("/issues/11")
+            ? { number: 11, state: "open" }
+            : { full_name: "tailspin/toys", default_branch: "main" },
     } as unknown as GitHubApp;
     const integration = new GitHubIntegration(
       app,
@@ -737,9 +884,705 @@ describe("assigned while waiting", () => {
         number: 14,
         requestedBy: "drake",
       }),
+    ).toEqual({ waitingOn: ["tailspin/toys#11"], taskId: "tsk_1" });
+    expect(answers).toHaveLength(0);
+
+    expect(
+      await integration.workOnIssue({
+        repository: "tailspin/toys",
+        number: 14,
+        requestedBy: "drake",
+        overrideDependencies: true,
+      }),
     ).toEqual({ taskId: "tsk_1" });
     expect(answers).toHaveLength(1);
-    expect(answers[0].text).toContain("go ahead now");
+    expect(answers[0].text).toContain("explicitly overrode");
     expect(answers[0].by).toBe("drake");
+  });
+});
+
+let liveWaitTables = 0;
+
+const setupLiveWaits = async () => {
+  const tableName = `kado-waits-live-${++liveWaitTables}`;
+  await createTable(dynamo.endpoint, tableName);
+  let now = new Date("2026-10-26T12:00:00.000Z");
+  const client = createDocumentClient({
+    ...LOCAL_AWS_CONFIG,
+    endpoint: dynamo.endpoint,
+  });
+  const artifacts = new FileArtifactStore(
+    await mkdtemp(join(tmpdir(), "kado-art-")),
+  );
+  const coordinator = new Coordinator({
+    client,
+    tableName,
+    artifacts,
+    leaseMs: 60_000,
+    now: () => now,
+  });
+  const recordedEvents: Array<OcelEventInput> = [];
+  const origRecord = coordinator.events.record.bind(coordinator.events);
+
+  coordinator.events.record = async (owner, event) => {
+    recordedEvents.push(event);
+
+    return origRecord(owner, event);
+  };
+
+  return {
+    client,
+    coordinator,
+    artifacts,
+    recordedEvents,
+    advance: (ms: number) => {
+      now = new Date(now.getTime() + ms);
+    },
+  };
+};
+
+const enrollLiveWorker = async (coordinator: Coordinator) => {
+  const { code } = await coordinator.createGrant();
+  const { token } = await coordinator.enroll({
+    grant: code,
+    machineName: "laptop",
+    platform: "darwin",
+    versions: { protocol: PROTOCOL_VERSION, worker: "0.1.0", adapters: {} },
+  });
+
+  return coordinator.authenticateWorker(token);
+};
+
+const startWaitingRun = async (
+  coordinator: Coordinator,
+  opts: {
+    readonly deliveryId: string;
+    readonly instructions?: string;
+    readonly question: string;
+  },
+) => {
+  const { taskId, assignmentId } = await coordinator.createTask({
+    source: { kind: "operator", deliveryId: opts.deliveryId },
+    title: "Fix it",
+    instructions: opts.instructions ?? "Fix it.",
+    repository: "acme/app",
+  });
+  const worker = await enrollLiveWorker(coordinator);
+  const claimed = await coordinator.claim(worker, {
+    capabilities: [],
+    profiles: [],
+    repositories: [],
+    anyRepository: true,
+  });
+
+  if (!claimed.lease) {
+    throw new Error("expected lease");
+  }
+
+  const lease = {
+    generation: claimed.lease.generation,
+    attemptId: claimed.lease.attemptId,
+  };
+
+  await coordinator.start(worker, assignmentId, lease);
+  await coordinator.wait(worker, assignmentId, {
+    ...lease,
+    question: opts.question,
+  });
+
+  return { taskId, assignmentId, worker, lease };
+};
+
+const getAssignmentStrict = async (
+  coordinator: Coordinator,
+  assignmentId: string,
+) => {
+  const assignment = await coordinator.getAssignment(assignmentId);
+
+  if (!assignment) {
+    throw new Error(`missing assignment ${assignmentId}`);
+  }
+
+  return assignment;
+};
+
+const samplePartial = (base = "b") => ({
+  baseSha: base.repeat(40),
+  headSha: "c".repeat(40),
+  branch: "kado/fix",
+  bundleBase64: Buffer.from("bundle").toString("base64"),
+  message: "wip",
+  files: [],
+});
+
+const injectAnswerOnFirstPut = (
+  artifacts: FileArtifactStore,
+  coordinator: Coordinator,
+  taskId: string,
+) => {
+  const origPut = artifacts.put.bind(artifacts);
+  let injected = false;
+
+  artifacts.put = async (name, bytes) => {
+    if (!injected) {
+      injected = true;
+      await coordinator.answer(taskId, "late blue", "kay");
+    }
+
+    return origPut(name, bytes);
+  };
+};
+
+describe("expired waiting_for_input answer recovery", () => {
+  it("accepts an answer while reconciliation_required and carries it into resume on handback", async () => {
+    const s = await setupLiveWaits();
+    const { taskId, assignmentId, worker, lease } = await startWaitingRun(
+      s.coordinator,
+      { deliveryId: "d-recon-answer", question: "Which color?" },
+    );
+
+    s.advance(120_000);
+    await s.coordinator.expireLeases();
+    expect((await getAssignmentStrict(s.coordinator, assignmentId)).state).toBe(
+      "reconciliation_required",
+    );
+
+    expect(await s.coordinator.answer(taskId, "blue", "kay")).toBe("live");
+    expect(await s.coordinator.answer(taskId, "red", "kay")).toBeUndefined();
+    expect(
+      await getAssignmentStrict(s.coordinator, assignmentId),
+    ).toMatchObject({
+      answer: "blue",
+      answeredBy: "kay",
+    });
+
+    const handback = await s.coordinator.reconcile(worker, assignmentId, {
+      attemptId: lease.attemptId,
+      handback: "shutdown",
+    });
+
+    expect(handback).toEqual({ decision: "requeued", state: "queued" });
+    const requeued = await getAssignmentStrict(s.coordinator, assignmentId);
+
+    expect(requeued.state).toBe("queued");
+    expect(requeued.question).toBeUndefined();
+    expect(requeued.answer).toBeUndefined();
+    expect(requeued.resume).toEqual({
+      question: "Which color?",
+      answer: "blue",
+      hasSession: false,
+    });
+  });
+
+  it("carries an answer given before expiry across reconciliation_required into queued", async () => {
+    const s = await setupLiveWaits();
+    const { taskId, assignmentId, worker, lease } = await startWaitingRun(
+      s.coordinator,
+      { deliveryId: "d-pre-expiry", question: "Pick env?" },
+    );
+
+    expect(await s.coordinator.answer(taskId, "staging", "kay")).toBe("live");
+    s.advance(120_000);
+    await s.coordinator.expireLeases();
+
+    const handback = await s.coordinator.reconcile(worker, assignmentId, {
+      attemptId: lease.attemptId,
+      handback: "shutdown",
+    });
+
+    expect(handback).toEqual({ decision: "requeued", state: "queued" });
+    const requeued = await getAssignmentStrict(s.coordinator, assignmentId);
+
+    expect(requeued.resume).toEqual({
+      question: "Pick env?",
+      answer: "staging",
+      hasSession: false,
+    });
+  });
+
+  it("marks planApproved and logs approval once when approving in reconciliation_required", async () => {
+    const s = await setupLiveWaits();
+    const { taskId, assignmentId, worker, lease } = await startWaitingRun(
+      s.coordinator,
+      {
+        deliveryId: "d-recon-plan",
+        instructions: `Do it.\n\n${PLAN_MARKER}\nPlan.`,
+        question: "Approve plan?",
+      },
+    );
+
+    s.advance(120_000);
+    await s.coordinator.expireLeases();
+
+    expect(await s.coordinator.answer(taskId, "approved", "kay")).toBe("live");
+    expect(
+      s.recordedEvents.filter((e) => e.type === "approval_given"),
+    ).toHaveLength(1);
+
+    await s.coordinator.reconcile(worker, assignmentId, {
+      attemptId: lease.attemptId,
+      handback: "shutdown",
+    });
+
+    const requeued = await getAssignmentStrict(s.coordinator, assignmentId);
+
+    expect(requeued.resume).toEqual({
+      question: "Approve plan?",
+      answer: APPROVED_PROMPT,
+      hasSession: false,
+    });
+    expect(planPending(requeued)).toBe(false);
+  });
+
+  it("carries primary diffBase, hasSession, and sessionFrom while ignoring secondary repos", async () => {
+    const s = await setupLiveWaits();
+    const { taskId, assignmentId, worker, lease } = await startWaitingRun(
+      s.coordinator,
+      { deliveryId: "d-recon-session", question: "Which color?" },
+    );
+
+    await s.coordinator.putSession(worker, assignmentId, {
+      ...lease,
+      agent: "fake",
+      sessionId: "ses_1",
+      files: [],
+    });
+    s.advance(120_000);
+    await s.coordinator.expireLeases();
+    expect(await s.coordinator.answer(taskId, "blue", "kay")).toBe("live");
+
+    const baseSha = "b".repeat(40);
+    const headSha = "c".repeat(40);
+
+    await s.coordinator.reconcile(worker, assignmentId, {
+      attemptId: lease.attemptId,
+      handback: "shutdown",
+      partial: {
+        baseSha,
+        headSha,
+        branch: "kado/fix",
+        bundleBase64: Buffer.from("bundle").toString("base64"),
+        message: "wip",
+        files: [],
+      },
+      workspacePartials: [
+        {
+          repository: "acme/lib",
+          baseSha: "a".repeat(40),
+          headSha: "d".repeat(40),
+          branch: "kado/fix",
+          bundleBase64: Buffer.from("lib").toString("base64"),
+          message: "lib wip",
+          files: [],
+        },
+      ],
+    });
+
+    const requeued = await getAssignmentStrict(s.coordinator, assignmentId);
+
+    expect(requeued.resume).toEqual({
+      question: "Which color?",
+      answer: "blue",
+      diffBase: baseSha,
+      agent: "fake",
+      sessionId: "ses_1",
+      hasSession: true,
+      sessionFrom: assignmentId,
+    });
+
+    const nextClaim = await s.coordinator.claim(worker, {
+      capabilities: ["coding"],
+      profiles: [{ id: "fake", agent: "fake", capabilities: ["coding"] }],
+      repositories: [],
+      anyRepository: true,
+    });
+    expect(nextClaim.assignment?.resume).toEqual({
+      question: "Which color?",
+      answer: "blue",
+      diffBase: baseSha,
+      agent: "fake",
+      sessionId: "ses_1",
+      hasSession: true,
+    });
+    const restored = await s.coordinator.getSession(worker, assignmentId);
+    expect(restored).toMatchObject({ agent: "fake", sessionId: "ses_1" });
+  });
+
+  it("carries accepted live answer and session metadata into resume on operator requeue", async () => {
+    const s = await setupLiveWaits();
+    const { taskId, assignmentId, worker, lease } = await startWaitingRun(
+      s.coordinator,
+      { deliveryId: "d-operator-requeue-answer", question: "Which port?" },
+    );
+
+    await s.coordinator.putSession(worker, assignmentId, {
+      ...lease,
+      agent: "fake",
+      sessionId: "ses_op_1",
+      files: [],
+    });
+    s.advance(120_000);
+    await s.coordinator.expireLeases();
+    expect(await s.coordinator.answer(taskId, "8080", "kay")).toBe("live");
+
+    await s.coordinator.requeue(assignmentId);
+
+    const nextClaim = await s.coordinator.claim(worker, {
+      capabilities: ["coding"],
+      profiles: [{ id: "fake", agent: "fake", capabilities: ["coding"] }],
+      repositories: [],
+      anyRepository: true,
+    });
+    expect(nextClaim.assignment?.resume).toEqual({
+      question: "Which port?",
+      answer: "8080",
+      agent: "fake",
+      sessionId: "ses_op_1",
+      hasSession: true,
+    });
+  });
+
+  it("preserves a live answer that arrives during operator requeue between read and update", async () => {
+    const s = await setupLiveWaits();
+    const { taskId, assignmentId, worker, lease } = await startWaitingRun(
+      s.coordinator,
+      { deliveryId: "d-operator-requeue-race", question: "Which env?" },
+    );
+
+    await s.coordinator.putSession(worker, assignmentId, {
+      ...lease,
+      agent: "fake",
+      sessionId: "ses_op_race",
+      files: [],
+    });
+    s.advance(120_000);
+    await s.coordinator.expireLeases();
+
+    let injected = false;
+    s.client.middlewareStack.add(
+      (next, context) => async (args) => {
+        if (
+          !injected &&
+          (context.commandName === "UpdateCommand" ||
+            context.commandName === "UpdateItemCommand") &&
+          JSON.stringify(args.input).includes("reassigned by an operator")
+        ) {
+          injected = true;
+          expect(await s.coordinator.answer(taskId, "staging", "kay")).toBe(
+            "live",
+          );
+        }
+
+        return next(args);
+      },
+      { step: "initialize", name: "inject-answer-during-requeue" },
+    );
+
+    await s.coordinator.requeue(assignmentId);
+    expect(injected).toBe(true);
+
+    const requeued = await getAssignmentStrict(s.coordinator, assignmentId);
+    expect(requeued.resume).toEqual({
+      question: "Which env?",
+      answer: "staging",
+      agent: "fake",
+      sessionId: "ses_op_race",
+      hasSession: true,
+      sessionFrom: assignmentId,
+    });
+  });
+
+  it("ignores secondary workspace repo baseSha when primary partial is absent", async () => {
+    const s = await setupLiveWaits();
+    const { taskId, assignmentId, worker, lease } = await startWaitingRun(
+      s.coordinator,
+      { deliveryId: "d-secondary-only", question: "Which color?" },
+    );
+
+    s.advance(120_000);
+    await s.coordinator.expireLeases();
+    expect(await s.coordinator.answer(taskId, "blue", "kay")).toBe("live");
+
+    await s.coordinator.reconcile(worker, assignmentId, {
+      attemptId: lease.attemptId,
+      handback: "shutdown",
+      workspacePartials: [{ ...samplePartial("a"), repository: "acme/lib" }],
+    });
+
+    const requeued = await getAssignmentStrict(s.coordinator, assignmentId);
+
+    expect(requeued.resume).toEqual({
+      question: "Which color?",
+      answer: "blue",
+      hasSession: false,
+    });
+  });
+
+  it("carries an answer on a live waiting_for_input handback into resume", async () => {
+    const s = await setupLiveWaits();
+    const { taskId, assignmentId, worker, lease } = await startWaitingRun(
+      s.coordinator,
+      { deliveryId: "d-live-handback", question: "Which?" },
+    );
+
+    expect(await s.coordinator.answer(taskId, "green", "kay")).toBe("live");
+
+    const handback = await s.coordinator.reconcile(worker, assignmentId, {
+      attemptId: lease.attemptId,
+      handback: "shutdown",
+    });
+
+    expect(handback).toEqual({ decision: "requeued", state: "queued" });
+    const requeued = await getAssignmentStrict(s.coordinator, assignmentId);
+
+    expect(requeued.resume).toEqual({
+      question: "Which?",
+      answer: "green",
+      hasSession: false,
+    });
+  });
+
+  it("carries an answer that arrives mid-reconcile by retrying once", async () => {
+    const s = await setupLiveWaits();
+    const { taskId, assignmentId, worker, lease } = await startWaitingRun(
+      s.coordinator,
+      { deliveryId: "d-race-handback", question: "Which?" },
+    );
+    const partial = samplePartial();
+
+    injectAnswerOnFirstPut(s.artifacts, s.coordinator, taskId);
+
+    const retried = await s.coordinator.reconcile(worker, assignmentId, {
+      attemptId: lease.attemptId,
+      handback: "shutdown",
+      partial,
+    });
+
+    expect(retried).toEqual({ decision: "requeued", state: "queued" });
+    expect(
+      (await getAssignmentStrict(s.coordinator, assignmentId)).resume,
+    ).toEqual({
+      question: "Which?",
+      answer: "late blue",
+      diffBase: "b".repeat(40),
+      hasSession: false,
+    });
+  });
+});
+
+const createPullFixWaitTask = async (
+  coordinator: Coordinator,
+  deliveryId: string,
+  fixAssignmentId: string,
+) => {
+  const { taskId, assignmentId } = await coordinator.createTask({
+    source: {
+      kind: "github",
+      deliveryId,
+      context: {
+        owner: "acme",
+        repo: "app",
+        pullNumber: 7,
+        followUp: 1,
+      },
+    },
+    title: "Fix PR",
+    instructions: "Fix it.",
+    repository: "acme/app",
+  });
+
+  await coordinator.putPullRequest({
+    repository: "acme/app",
+    number: 7,
+    taskId,
+    openedAt: "2026-10-26T12:00:00.000Z",
+    fix: {
+      sha: "abc",
+      state: "working",
+      runs: 1,
+      reruns: 0,
+      pushed: [],
+      assignmentId: fixAssignmentId === "SELF" ? assignmentId : fixAssignmentId,
+    },
+  });
+  await coordinator.requestCancel(assignmentId);
+  await coordinator.setTaskWaiting(taskId, {
+    assignmentId,
+    question: "Which?",
+    hasSession: false,
+  });
+
+  return taskId;
+};
+
+describe("logApproval duplicate protection and syncPullFixIfNeeded guard", () => {
+  it("logs approval_given once even when concurrent answers hit duplicate addAssignment", async () => {
+    const s = await setupLiveWaits();
+    const { taskId, assignmentId } = await s.coordinator.createTask({
+      source: { kind: "operator", deliveryId: "d-dup-approval" },
+      title: "Plan it",
+      instructions: `Do it.\n\n${PLAN_MARKER}\nPlan.`,
+      repository: "acme/app",
+    });
+
+    await s.coordinator.requestCancel(assignmentId);
+    await s.coordinator.setTaskWaiting(taskId, {
+      assignmentId,
+      question: "Approve?",
+      hasSession: false,
+    });
+
+    const outcomes = await Promise.all([
+      s.coordinator.answer(taskId, "approved", "kay"),
+      s.coordinator.answer(taskId, "approved", "kay"),
+    ]);
+
+    expect(outcomes.filter((o) => o === "resumed")).toHaveLength(1);
+    expect(outcomes.filter((o) => o === undefined)).toHaveLength(1);
+    expect(
+      s.recordedEvents.filter((e) => e.type === "approval_given"),
+    ).toHaveLength(1);
+  });
+
+  it("does not overwrite pr.fix.assignmentId when it no longer matches waitingId", async () => {
+    const s = await setupLiveWaits();
+    const taskId = await createPullFixWaitTask(
+      s.coordinator,
+      "d-pr-fix-mismatch",
+      "asg_other",
+    );
+
+    expect(await s.coordinator.answer(taskId, "that one", "kay")).toBe(
+      "resumed",
+    );
+    const pr = await s.coordinator.getPullRequest("acme/app", 7);
+
+    expect(pr?.fix?.assignmentId).toBe("asg_other");
+  });
+
+  it("syncs pr.fix.assignmentId when fix.assignmentId matches waitingId", async () => {
+    const s = await setupLiveWaits();
+    const taskId = await createPullFixWaitTask(
+      s.coordinator,
+      "d-pr-fix-match",
+      "SELF",
+    );
+
+    expect(await s.coordinator.answer(taskId, "second", "kay")).toBe("resumed");
+
+    const task = await s.coordinator.getTask(taskId);
+    const pr = await s.coordinator.getPullRequest("acme/app", 7);
+
+    expect(pr?.fix?.assignmentId).toBe(task?.assignmentIds.at(-1));
+  });
+
+  it("restores legacy sessionRef-only rows via sessionOf fallback on handback and requeue", async () => {
+    for (const mode of ["handback", "requeue"] as const) {
+      const { client, coordinator, advance } = await setupLiveWaits();
+      const tableName = (coordinator as unknown as { tableName: string })
+        .tableName;
+      const { taskId, assignmentId, worker, lease } = await startWaitingRun(
+        coordinator,
+        { deliveryId: `d-legacy-${mode}`, question: "Which?" },
+      );
+
+      await coordinator.putSession(worker, assignmentId, {
+        ...lease,
+        agent: "claude",
+        sessionId: `ses-${mode}`,
+        files: [
+          {
+            path: "s.jsonl",
+            gzipBase64: Buffer.from("{}").toString("base64"),
+          },
+        ],
+      });
+
+      await client.send(
+        new UpdateCommand({
+          TableName: tableName,
+          Key: key.assignment(assignmentId),
+          UpdateExpression: "REMOVE sessionAgent, sessionId",
+        }),
+      );
+
+      advance(61_000);
+      await coordinator.expireLeases();
+      expect(await coordinator.answer(taskId, "that one", "kay")).toBe("live");
+
+      if (mode === "handback") {
+        const res = await coordinator.reconcile(worker, assignmentId, {
+          ...lease,
+          handback: "shutdown",
+        });
+        expect(res).toEqual({ decision: "requeued", state: "queued" });
+      } else {
+        await coordinator.requeue(assignmentId);
+      }
+
+      const nextWorker = await enrollLiveWorker(coordinator);
+      const nextClaim = await coordinator.claim(nextWorker, {
+        capabilities: [],
+        profiles: [],
+        repositories: [],
+        anyRepository: true,
+      });
+
+      expect(nextClaim.assignment?.resume).toMatchObject({
+        question: "Which?",
+        answer: "that one",
+        agent: "claude",
+        sessionId: `ses-${mode}`,
+        hasSession: true,
+      });
+    }
+  });
+
+  it("retries reconcileHandback once when an answer arrives between read and commit", async () => {
+    const { client, coordinator, advance } = await setupLiveWaits();
+    const { taskId, assignmentId, worker, lease } = await startWaitingRun(
+      coordinator,
+      { deliveryId: "d-handback-race", question: "Confirm?" },
+    );
+
+    advance(61_000);
+    await coordinator.expireLeases();
+
+    let injected = false;
+    client.middlewareStack.add(
+      (next, context) => async (args) => {
+        if (
+          !injected &&
+          (context.commandName === "TransactWriteCommand" ||
+            context.commandName === "TransactWriteItemsCommand") &&
+          JSON.stringify(args.input).includes("attribute_not_exists(answer)")
+        ) {
+          injected = true;
+          await coordinator.answer(taskId, "yes, proceed", "kay");
+        }
+
+        return next(args);
+      },
+      { step: "initialize", name: "inject-handback-answer" },
+    );
+
+    const res = await coordinator.reconcile(worker, assignmentId, {
+      ...lease,
+      handback: "shutdown",
+    });
+    expect(injected).toBe(true);
+    expect(res).toEqual({ decision: "requeued", state: "queued" });
+
+    const nextWorker = await enrollLiveWorker(coordinator);
+    const nextClaim = await coordinator.claim(nextWorker, {
+      capabilities: [],
+      profiles: [],
+      repositories: [],
+      anyRepository: true,
+    });
+    expect(nextClaim.assignment?.resume).toMatchObject({
+      question: "Confirm?",
+      answer: "yes, proceed",
+    });
   });
 });

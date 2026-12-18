@@ -1,4 +1,4 @@
-/* eslint-disable no-bitwise -- MD5-crypt is defined in bit operations. */
+/* eslint-disable no-bitwise -- SHA-512-crypt is defined in bit operations. */
 import { createHash } from "node:crypto";
 
 const ITOA64 =
@@ -14,47 +14,84 @@ const to64 = (value: number, length: number): string => {
   return out;
 };
 
+/** The byte triples SHA-512-crypt packs into its output, in order. */
+const SHA512_GROUPS: ReadonlyArray<readonly [number, number, number]> = [
+  [0, 21, 42],
+  [22, 43, 1],
+  [44, 2, 23],
+  [3, 24, 45],
+  [25, 46, 4],
+  [47, 5, 26],
+  [6, 27, 48],
+  [28, 49, 7],
+  [50, 8, 29],
+  [9, 30, 51],
+  [31, 52, 10],
+  [53, 11, 32],
+  [12, 33, 54],
+  [34, 55, 13],
+  [56, 14, 35],
+  [15, 36, 57],
+  [37, 58, 16],
+  [59, 17, 38],
+  [18, 39, 60],
+  [40, 61, 19],
+  [62, 20, 41],
+];
+
+const repeat = (block: Buffer, length: number): Buffer => {
+  const out = Buffer.alloc(length);
+  for (let i = 0; i < length; i++) out[i] = block[i % block.length];
+  return out;
+};
+
+const sha512 = (...parts: Array<Buffer>): Buffer => {
+  const hash = createHash("sha512");
+  for (const part of parts) hash.update(part);
+  return hash.digest();
+};
+
 /**
- * MD5-crypt (`$1$salt$hash`), which Squid's basic_ncsa_auth checks a
- * users file against. The passwords are long and random, so the hash only
- * keeps them out of the file Squid reads; it isn't what makes them hard to
- * guess.
+ * SHA-512-crypt (`$6$salt$hash`, 5000 rounds), which Squid's
+ * basic_ncsa_auth checks a users file against through the system crypt(3).
+ * The passwords are long and random, so the hash only keeps them out of the
+ * file Squid reads; it isn't what makes them hard to guess.
  */
-export const md5Crypt = (password: string, salt: string): string => {
-  const magic = "$1$";
-  const s = salt.slice(0, 8);
+export const sha512Crypt = (password: string, salt: string): string => {
+  const magic = "$6$";
+  const s = salt.slice(0, 16);
   const pw = Buffer.from(password, "utf8");
   const sb = Buffer.from(s, "utf8");
-  const alt = createHash("md5").update(pw).update(sb).update(pw).digest();
-  const ctx = createHash("md5").update(pw).update(magic).update(sb);
-  for (let n = pw.length; n > 0; n -= 16) {
-    ctx.update(alt.subarray(0, Math.min(16, n)));
+  const alt = sha512(pw, sb, pw);
+  const ctx = createHash("sha512").update(pw).update(sb);
+  for (let n = pw.length; n > 0; n -= 64) {
+    ctx.update(alt.subarray(0, Math.min(64, n)));
   }
-  for (let i = pw.length; i; i >>= 1) {
-    ctx.update(i & 1 ? Buffer.from([0]) : pw.subarray(0, 1));
+  for (let i = pw.length; i > 0; i >>= 1) {
+    ctx.update(i & 1 ? alt : pw);
   }
   let final = ctx.digest();
-  for (let i = 0; i < 1000; i++) {
-    const round = createHash("md5");
-    round.update(i & 1 ? pw : final);
-    if (i % 3) round.update(sb);
-    if (i % 7) round.update(pw);
-    round.update(i & 1 ? final : pw);
+  const p = repeat(
+    sha512(...Array.from({ length: pw.length }, () => pw)),
+    pw.length,
+  );
+  const ss = repeat(
+    sha512(...Array.from({ length: 16 + final[0] }, () => sb)),
+    sb.length,
+  );
+  for (let i = 0; i < 5000; i++) {
+    const round = createHash("sha512");
+    round.update(i & 1 ? p : final);
+    if (i % 3) round.update(ss);
+    if (i % 7) round.update(p);
+    round.update(i & 1 ? final : p);
     final = round.digest();
   }
-  const f = final;
-  const groups: Array<[number, number, number]> = [
-    [0, 6, 12],
-    [1, 7, 13],
-    [2, 8, 14],
-    [3, 9, 15],
-    [4, 10, 5],
-  ];
   let hash = "";
-  for (const [a, b, c] of groups) {
-    hash += to64((f[a] << 16) | (f[b] << 8) | f[c], 4);
+  for (const [a, b, c] of SHA512_GROUPS) {
+    hash += to64((final[a] << 16) | (final[b] << 8) | final[c], 4);
   }
-  hash += to64(f[11], 2);
+  hash += to64(final[63], 2);
   return `${magic}${s}$${hash}`;
 };
 

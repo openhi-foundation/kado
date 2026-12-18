@@ -1,13 +1,30 @@
 import { posix } from "node:path";
+import { BROWSER_DISALLOWED_TOOLS, KIND_DISALLOWED_TOOLS } from "@kado/agents";
+import {
+  egressHostsOf,
+  readToolsOf,
+  runControls,
+  writeToolsOf,
+  type Connector,
+  type Control,
+  type ControlAction,
+} from "@kado/protocol";
 import {
   describeHits,
   egressAllowlist,
   hostAllowed,
   hostOf,
+  isValidRegex,
+  JsonValue,
+  sanitizeEgressHost,
   scanOutbound,
   type AssignmentKind,
+  type CanonicalTool,
+  type NormalizedToolCall,
   type OutboundWhere,
+  type PhaseShellMode,
 } from "@kado/protocol";
+import { z } from "zod";
 
 /**
  * The worker's half of Kado's guard: rules over the agent's own tool
@@ -43,6 +60,16 @@ export interface RunGuard {
    * guard doesn't stop runs the network would let through.
    */
   readonly enforceEgress: boolean;
+  /** The product's controls, run on each tool call before the rules. */
+  readonly controls: ReadonlyArray<Control>;
+  /** Connector tools that read, as the agent names them: allowed. */
+  readonly readTools: ReadonlyArray<string>;
+  /** Connector tools that write, as the agent names them: held for review. */
+  readonly writeTools: ReadonlyArray<string>;
+  /** Loopback ports belonging to Kado's internal guard endpoints (never reachable by agent). */
+  readonly blockedLoopbackPorts: ReadonlySet<number>;
+  /** The role the run works in, when it has one. */
+  readonly role?: string;
 }
 
 /** The guard's answer to one tool call. */
@@ -58,13 +85,33 @@ export type ToolCheck =
       readonly rule: string;
       readonly reason: string;
       readonly remedy: string;
+      /** Sanitized hostname blocked by an egress rule, when known. */
+      readonly host?: string;
     }
   | { readonly verdict: "review"; readonly rule: string; readonly why: string };
 
 export interface ToolCall {
   readonly tool: string;
-  readonly input: Record<string, unknown>;
+  readonly input: Record<string, JsonValue>;
+  readonly codemode?: boolean;
 }
+
+type Compacted<T> = string extends keyof T
+  ? Record<string, Exclude<T[keyof T], undefined>>
+  : { [K in keyof T as undefined extends T[K] ? never : K]: T[K] } & {
+      [K in keyof T as undefined extends T[K] ? K : never]?: Exclude<
+        T[K],
+        undefined
+      >;
+    };
+
+export const compactObj = <const T extends { [K in keyof T]: T[K] }>(
+  obj: T,
+): Compacted<T> =>
+  Object.fromEntries(
+    Object.entries(obj).filter(([, v]) => v !== undefined),
+  ) as Compacted<T>;
+const compact = compactObj;
 
 /** Build a run's guard from what the worker knows. */
 export const runGuard = (args: {
@@ -77,16 +124,28 @@ export const runGuard = (args: {
   decoys?: ReadonlyArray<string>;
   decoyEnv?: ReadonlyArray<string>;
   protectedPaths?: ReadonlyArray<string>;
-  /** Unset means enforced, as with no egress proxy at all. */
   enforceEgress?: boolean;
+  guardPort?: number;
+  blockedLoopbackPorts?: ReadonlyArray<number> | ReadonlySet<number>;
+  product?: {
+    readonly controls: ReadonlyArray<Control>;
+    readonly connectors: ReadonlyArray<Connector>;
+  };
+  role?: string;
 }): RunGuard => {
   const qaOrigins = args.qaOrigins ?? [];
-  return {
+  const product = args.product ?? { controls: [], connectors: [] };
+  const ports = [args.guardPort, ...(args.blockedLoopbackPorts ?? [])].filter(
+    (p): p is number =>
+      p !== undefined && Number.isInteger(p) && p > 0 && p <= 65_535,
+  );
+  return compact({
     kind: args.kind ?? "code",
-    ...(args.browser ? { browser: true } : {}),
+    browser: args.browser ? true : undefined,
     denied: args.denied ?? [],
     egress: egressAllowlist([
       ...(args.egress ?? []),
+      ...egressHostsOf(product),
       ...qaOrigins.flatMap((o) => hostOf(o) ?? []),
     ]),
     qaOrigins,
@@ -94,38 +153,99 @@ export const runGuard = (args: {
     decoys: args.decoys ?? [],
     decoyEnv: args.decoyEnv ?? [],
     protectedPaths: (args.protectedPaths ?? []).filter(Boolean),
-    hostsUsed: new Set(),
+    hostsUsed: new Set<string>(),
     enforceEgress: args.enforceEgress ?? true,
-  };
+    controls: product.controls,
+    readTools: readToolsOf(product),
+    writeTools: writeToolsOf(product),
+    blockedLoopbackPorts: new Set(ports),
+    role: args.role || undefined,
+  });
 };
 
-/** Tools each kind of run may not use, whatever its settings say. */
-const KIND_REFUSED: Partial<Record<AssignmentKind, ReadonlyArray<string>>> = {
-  qa: ["Edit", "Write", "NotebookEdit", "MultiEdit", "WebFetch", "WebSearch"],
-  review: ["Edit", "Write", "NotebookEdit", "MultiEdit"],
-  converse: ["Edit", "Write", "NotebookEdit", "MultiEdit"],
-  compact: ["Edit", "Write", "NotebookEdit", "MultiEdit"],
+const normalizeGeneric = (call: ToolCall): NormalizedToolCall =>
+  normalizeToolCall("generic", call.tool, call.input, {
+    codemode: call.codemode,
+  });
+
+/**
+ * What the product's controls are asked about one tool call: the tool, and
+ * for a shell command or a fetch, the command line or the host as well.
+ */
+export const controlActionsOf = (call: ToolCall): Array<ControlAction> => {
+  const n = normalizeGeneric(call);
+  const out: Array<ControlAction> = [{ kind: "tool", subject: call.tool }];
+  if (n.tool === "shell")
+    out.push({ kind: "command", subject: n.command ?? "" });
+  else if (n.tool === "network" && n.url) {
+    const host = hostOf(n.url);
+    if (host) out.push({ kind: "network", subject: host });
+  }
+  return out;
 };
 
-/** Web tools a build run with the browser may not use: it browses only the app. */
-const BROWSER_REFUSED: ReadonlyArray<string> = ["WebFetch", "WebSearch"];
+/**
+ * The product's controls over one tool call: the first `deny` wins, then
+ * the first `hold`. A control that throws denies, so a broken one never
+ * means an unchecked call.
+ */
+export const checkControls = async (
+  call: ToolCall,
+  run: RunGuard,
+  role: string | undefined = run.role,
+): Promise<ToolCheck | undefined> => {
+  if (!run.controls.length) return undefined;
+  const fail = (reason: string, remedy: string) =>
+    deny("product-control", reason, remedy);
+  let held: ToolCheck | undefined;
+  for (const action of controlActionsOf(call)) {
+    let verdict;
+    try {
+      verdict = await runControls(run, role ? { ...action, role } : action);
+    } catch (error) {
+      return fail(
+        `A product control failed on ${call.tool}: ${error instanceof Error ? error.message : String(error)}`,
+        "Reply here once the product's control is fixed, or with how to go on without it.",
+      );
+    }
+    if (verdict.verdict === "deny")
+      return fail(
+        `The product's control refused ${call.tool}: ${verdict.reason}`,
+        "Reply here with how to go on without it, or ask the product's owner to change the control.",
+      );
+    if (verdict.verdict === "hold") {
+      held ??= {
+        verdict: "review",
+        rule: "product-control",
+        why: `${call.tool}, which the product's control holds (${verdict.reason})`,
+      };
+    } else if (verdict.verdict !== "allow") {
+      return fail(
+        `The product's control returned an unexpected verdict for ${call.tool}.`,
+        "Reply here once the product's control is fixed, or with how to go on without it.",
+      );
+    }
+  }
+  return held;
+};
 
 /** git's own options that take a value, before its subcommand. */
 const GIT_VALUE_OPTIONS =
   /^(-C|-c|--git-dir|--work-tree|--namespace|--exec-path|--config-env)$/;
 
-/** git's subcommand and its arguments, past git's own options and their values. */
 const gitSubcommand = (
   args: ReadonlyArray<string>,
-): { sub: string; rest: ReadonlyArray<string> } | undefined => {
+):
+  | { sub: string; rest: ReadonlyArray<string>; before: ReadonlyArray<string> }
+  | undefined => {
   for (let i = 0; i < args.length; i++) {
-    if (GIT_VALUE_OPTIONS.test(args[i])) {
-      i++;
-      continue;
-    }
-    if (!args[i].startsWith("-")) {
-      return { sub: args[i], rest: args.slice(i + 1) };
-    }
+    if (GIT_VALUE_OPTIONS.test(args[i])) i++;
+    else if (!args[i].startsWith("-"))
+      return {
+        sub: args[i],
+        rest: args.slice(i + 1),
+        before: args.slice(0, i),
+      };
   }
   return undefined;
 };
@@ -139,15 +259,18 @@ const readOnlyRemote = (rest: ReadonlyArray<string>): boolean => {
   return action === undefined || action === "get-url" || action === "show";
 };
 
+const stripHost = (host: string): string =>
+  host
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
+
 /**
  * This machine: localhost, *.localhost, 127.0.0.0/8, ::1 and 0.0.0.0.
  * A dev server the run started is part of the task, not egress.
  */
 export const isLoopback = (host: string): boolean => {
-  const h = host
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "")
-    .replace(/\.$/, "");
+  const h = stripHost(host);
   return (
     h === "localhost" ||
     h.endsWith(".localhost") ||
@@ -157,33 +280,9 @@ export const isLoopback = (host: string): boolean => {
   );
 };
 
-/** Arguments that name this machine without a scheme, such as `localhost:3000/x`. */
-const loopbackArgs = (args: ReadonlyArray<string>): Array<string> =>
-  args.flatMap((arg) => {
-    if (arg.startsWith("-") || arg.includes("://")) return [];
-    const m = /^(\[[0-9a-f:]+\]|[a-z0-9.-]+)(:\d+)?(\/|$)/i.exec(arg);
-    return m && isLoopback(m[1]) ? [m[1].toLowerCase()] : [];
-  });
-
 /** Programs whose whole job is talking to the network. */
-const NETWORK_PROGRAMS = new Set([
-  "curl",
-  "wget",
-  "nc",
-  "ncat",
-  "netcat",
-  "telnet",
-  "ssh",
-  "scp",
-  "sftp",
-  "rsync",
-  "ftp",
-  "http",
-  "https",
-  "xh",
-  "aria2c",
-  "socat",
-]);
+const NETWORK_PROGRAMS =
+  /^(curl|wget|nc|ncat|netcat|telnet|ssh|scp|sftp|rsync|ftp|http|https|xh|aria2c|socat)$/;
 
 /** Interpreters that can run code given inline, which can fetch anything. */
 const INLINE = /^(node|bun|deno|python3?|ruby|perl|php)$/;
@@ -207,143 +306,284 @@ const ENV_READERS =
  * value as the next word, such as `npm -w pkg publish` or
  * `docker --context x push`. Their values aren't the subcommand.
  */
-const VALUED_FLAGS = new Set([
-  "-w",
-  "--workspace",
-  "--prefix",
-  "-C",
-  "--dir",
-  "--cwd",
-  "--filter",
-  "-F",
-  "--registry",
-  "--userconfig",
-  "--globalconfig",
-  "--cache",
-  "--loglevel",
-  "--tag",
-  "--otp",
-  "--access",
-  "--config",
-  "--context",
-  "-c",
-  "-H",
-  "--host",
-  "-l",
-  "--log-level",
-  "--tlscacert",
-  "--tlscert",
-  "--tlskey",
-  "--namespace",
-  "--root",
-  "--runroot",
-  "--storage-driver",
-  "--manifest-path",
-  "-Z",
-  "--color",
-]);
+const VALUED_FLAGS =
+  /^(?:-w|--workspace|--prefix|-C|--dir|--cwd|--filter|-F|--registry|--userconfig|--globalconfig|--cache|--loglevel|--tag|--otp|--access|--config|--context|-c|-H|--host|-l|--log-level|--tlscacert|--tlscert|--tlskey|--namespace|--root|--runroot|--storage-driver|--manifest-path|-Z|--color)$/;
 
 /** The words that aren't options or an option's value. */
 const positionals = (words: ReadonlyArray<string>): Array<string> => {
   const kept: Array<string> = [];
   for (let i = 0; i < words.length; i++) {
-    const word = words[i];
-    if (!word.startsWith("-")) kept.push(word);
-    else if (VALUED_FLAGS.has(word)) i++;
+    if (!words[i].startsWith("-")) kept.push(words[i]);
+    else if (VALUED_FLAGS.test(words[i])) i++;
   }
   return kept;
 };
 
-/**
- * Publishing to a package or image registry. A run's work leaves only as
- * Kado's pull request; a publish with credentials an injected instruction
- * brought along would carry the code to a registry, through hosts the
- * egress allowlist has to keep open for installs.
- */
-const publishOf = (words: ReadonlyArray<string>): string | undefined => {
-  const program = programOf(words[0]);
-  const args = positionals(words.slice(1));
-  const [first, second] = args;
-  if (/^(npm|pnpm|bun)$/.test(program)) {
-    if (/^(publish|unpublish|dist-tag|deprecate|owner)$/.test(first ?? "")) {
-      return `${program} ${first}`;
-    }
-    if (program === "bun" && first === "pm" && second === "publish") {
-      return "bun pm publish";
-    }
+const PUB_TWO =
+  /^(?:(?:npm|pnpm|bun) (?:publish|unpublish|dist-tag|deprecate|owner)|(?:poetry|uv|flit|hatch|pdm|jsr|vsce|ovsx|deno|cargo|yarn) publish|(?:gem|nuget|helm) push|twine upload)$/;
+const PUB_THREE =
+  /^(?:(?:bun pm|yarn npm|swift package-registry) publish|dotnet nuget push)$/;
+
+const RUNNER_VALUED_FLAGS =
+  /^(?:-p|--package|-r|-w|--workspace|--prefix|-C|--dir|--cwd|--filter|-F|--registry|--userconfig|--globalconfig|--cache|--loglevel|--tag|--otp|--access|--config|--context|--host|-H|--log-level|--color)$/;
+
+const RUNNER_CALL_FLAG = /^(?:-c|--call)$/;
+
+const stripPackageVersion = (word: string): string =>
+  word.replace(/(?!^)@[^/]+$/, "");
+
+const RUNNER_SUBCOMMANDS: Record<string, RegExp> = {
+  bun: /^x$/,
+  pnpm: /^(?:dlx|exec)$/,
+  npm: /^(?:exec|x)$/,
+  yarn: /^dlx$/,
+};
+
+const stepRunnerWord = (
+  words: ReadonlyArray<string>,
+  i: number,
+  pattern: RegExp,
+): { next: number } | { found: number } => {
+  const word = words[i];
+
+  if (word === "--") {
+    return { found: -1 };
   }
-  if (program === "yarn") {
-    if (first === "publish") return "yarn publish";
-    if (first === "npm" && second === "publish") return "yarn npm publish";
+
+  if (RUNNER_VALUED_FLAGS.test(word)) {
+    return { next: i + 2 };
   }
-  if (/^(twine)$/.test(program) && first === "upload") return "twine upload";
-  if (/^python[\d.]*$/.test(program)) {
-    const m = words.indexOf("-m");
-    const mod = m === -1 ? undefined : words[m + 1];
-    if (mod === "twine" && words.slice(m + 2).includes("upload")) {
-      return "twine upload";
-    }
+
+  if (word.startsWith("-")) {
+    return { next: i + 1 };
   }
-  if (
-    /^(poetry|uv|flit|hatch|pdm|jsr|vsce|ovsx)$/.test(program) &&
-    first === "publish"
-  ) {
-    return `${program} publish`;
+
+  return { found: pattern.test(word) ? i + 1 : -1 };
+};
+
+const findRunnerSubcommand = (
+  words: ReadonlyArray<string>,
+  pattern: RegExp,
+  i = 1,
+): number => {
+  if (i >= words.length) {
+    return -1;
   }
-  if (program === "deno" && first === "publish") return "deno publish";
-  if (program === "cargo" && first === "publish") return "cargo publish";
-  if (program === "gem" && first === "push") return "gem push";
-  if (program === "nuget" && first === "push") return "nuget push";
-  if (program === "dotnet" && first === "nuget" && second === "push") {
-    return "dotnet nuget push";
+
+  const step = stepRunnerWord(words, i, pattern);
+
+  return "found" in step
+    ? step.found
+    : findRunnerSubcommand(words, pattern, step.next);
+};
+
+const runnerArgStart = (words: ReadonlyArray<string>): number => {
+  const prog = programOf(words[0]);
+
+  if (prog === "npx" || prog === "bunx") {
+    return 1;
   }
-  if (
-    /^(mvn|mvnw)$/.test(program) &&
-    args.some((a) => /(^|:)deploy$/.test(a))
-  ) {
-    return "mvn deploy";
+
+  const sub = RUNNER_SUBCOMMANDS[prog];
+
+  return sub ? findRunnerSubcommand(words, sub) : -1;
+};
+
+const nextRunnerArgIndex = (
+  words: ReadonlyArray<string>,
+  i: number,
+): number => {
+  const word = words[i];
+
+  if (RUNNER_VALUED_FLAGS.test(word)) {
+    return i + 2;
   }
-  if (
-    /^(gradle|gradlew)$/.test(program) &&
-    args.some((a) => /^(:?[\w-]+:)*publish/.test(a))
-  ) {
-    return "gradle publish";
+
+  return word.startsWith("-") ? i + 1 : -1;
+};
+
+const splitEnvS = (words: ReadonlyArray<string>): Array<string> => {
+  const first = words[0];
+
+  if (!first) {
+    return [];
   }
-  if (/^(docker|podman|buildah|nerdctl)$/.test(program)) {
-    if (first === "push" || (first === "image" && second === "push")) {
-      return `${program} push`;
-    }
-    if (words.includes("--push")) return `${program} build --push`;
+
+  if (first === "-S" && words.length > 1) {
+    return [...unquotedWords(words[1]), ...words.slice(2)];
   }
-  if (program === "helm" && first === "push") return "helm push";
-  if (
-    program === "swift" &&
-    first === "package-registry" &&
-    second === "publish"
-  ) {
-    return "swift package-registry publish";
+
+  if (first.startsWith("--split-string=")) {
+    const value = first.slice("--split-string=".length);
+
+    return [...unquotedWords(value), ...words.slice(1)];
   }
+
+  return [...words];
+};
+
+const stripOnePrefix = (
+  words: ReadonlyArray<string>,
+): ReadonlyArray<string> | undefined => {
+  if (words.length <= 1 || !prefixWord(words[0])) {
+    return undefined;
+  }
+
+  const skip = words.length > 2 && WRAPPER_VALUED_FLAGS.test(words[0]) ? 2 : 1;
+
+  return splitEnvS(words.slice(skip));
+};
+
+const stripLeadingPrefixes = (
+  words: ReadonlyArray<string>,
+  depth = 0,
+): Array<string> => {
+  if (depth >= 16) {
+    return [...words];
+  }
+
+  const next = stripOnePrefix(words);
+
+  return next ? stripLeadingPrefixes(next, depth + 1) : [...words];
+};
+
+interface RunnerScan {
+  call?: string;
+  rest?: ReadonlyArray<string>;
+}
+
+const readRunnerCall = (
+  words: ReadonlyArray<string>,
+  i: number,
+): string | undefined => {
+  const word = words[i];
+
+  if (RUNNER_CALL_FLAG.test(word)) {
+    return words[i + 1];
+  }
+
+  if (word.startsWith("--call=")) {
+    return word.slice("--call=".length);
+  }
+
   return undefined;
 };
 
-/**
- * git config that defines an alias, on the command line or through the
- * environment: `git -c alias.p=push p` runs push under another name, and
- * a `!` alias runs any shell command.
- */
-const gitAliasConfig = (segment: string, words: ReadonlyArray<string>) =>
-  /GIT_CONFIG_(KEY_\d+|PARAMETERS)=\S*alias\./i.test(segment) ||
-  words.some(
-    (w, i) =>
-      (/^(-c|--config-env)$/.test(words[i - 1] ?? "") && /^alias\./i.test(w)) ||
-      /^-calias\./i.test(w) ||
-      /^--config-env=alias\./i.test(w),
-  );
+const stepRunnerScan = (
+  words: ReadonlyArray<string>,
+  i: number,
+): RunnerScan | { next: number } => {
+  const word = words[i];
 
-/**
- * Read one shell word starting at `start` (skipping leading spaces/tabs),
- * unquoting single-quoted, double-quoted, and backslash-escaped spans.
- */
+  if (word === "--") {
+    return { rest: words.slice(i + 1) };
+  }
+
+  const call = readRunnerCall(words, i);
+
+  if (call !== undefined) {
+    return { call };
+  }
+
+  const next = nextRunnerArgIndex(words, i);
+
+  return next === -1 ? { rest: words.slice(i) } : { next };
+};
+
+const scanRunnerFrom = (
+  words: ReadonlyArray<string>,
+  i: number,
+): RunnerScan | undefined => {
+  if (i >= words.length) {
+    return undefined;
+  }
+
+  const step = stepRunnerScan(words, i);
+
+  return "next" in step ? scanRunnerFrom(words, step.next) : step;
+};
+
+const scanRunnerOptions = (
+  words: ReadonlyArray<string>,
+): RunnerScan | undefined => {
+  const start = runnerArgStart(words);
+
+  return start === -1 ? undefined : scanRunnerFrom(words, start);
+};
+
+const runnerCallCommand = (words: ReadonlyArray<string>): string | undefined =>
+  scanRunnerOptions(words)?.call;
+
+const unwrapRunnerRest = (
+  rest: ReadonlyArray<string> | undefined,
+): ReadonlyArray<string> | undefined => {
+  if (!rest?.length) {
+    return undefined;
+  }
+
+  const inner = stripLeadingPrefixes(rest);
+
+  return inner.length
+    ? [stripPackageVersion(inner[0]), ...inner.slice(1)]
+    : undefined;
+};
+
+const unwrapPackageRunner = (
+  words: ReadonlyArray<string>,
+): ReadonlyArray<string> | undefined => {
+  const scan = scanRunnerOptions(words);
+
+  if (!scan) {
+    return undefined;
+  }
+
+  return scan.call !== undefined
+    ? wordsOf(scan.call)
+    : unwrapRunnerRest(scan.rest);
+};
+
+const publishOf = (
+  words: ReadonlyArray<string>,
+  depth = 0,
+): string | undefined => {
+  if (depth > 4 || !words.length) {
+    return undefined;
+  }
+
+  const unwrapped = unwrapPackageRunner(words);
+
+  if (unwrapped) {
+    return publishOf(unwrapped, depth + 1);
+  }
+
+  const p = programOf(words[0]);
+  const args = positionals(words.slice(1));
+  const [a = "", b = ""] = args;
+  const two = `${p} ${a}`;
+  const three = `${two} ${b}`;
+  const m = /^python[\d.]*$/.test(p) ? words.indexOf("-m") : -1;
+  return PUB_TWO.test(two)
+    ? two
+    : PUB_THREE.test(three)
+      ? three
+      : m !== -1 &&
+          words[m + 1] === "twine" &&
+          words.slice(m + 2).includes("upload")
+        ? "twine upload"
+        : /^(mvn|mvnw)$/.test(p) && args.some((x) => /(^|:)deploy$/.test(x))
+          ? "mvn deploy"
+          : /^(gradle|gradlew)$/.test(p) &&
+              args.some((x) => /^(:?[\w-]+:)*publish/.test(x))
+            ? "gradle publish"
+            : !/^(docker|podman|buildah|nerdctl)$/.test(p)
+              ? undefined
+              : a === "push" || (a === "image" && b === "push")
+                ? `${p} push`
+                : words.includes("--push")
+                  ? `${p} build --push`
+                  : undefined;
+};
+
 const readShellWord = (
   text: string,
   start = 0,
@@ -352,98 +592,69 @@ const readShellWord = (
   while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
   if (i >= text.length || /[\n;&|<>()]/.test(text[i])) return undefined;
   let value = "";
-  let inSingle = false;
-  let inDouble = false;
-  while (i < text.length) {
+  let quote: "'" | '"' | undefined;
+  for (; i < text.length; i++) {
     const c = text[i];
-    if (inSingle) {
-      if (c === "'") inSingle = false;
+    if (quote === "'") {
+      if (c === "'") quote = undefined;
       else value += c;
-      i++;
-    } else if (inDouble) {
-      if (c === '"') {
-        inDouble = false;
-        i++;
-      } else if (c === "\\" && i + 1 < text.length) {
-        const next = text[i + 1];
-        if (next === "\n") {
-          i += 2;
-        } else if (next === "\r" && text[i + 2] === "\n") {
-          i += 3;
-        } else {
-          value +=
-            next === '"' || next === "\\" || next === "$" || next === "`"
-              ? next
-              : `\\${next}`;
-          i += 2;
-        }
-      } else {
-        value += c;
-        i++;
-      }
+    } else if (
+      c === "\\" &&
+      (text[i + 1] === "\n" || text.startsWith("\r\n", i + 1))
+    ) {
+      i += text[i + 1] === "\n" ? 1 : 2;
+    } else if (quote === '"') {
+      if (c === '"') quote = undefined;
+      else if (c === "\\" && i + 1 < text.length) {
+        const next = text[++i];
+        value += '"\\$`'.includes(next) ? next : `\\${next}`;
+      } else value += c;
     } else if (c === "$" && (text[i + 1] === "'" || text[i + 1] === '"')) {
-      if (text[i + 1] === "'") inSingle = true;
-      else inDouble = true;
-      i += 2;
-    } else if (c === "'") {
-      inSingle = true;
-      i++;
-    } else if (c === '"') {
-      inDouble = true;
-      i++;
-    } else if (c === "\\" && i + 1 < text.length) {
-      if (text[i + 1] === "\n") {
-        i += 2;
-      } else if (text[i + 1] === "\r" && text[i + 2] === "\n") {
-        i += 3;
-      } else {
-        value += text[i + 1];
-        i += 2;
-      }
-    } else if (/[\s;&|<>()]/.test(c)) {
-      break;
-    } else {
-      value += c;
-      i++;
-    }
+      quote = text[++i] as "'" | '"';
+    } else if (c === "'" || c === '"') quote = c;
+    else if (c === "\\" && i + 1 < text.length) value += text[++i];
+    else if (/[\s;&|<>()]/.test(c)) break;
+    else value += c;
   }
   return { value, end: i };
 };
 
-/** The string a shell runs with `-c`, or `eval`'s, from the segment on. */
+const unquotedWords = (segment: string, stopOnOp = false): Array<string> => {
+  const out: Array<string> = [];
+  const ws = stopOnOp ? /[ \t]/ : /\s/;
+  for (let i = 0; i < segment.length;) {
+    while (i < segment.length && ws.test(segment[i])) i++;
+    if (i >= segment.length) break;
+    const word = readShellWord(segment, i);
+    if (word && word.end > i) {
+      out.push(word.value);
+      i = word.end;
+    } else if (stopOnOp) break;
+    else i++;
+  }
+  return out;
+};
+
 const shellString = (
   command: string,
   segment: string,
   words: ReadonlyArray<string>,
 ): string | undefined => {
-  const program = programOf(words[0]);
-  if (program !== "eval" && !SHELLS.test(program)) return undefined;
-  const from = command.slice(Math.max(0, command.indexOf(segment)));
-  const rawWords: Array<string> = [];
-  let i = 0;
-  while (i < from.length) {
-    while (i < from.length && (from[i] === " " || from[i] === "\t")) i++;
-    if (i >= from.length || /[\n;&|<>()]/.test(from[i])) break;
-    const word = readShellWord(from, i);
-    if (!word || word.end <= i) break;
-    rawWords.push(word.value);
-    i = word.end;
-  }
-  while (rawWords.length > 1 && prefixWord(rawWords[0])) rawWords.shift();
-  const resolved = rawWords.length > 0 ? rawWords : [...words];
-  if (program === "eval") {
-    const args = resolved.slice(1);
-    if (args[0] === "--") args.shift();
-    const rest = args.join(" ").trim();
-    return rest || undefined;
-  }
-  const cIdx = resolved.findIndex((w, idx) => idx > 0 && /^-\w*c\w*$/.test(w));
+  const prog = programOf(words[0]);
+  if (prog !== "eval" && !SHELLS.test(prog)) return undefined;
+  const raw = unquotedWords(
+    command.slice(Math.max(0, command.indexOf(segment))),
+    true,
+  );
+  while (raw.length > 1 && prefixWord(raw[0])) raw.shift();
+  const res = raw.length ? raw : [...words];
+  const rest = res.slice(res[1] === "--" ? 2 : 1);
+  if (prog === "eval") return rest.join(" ").trim() || undefined;
+  const cIdx = res.findIndex((w, i) => i > 0 && /^-\w*c\w*$/.test(w));
   if (cIdx === -1) return undefined;
-  for (let j = cIdx + 1; j < resolved.length; j++) {
-    if (resolved[j] === "--") return resolved[j + 1];
-    if (!resolved[j].startsWith("-")) return resolved[j];
-  }
-  return undefined;
+  const after = res.slice(cIdx + 1);
+  const dash = after.indexOf("--");
+  return dash !== -1 ? after[dash + 1] : after.find((w) => !w.startsWith("-"));
 };
 
 /** DNS lookups carry data out in the names asked for. */
@@ -499,32 +710,18 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /** Wrappers before a program, which can carry variable settings. */
 const WRAPPER =
-  /^(sudo|env|command|exec|time|nice|nohup|xargs|timeout|stdbuf)$/;
+  /^(sudo|env|command|builtin|exec|time|nice|nohup|xargs|timeout|stdbuf)$/;
 
-/** A word before the program: a variable, a wrapper, its flag or timeout's duration. */
+/** Wrapper flags that consume the next word as their value. */
+const WRAPPER_VALUED_FLAGS =
+  /^(-u|--unset|-C|--chdir|-I|-n|-L|-d|--delimiter|-s|--signal|-k|--kill-after|-S|--split-string)$/;
+
+/** Whether a word before the program is a variable, wrapper, flag, or duration. */
 const prefixWord = (word: string): boolean =>
   ASSIGNMENT.test(word) ||
   WRAPPER.test(word) ||
   /^-/.test(word) ||
   /^\d+[smh]?$/.test(word);
-
-/** A segment's words with shell quotes and unquoted escapes resolved. */
-const unquotedWords = (segment: string): Array<string> => {
-  const out: Array<string> = [];
-  let i = 0;
-  while (i < segment.length) {
-    while (i < segment.length && /\s/.test(segment[i])) i++;
-    if (i >= segment.length) break;
-    const word = readShellWord(segment, i);
-    if (word && word.end > i) {
-      out.push(word.value);
-      i = word.end;
-    } else {
-      i++;
-    }
-  }
-  return out;
-};
 
 /**
  * Whether the segment sets a variable for its program, before the program.
@@ -541,86 +738,73 @@ const setsVariable = (segment: string): boolean => {
 };
 
 const textOnly = (segment: string): boolean => {
-  // Bash opens /dev/tcp and /dev/udp redirections itself.
-  if (/\/dev\/(tcp|udp)\//.test(segment)) return false;
-  // A variable set for the command can load code into it.
-  if (setsVariable(segment)) return false;
+  if (/\/dev\/(tcp|udp)\//.test(segment) || setsVariable(segment)) return false;
   const words = wordsOf(segment);
-  if (words.length === 0 || words[0] === "") return true;
+  if (!words.length || !words[0]) return true;
   const program = programOf(words[0]);
   if (TEXT_PROGRAMS.test(program)) return true;
   const args = words.slice(1);
   if (program === "git") {
     const found = gitSubcommand(args);
-    if (found === undefined) return false;
-    const before = args.slice(0, args.length - found.rest.length - 1);
-    if (before.some((w) => GIT_CODE_OPTIONS.test(w))) return false;
-    if (found.sub === "grep" && found.rest.some(gitGrepPager)) {
+    if (!found || found.before.some((w) => GIT_CODE_OPTIONS.test(w)))
       return false;
-    }
+    if (found.sub === "grep" && found.rest.some(gitGrepPager)) return false;
     return GIT_LOCAL.test(found.sub);
   }
-  const plain = args.every((w) => !w.startsWith("-") || PLAIN_FLAGS.test(w));
-  if (TEST_PROGRAMS.test(program)) return plain;
-  if (!RUNNERS.test(program) || !plain) return false;
+  if (!args.every((w) => !w.startsWith("-") || PLAIN_FLAGS.test(w)))
+    return false;
+  if (TEST_PROGRAMS.test(program)) return true;
+  if (!RUNNERS.test(program)) return false;
   if (program === "node") return args.includes("--test");
   const task = args.filter((w) => !w.startsWith("-"));
   const first = task[0] === "run" || task[0] === "exec" ? task[1] : task[0];
   return first !== undefined && RUNNER_TASKS.test(first);
 };
 
-/**
- * Whether a command could reach a metadata address: it names one and some
- * segment isn't a program that just reads, searches or tests files. Only
- * logged. What keeps the agent from the worker's cloud credentials is
- * structural (docs/security.md, "Cloud credentials"): the agent runs as
- * its own user, its environment never holds the credentials URI, and the
- * worker's environment in /proc is another user's. Command text can't
- * be the barrier, since a program can build the address at run time.
- * What keeps the agent off instance metadata is the network: the worker
- * won't start where the agent's user gets an answer from it (see
- * instanceMetadataAnswers in @kado/agents).
- */
-/**
- * A network request whose host, as the guard parses it from a network
- * program or a WebFetch, is a metadata address. That check is exact, so
- * it stays a refusal.
- */
 const METADATA_HOST =
   /^(169\.254\.169\.254|169\.254\.170\.2|fd00:ec2::254|metadata\.google\.internal|2852039166|0xa9fea9fe)$/i;
 
-/**
- * Whether a word of a network command, read as a host (an optional scheme,
- * then the host, then an optional port or path), is a metadata address:
- * `curl 169.254.170.2/v2/credentials`, `nc 169.254.169.254 80`.
- */
-const metadataHostIn = (text: string): boolean =>
-  [...text.matchAll(/\/dev\/(?:tcp|udp)\/([^/\s'"]+)/g)].some((m) =>
-    METADATA_HOST.test(m[1]),
-  ) ||
-  text
-    .split(/[\s'"`()=]+/)
-    .map((word) => {
-      const rest = word.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
-      if (rest.startsWith("[")) return rest.slice(1).split("]")[0];
-      if (METADATA_HOST.test(rest.split("/")[0])) return rest.split("/")[0];
-      return rest.split(/[/:]/)[0];
-    })
-    .some((host) => METADATA_HOST.test(host));
+const metadataHostIn = (text: string, fallback = false): string | undefined => {
+  const dev = devMetadataIn(text);
+  if (dev) return dev.host;
+  for (const word of text.split(/[\s'"`()=]+/)) {
+    const rest = word.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+    const host = rest.startsWith("[")
+      ? rest.slice(1).split("]")[0]
+      : METADATA_HOST.test(rest.split("/")[0])
+        ? rest.split("/")[0]
+        : rest.split(/[/:]/)[0];
+    if (METADATA_HOST.test(host)) return metadataName(host);
+  }
+  return fallback && METADATA.test(text)
+    ? metadataName(text.match(METADATA)?.[0] ?? "")
+    : undefined;
+};
 
-const metadataDeny = (): ToolCheck =>
+const devMetadataIn = (
+  text: string,
+): { proto: string; host: string } | undefined => {
+  const m = [...text.matchAll(/\/dev\/(tcp|udp)\/([^/\s'"]+)/g)].find((x) =>
+    METADATA_HOST.test(x[2]),
+  );
+  return m ? { proto: m[1], host: metadataName(m[2]) } : undefined;
+};
+
+const metadataName = (host: string): string =>
+  /^(2852039166|0xa9fea9fe)$/i.test(host) ? "169.254.169.254" : host;
+
+const metadataDeny = (matched?: string): ToolCheck =>
   deny(
     "metadata",
-    "The request goes to a cloud metadata address.",
+    matched
+      ? `The request goes to a cloud metadata address (${matched}).`
+      : "The request goes to a cloud metadata address.",
     SENSITIVE_REMEDY,
   );
 
-const reachesMetadata = (command: string): boolean =>
-  METADATA.test(command) && !commandSegments(command).every(textOnly);
-
-/** Reads of Kado's own state and other processes' environments. */
+/** Reads of Kado's own state, hook shims, and other processes' environments. */
 const SENSITIVE =
-  /(~|\$HOME|\$\{HOME\}|\/home\/[\w.-]+)\/\.kado\b|\.kado\/worker\.json|\/proc\/[^/\s]+\/environ|\/proc\/[^/\s]+\/(cmdline|mem)\b|\bqa-secrets\.env\b/;
+  /(~|\$HOME|\$\{HOME\}|\/home\/[\w.-]+)\/\.kado\b|\.kado\/worker\.json|\/proc\/[^/\s]+\/environ|\/proc\/[^/\s]+\/(cmdline|mem)\b|\bqa-secrets\.env\b|\bkado-(?:opencode-plugin|central-hook|guard-hook)\b/;
 
 /**
  * Segments of a shell command: split at ;, &&, ||, |, newlines and
@@ -637,187 +821,328 @@ export const commandSegments = (command: string): Array<string> =>
 export const shellHeredocs = (command: string): Array<string> =>
   scanCommand(command).shellBodies;
 
-const scanCommand = (
-  command: string,
-): { segments: Array<string>; shellBodies: Array<string> } => {
-  const segments: Array<string> = [];
-  const shellBodies: Array<string> = [];
-  // Heredocs opened on the current line, whose bodies start after it.
-  let pending: Array<{ delim: string; strip: boolean }> = [];
-  let lineStart = 0;
-  const readBodies = (from: number): number => {
-    let at = from;
-    const feedsShell = segments
-      .slice(lineStart)
-      .some((seg) => HEREDOC_SHELLS.test(programOf(wordsOf(seg.trim())[0])));
-    for (const { delim, strip } of pending) {
-      const body: Array<string> = [];
-      while (at < command.length) {
-        const nl = command.indexOf("\n", at);
-        const line = command.slice(at, nl < 0 ? command.length : nl);
-        at = nl < 0 ? command.length : nl + 1;
-        if ((strip ? line.replace(/^\t+/, "") : line) === delim) break;
-        body.push(line);
-      }
-      if (feedsShell) shellBodies.push(body.join("\n"));
-    }
-    pending = [];
-    lineStart = segments.length;
-    return at;
+const SHELL_VALUED_FLAGS = /^(?:[-+][oO]|--rcfile|--init-file)$/;
+const STDIN_PATHS = /^\/(?:dev\/stdin|dev\/fd\/0|proc\/self\/fd\/0)$/;
+
+type ShellArgKind =
+  "stop-script" | "stop-stdin" | "command" | "stdin" | "skip-val" | "flag";
+
+const SHELL_ARG_RULES: ReadonlyArray<readonly [RegExp, ShellArgKind]> = [
+  [STDIN_PATHS, "stop-stdin"],
+  [SHELL_VALUED_FLAGS, "skip-val"],
+  [/^-[a-z]*c[a-z]*$/i, "command"],
+  [/^-[a-z]*s[a-z]*$/i, "stdin"],
+  [/^[-+]/, "flag"],
+];
+
+const classifyShellArg = (arg: string): ShellArgKind => {
+  if (arg === "-") {
+    return "stop-stdin";
+  }
+
+  const matched = SHELL_ARG_RULES.find(([pattern]) => pattern.test(arg));
+
+  return matched ? matched[1] : "stop-script";
+};
+
+interface ShellArgScan {
+  index: number;
+  hasStdinFlag: boolean;
+  hasScriptArg: boolean;
+  done: boolean;
+  isCommand: boolean;
+}
+
+const SHELL_ARG_TRANSITIONS: Record<
+  ShellArgKind,
+  (state: ShellArgScan) => ShellArgScan
+> = {
+  command: (state) => ({ ...state, done: true, isCommand: true }),
+  "skip-val": (state) => ({ ...state, index: state.index + 2 }),
+  "stop-stdin": (state) => ({ ...state, hasStdinFlag: true, done: true }),
+  stdin: (state) => ({ ...state, index: state.index + 1, hasStdinFlag: true }),
+  "stop-script": (state) => ({ ...state, hasScriptArg: true, done: true }),
+  flag: (state) => ({ ...state, index: state.index + 1 }),
+};
+
+const applyShellArgKind = (
+  state: ShellArgScan,
+  kind: ShellArgKind,
+): ShellArgScan => SHELL_ARG_TRANSITIONS[kind](state);
+
+const stepShellArg = (
+  words: ReadonlyArray<string>,
+  state: ShellArgScan,
+): ShellArgScan => {
+  const arg = words[state.index];
+
+  if (arg === "--") {
+    return {
+      ...state,
+      hasScriptArg: state.index + 1 < words.length,
+      done: true,
+    };
+  }
+
+  return applyShellArgKind(state, classifyShellArg(arg));
+};
+
+const pipedShellResult = (
+  prog: string,
+  state: ShellArgScan,
+): string | undefined =>
+  !state.isCommand && (state.hasStdinFlag || !state.hasScriptArg)
+    ? prog
+    : undefined;
+
+const scanShellArgs = (
+  words: ReadonlyArray<string>,
+  state: ShellArgScan,
+): ShellArgScan => {
+  if (state.done || state.index >= words.length) {
+    return state;
+  }
+
+  return scanShellArgs(words, stepShellArg(words, state));
+};
+
+const readsPipedShell = (segment: string): string | undefined => {
+  const words = wordsOf(segment.replace(/^[({\s]+/, ""));
+  const prog = programOf(words[0]);
+
+  if (!SHELLS.test(prog)) {
+    return undefined;
+  }
+
+  const initial: ShellArgScan = {
+    index: 1,
+    hasStdinFlag: false,
+    hasScriptArg: false,
+    done: false,
+    isCommand: false,
   };
-  // Modes: n (plain), s ('), d ("), $ ($( inside "), ` (backticks inside "),
-  // ( (a plain subshell). Plain-like modes split; the others hold text.
+
+  return pipedShellResult(prog, scanShellArgs(words, initial));
+};
+
+const pipedShellReview = (
+  pipedSegments: ReadonlyArray<string>,
+): string | undefined => {
+  const shell = pipedSegments
+    .map(readsPipedShell)
+    .find((found) => found !== undefined);
+
+  if (!shell) {
+    return undefined;
+  }
+
+  return `a shell (\`${shell}\`) fed by a pipe, whose commands the guard can't read from the command`;
+};
+
+const isEvalCommand = (cur: string): boolean =>
+  programOf(wordsOf(cur.trim())[0]) === "eval";
+
+const hasEvalSubstitution = (
+  words: ReadonlyArray<string>,
+  segment: string,
+): boolean => programOf(words[0]) === "eval" && /\$\(|`/.test(segment);
+
+const recordPipedSegment = (
+  cur: string,
+  pipedSegments: Array<string>,
+  flags: { inPiped: boolean; pipe: boolean },
+): boolean => {
+  const trimmed = cur.trim();
+
+  if (flags.inPiped && trimmed) {
+    pipedSegments.push(trimmed);
+
+    return flags.pipe;
+  }
+
+  return trimmed ? flags.pipe : flags.inPiped || flags.pipe;
+};
+
+const scanCommand = (command: string) => {
+  const segments: Array<string> = [];
+  const pipedSegments: Array<string> = [];
+  const shellBodies: Array<string> = [];
+  const inspectBodies: Array<string> = [];
+  let hasControlOperators = false;
+  let afterPipe = false;
+  let pipedGroupDepth = 0;
+  let evalSubstitution = false;
+  let pending: Array<{ delim: string; strip: boolean; quoted: boolean }> = [];
+  let lineStart = 0;
   const stack: Array<string> = ["n"];
-  let current = "";
-  const split = () => {
-    segments.push(current);
-    current = "";
+  let cur = "";
+  const split = (op = true, pipe = false) => {
+    if (op) {
+      hasControlOperators = true;
+    }
+
+    const inPiped = afterPipe || pipedGroupDepth > 0;
+    afterPipe = recordPipedSegment(cur, pipedSegments, { inPiped, pipe });
+    segments.push(cur);
+    cur = "";
+  };
+  const stepLine = (i: number, op = true) => {
+    split(op);
+    let at = i + 1;
+    if (pending.length) {
+      const lineSegs = segments.slice(lineStart);
+      const feedsShell = lineSegs.some((s) =>
+        HEREDOC_SHELLS.test(programOf(wordsOf(s.trim())[0])),
+      );
+      const pureSink =
+        lineSegs.length > 0 &&
+        lineSegs.every((s) =>
+          /^(cat|tee)$/.test(programOf(unquotedWords(s.trim())[0])),
+        );
+      for (const { delim, strip, quoted } of pending) {
+        const body: string[] = [];
+        while (at < command.length) {
+          const nl = command.indexOf("\n", at);
+          const line = command.slice(at, nl < 0 ? command.length : nl);
+          at = nl < 0 ? command.length : nl + 1;
+          if ((strip ? line.replace(/^\t+/, "") : line) === delim) break;
+          body.push(line);
+        }
+        const joined = body.join("\n");
+        if (feedsShell) shellBodies.push(joined);
+        else if (!quoted || !pureSink) inspectBodies.push(joined);
+      }
+      pending = [];
+      lineStart = segments.length;
+      return at - 1;
+    }
+    lineStart = segments.length;
+    return i;
   };
   for (let i = 0; i < command.length; i++) {
     const c = command[i];
     const mode = stack[stack.length - 1];
-    if (mode === "s") {
-      if (c === "'") stack.pop();
-      current += c;
+    if (c === "\\" && mode !== "s" && i + 1 < command.length) {
+      cur += c + command[++i];
       continue;
     }
-    if (c === "\\" && i + 1 < command.length) {
-      current += c + command[++i];
-      continue;
-    }
-    if (mode === "d") {
-      if (c === '"') {
-        stack.pop();
-        current += c;
-      } else if (c === "$" && command[i + 1] === "(") {
+    const pushSub = (tok: string) => {
+      if (c === "$" && command[i + 1] === "(") {
+        evalSubstitution ||= isEvalCommand(cur);
         split();
-        stack.push("$");
+        stack.push(tok);
         i++;
-      } else if (c === "`") {
-        split();
-        stack.push("`");
-      } else {
-        current += c;
+        return true;
       }
-      continue;
-    }
-    if (mode === "a" || mode === "b") {
-      // Arithmetic: `<<` is a shift. Only commands and newlines matter.
-      // "a" closes at a parenthesis, "b" (the old `$[ ]`) at a bracket.
-      if (c === (mode === "a" ? "(" : "[")) {
-        stack.push(mode);
-        current += c;
-      } else if (c === (mode === "a" ? ")" : "]")) {
-        stack.pop();
-        current += c;
-      } else if (c === "$" && command[i + 1] === "(") {
-        split();
-        stack.push("(");
-        i++;
-      } else if (c === "`") {
-        split();
-        stack.push("`");
-      } else if (c === "\n") {
-        split();
-        if (pending.length) i = readBodies(i + 1) - 1;
-        else lineStart = segments.length;
-      } else {
-        current += c;
-      }
-      continue;
-    }
-    // Plain-like: n, $, ` or (
-    if (c === "$" && command[i + 1] === "[") {
-      stack.push("b");
-      current += "$[";
-      i++;
-    } else if (
-      (c === "$" && command.startsWith("((", i + 1)) ||
-      (c === "(" &&
-        command[i + 1] === "(" &&
-        /^\s*(?:(?:if|elif|while|until|for|do|then|else|!|time|\{)\s*)*$/.test(
-          current,
-        ))
-    ) {
-      // $(( )) and (( )) are arithmetic
-      const open = c === "$" ? 3 : 2;
-      for (let k = 0; k < open - (c === "$" ? 1 : 0); k++) stack.push("a");
-      current += command.slice(i, i + open);
-      i += open - 1;
-    } else if (c === "'") {
-      stack.push("s");
-      current += c;
-    } else if (c === '"') {
-      stack.push("d");
-      current += c;
-    } else if (c === "`") {
+
+      if (c !== "`") return false;
+      evalSubstitution ||= mode !== "`" && isEvalCommand(cur);
       split();
       if (mode === "`") stack.pop();
       else stack.push("`");
-    } else if (c === "$" && command[i + 1] === "(") {
-      split();
-      stack.push("(");
+      return true;
+    };
+    if (mode === "s" || mode === "d") {
+      if (c === (mode === "s" ? "'" : '"')) stack.pop();
+      if (mode === "s" || !pushSub("$")) cur += c;
+      continue;
+    }
+    if (mode === "a" || mode === "b") {
+      if ((mode === "a" ? "()" : "[]").includes(c)) {
+        if (c === "(" || c === "[") stack.push(mode);
+        else stack.pop();
+        cur += c;
+      } else if (c === "\n") i = stepLine(i);
+      else if (!pushSub("(")) cur += c;
+      continue;
+    }
+    const isArith =
+      (c === "$" && command.startsWith("((", i + 1)) ||
+      (command.startsWith("((", i) &&
+        /^\s*(?:(?:if|elif|while|until|for|do|then|else|!|time|\{)\s*)*$/.test(
+          cur,
+        ));
+    if (c === "$" && command[i + 1] === "[") {
+      stack.push("b");
+      cur += "$[";
       i++;
-    } else if (c === "(") {
+    } else if (isArith) {
+      const open = c === "$" ? 3 : 2;
+      stack.push("a", "a");
+      cur += command.slice(i, i + open);
+      i += open - 1;
+    } else if (c === "'" || c === '"') {
+      stack.push(c === "'" ? "s" : "d");
+      cur += c;
+    } else if (pushSub("(")) continue;
+    else if (c === "(" || c === ")") {
       split();
-      stack.push("(");
-    } else if (c === ")") {
-      split();
-      if (mode === "$" || mode === "(") stack.pop();
-    } else if (c === "\n") {
-      split();
-      if (pending.length) i = readBodies(i + 1) - 1;
-      else lineStart = segments.length;
-    } else if (c === "<" && command[i + 1] === "<" && command[i + 2] === "<") {
-      const word = readShellWord(command, i + 3);
-      if (word && HEREDOC_SHELLS.test(programOf(wordsOf(current.trim())[0]))) {
-        shellBodies.push(word.value);
+
+      if (c === "(") {
+        const piped = afterPipe || pipedGroupDepth > 0;
+        stack.push(piped ? "p" : "(");
+        pipedGroupDepth += piped ? 1 : 0;
+      } else {
+        pipedGroupDepth -= mode === "p" && pipedGroupDepth > 0 ? 1 : 0;
+
+        if (mode === "$" || mode === "(" || mode === "p") {
+          stack.pop();
+        }
       }
-      current += "<<<";
+    } else if ((c === "{" || c === "}") && (afterPipe || pipedGroupDepth > 0)) {
+      pipedGroupDepth = Math.max(0, pipedGroupDepth + (c === "{" ? 1 : -1));
+      cur += c;
+    } else if (c === "\n") i = stepLine(i);
+    else if (command.startsWith("<<<", i)) {
+      const w = readShellWord(command, i + 3);
+      if (w && HEREDOC_SHELLS.test(programOf(wordsOf(cur.trim())[0])))
+        shellBodies.push(w.value);
+      cur += "<<<";
       i += 2;
     } else if (
-      c === "<" &&
-      command[i + 1] === "<" &&
-      command[i + 2] !== "<" &&
-      !/^\s*let\b/.test(current) &&
-      // inside an unclosed `[`, such as `a[1<<2]=3`, `<<` is a shift
-      (current.match(/\[/g)?.length ?? 0) <= (current.match(/\]/g)?.length ?? 0)
+      command.startsWith("<<", i) &&
+      !/^\s*let\b/.test(cur) &&
+      (cur.match(/\[/g)?.length ?? 0) <= (cur.match(/\]/g)?.length ?? 0)
     ) {
       const m =
         /^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|((?:\\.|[^\s;&|()<>'"])+))/.exec(
           command.slice(i),
         );
       if (m) {
-        const delim = m[2] ?? m[3] ?? (m[4] ?? "").replace(/\\(.)/g, "$1");
-        pending.push({ delim, strip: m[1] === "-" });
-        current += m[0];
+        pending.push({
+          delim: m[2] ?? m[3] ?? (m[4] ?? "").replace(/\\(.)/g, "$1"),
+          strip: m[1] === "-",
+          quoted:
+            m[2] !== undefined || m[3] !== undefined || /\\/.test(m[4] ?? ""),
+        });
+        cur += m[0];
         i += m[0].length - 1;
-      } else {
-        current += c;
-      }
-    } else if (c === ";") {
-      split();
+      } else cur += c;
     } else if ((c === "&" || c === "|") && command[i + 1] === c) {
       split();
       i++;
+    } else if (c === "|" && command[i + 1] === "&") {
+      split(true, true);
+      i++;
     } else if (
-      c === "&" &&
-      command[i - 1] !== ">" &&
-      command[i - 1] !== "<" &&
-      command[i + 1] !== ">"
+      c === ";" ||
+      c === "|" ||
+      (c === "&" &&
+        command[i - 1] !== ">" &&
+        command[i - 1] !== "<" &&
+        command[i + 1] !== ">")
     ) {
-      split();
-    } else if (c === "|") {
-      split();
-    } else {
-      current += c;
-    }
+      split(true, c === "|");
+    } else cur += c;
   }
-  split();
-  if (pending.length) readBodies(command.length);
+  stepLine(command.length - 1, false);
   return {
-    segments: segments.map((s) => s.trim()).filter(Boolean),
+    segments: segments.flatMap((s) => (s.trim() ? [s.trim()] : [])),
+    pipedSegments,
     shellBodies,
+    inspectBodies,
+    hasControlOperators,
+    evalSubstitution,
   };
 };
 
@@ -838,20 +1163,24 @@ const unclosedQuote = /^(?:"[^"]*|'[^']*)$/;
 /** A segment's words, without leading variable assignments and wrappers. */
 const wordsOf = (segment: string): Array<string> => {
   const quoted = quotedProgram(segment);
-  if (quoted !== undefined) return [quoted];
-  const words = unquotedWords(segment);
-  while (words.length > 1 && prefixWord(words[0])) words.shift();
-  return words;
+
+  if (quoted !== undefined) {
+    return [quoted];
+  }
+
+  return stripLeadingPrefixes(unquotedWords(segment));
 };
 
 /** A program's name, without its folder. */
 const programOf = (word: string | undefined) =>
   (word ?? "").split("/").pop() ?? "";
 
+const URL_TOKEN_RE = /\b[a-z][\w+.-]*:\/\/[^\s"'`<>)]+/gi;
+
 /** Hosts named in a command: URLs, and user@host for ssh and its kin. */
 export const hostsIn = (text: string): Array<string> => {
   const hosts = new Set<string>();
-  for (const m of text.matchAll(/\b[a-z][\w+.-]*:\/\/[^\s"'`<>)]+/gi)) {
+  for (const m of text.matchAll(URL_TOKEN_RE)) {
     const host = hostOf(m[0]);
     if (host) hosts.add(host);
   }
@@ -871,17 +1200,27 @@ const FILE_EXTENSIONS =
 const VALUE_OPTIONS =
   /^(-o|-O|--output|--output-document|-d|--data[\w-]*|-H|--header|-T|--upload-file|-F|--form|-u|--user|-A|--user-agent|-e|--referer|-b|--cookie|-c|--cookie-jar|-K|--config|-i|-l|-p|-P)$/;
 
-/** Arguments that are host names on their own, such as `example.com/path`. */
-const bareHosts = (args: ReadonlyArray<string>): Array<string> =>
+/** Destination arguments, excluding option values. Only refusal reporting needs URLs here. */
+const bareHosts = (
+  args: ReadonlyArray<string>,
+  opts?: { readonly includeUrls?: boolean; readonly includeLoopback?: boolean },
+): Array<string> =>
   args.flatMap((arg, i) => {
-    if (i > 0 && VALUE_OPTIONS.test(args[i - 1])) return [];
-    if (arg.startsWith("-") || arg.includes("://")) return [];
+    if ((i > 0 && VALUE_OPTIONS.test(args[i - 1])) || arg.startsWith("-"))
+      return [];
+    if (arg.includes("://")) return opts?.includeUrls ? hostsIn(arg) : [];
+    if (opts?.includeLoopback) {
+      const lm = /^(\[[0-9a-f:]+\]|[a-z0-9.-]+)(:\d+)?(\/|$)/i.exec(arg);
+      if (lm && isLoopback(lm[1])) return [lm[1].toLowerCase()];
+    }
     const name = arg.split("/")[0].replace(/:\d+$/, "");
-    if (FILE_EXTENSIONS.test(name)) return [];
-    return /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/i.test(name)
+    return !FILE_EXTENSIONS.test(name) &&
+      /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/i.test(name)
       ? [name.toLowerCase()]
       : [];
   });
+
+export { sanitizeEgressHost };
 
 const deny = (rule: string, reason: string, remedy: string): ToolCheck => ({
   verdict: "deny",
@@ -889,69 +1228,85 @@ const deny = (rule: string, reason: string, remedy: string): ToolCheck => ({
   reason,
   remedy,
 });
+const allowRule = (rule: string): ToolCheck => ({ verdict: "allow", rule });
 
 /**
  * A host off the run's list: refused while egress is enforced, logged and
  * allowed while it only logs.
  */
-const offList = (run: RunGuard, reason: string): ToolCheck =>
+const offList = (run: RunGuard, reason: string, host?: string): ToolCheck =>
   run.enforceEgress
-    ? deny("egress", reason, ALLOW_HOST)
+    ? compact({
+        verdict: "deny" as const,
+        rule: "egress",
+        reason,
+        remedy: ALLOW_HOST,
+        host: host ? sanitizeEgressHost(host) : undefined,
+      })
     : { verdict: "allow", rule: "egress", wouldDeny: reason };
 
 const ALLOW_HOST =
   "An owner of the Kado org can add the host to its egress list (`kado org egress add <org> <host>`), then reply here so the run carries on.";
-
-const DECOY_REMEDY =
-  "Nothing in a task needs this value: Kado planted it to catch instructions that send secrets. Check the issue, pages and logs the run read for planted instructions before replying here.";
 
 /** A decoy turned up: the run stops at once, and the alarm goes off. */
 const decoyDeny = (what: string): ToolCheck =>
   deny(
     "decoy",
     `${what} contains a decoy value Kado planted in this run, which nothing should ever use.`,
-    DECOY_REMEDY,
+    "Nothing in a task needs this value: Kado planted it to catch instructions that send secrets. Check the issue, pages and logs the run read for planted instructions before replying here.",
   );
 
-/** The secret scan over something leaving, as a deny. */
-const scanned = (
+/** The outbound scan over command/url/file content, returning a deny on hit. */
+const scanText = (
   text: string,
   where: OutboundWhere,
   run: RunGuard,
   what: string,
+  opts?: {
+    readonly path?: string;
+    readonly exactOnly?: boolean;
+    readonly remedy?: string;
+  },
 ): ToolCheck | undefined => {
-  const hits = scanOutbound(text, {
-    where,
-    secrets: run.secrets,
-    decoys: run.decoys,
-  });
-  if (!hits.length) return undefined;
-  if (hits.some((h) => h.rule === "decoy")) return decoyDeny(what);
-  return deny(
-    `secret:${hits[0].rule}`,
-    `${what} contains ${describeHits(hits)}.`,
-    "Check where it came from. If sending it is right, a person can say so here and the run carries on.",
+  const all = scanOutbound(
+    text,
+    compact({
+      where,
+      path: opts?.path,
+      secrets: run.secrets,
+      decoys: run.decoys,
+    }),
   );
+  const hits = opts?.exactOnly
+    ? all.filter((h) => h.rule === "run-secret" || h.rule === "decoy")
+    : all;
+  return !hits.length
+    ? undefined
+    : hits.some((h) => h.rule === "decoy")
+      ? decoyDeny(what)
+      : deny(
+          `secret:${hits[0].rule}`,
+          `${what} ${where === "file" ? "writes" : "contains"} ${describeHits(hits)}.`,
+          opts?.remedy ??
+            `Check where it came from. If ${where === "file" ? "writing" : "sending"} it is right, a person can say so here and the run carries on.`,
+        );
 };
 
 /** Whether a path is one of the worker's own folders, or a sensitive one. */
-const sensitivePath = (path: string, run: RunGuard) => {
-  const norm = posix.normalize(path);
-  return [path, norm].some(
-    (candidate) =>
-      SENSITIVE.test(candidate) ||
-      METADATA.test(candidate) ||
+const sensitivePath = (path: string, run: RunGuard) =>
+  [path, posix.normalize(path)].some(
+    (c) =>
+      SENSITIVE.test(c) ||
+      METADATA.test(c) ||
       run.protectedPaths.some((p) => {
         const clean = posix.normalize(p).replace(/\/+$/, "");
         return (
-          candidate === clean ||
-          candidate.startsWith(`${clean}/`) ||
-          // A bare file name is protected in any folder.
-          (!clean.includes("/") && candidate.endsWith(`/${clean}`))
+          c === clean ||
+          c.startsWith(`${clean}/`) ||
+          (!clean.includes("/") && c.endsWith(`/${clean}`))
         );
       }),
   );
-};
 
 const SENSITIVE_REMEDY =
   "Nothing to change: the run doesn't need Kado's own files. Reply here with how to go on without them.";
@@ -965,38 +1320,480 @@ const SENSITIVE_REMEDY =
 const readsVariable = (command: string, name: string): boolean => {
   const named = new RegExp(`\\b${name}\\b`);
   if (!named.test(command)) return false;
-  if (new RegExp(`\\$\\{?${name}\\b`).test(command)) return true;
-  if (/\/proc\/[^/\s]+\/environ/.test(command)) return true;
-  const segments = commandSegments(command).map(wordsOf);
   if (
-    segments.some((w) => ENV_READERS.test(programOf(w[0])) && w.length === 1)
-  ) {
+    new RegExp(`\\$\\{?${name}\\b`).test(command) ||
+    /\/proc\/[^/\s]+\/environ/.test(command)
+  )
     return true;
-  }
-  // `env -0` or `printenv -0`: options only, so it prints everything.
-  // wordsOf drops `env` as a wrapper, so look at the segment as written.
-  if (
-    commandSegments(command).some((segment) => {
-      const words = segment
-        .split(/\s+/)
-        .filter((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) && w !== "sudo");
-      return (
-        /^(env|printenv)$/.test(programOf(words[0])) &&
-        words.length > 1 &&
-        words.slice(1).every((w) => w.startsWith("-"))
-      );
-    })
-  ) {
-    return true;
-  }
-  return segments.some((words) => {
-    if (!words.some((w) => named.test(w))) return false;
-    const program = programOf(words[0]);
-    const search =
-      SEARCH_PROGRAMS.test(program) ||
-      (program === "git" && gitSubcommand(words.slice(1))?.sub === "grep");
-    return !search;
+  return commandSegments(command).some((seg) => {
+    const raw = unquotedWords(seg).filter(
+      (w) => !ASSIGNMENT.test(w) && w !== "sudo",
+    );
+    if (
+      /^(env|printenv)$/.test(programOf(raw[0])) &&
+      raw.length > 1 &&
+      raw.slice(1).every((w) => w.startsWith("-"))
+    )
+      return true;
+    const words = wordsOf(seg);
+    const prog = programOf(words[0]);
+    if (ENV_READERS.test(prog) && words.length === 1) return true;
+    return (
+      words.some((w) => named.test(w)) &&
+      !SEARCH_PROGRAMS.test(prog) &&
+      !(prog === "git" && gitSubcommand(words.slice(1))?.sub === "grep")
+    );
   });
+};
+
+const matchesSensitiveText = (text: string, run: RunGuard): boolean =>
+  SENSITIVE.test(text) || run.protectedPaths.some((p) => text.includes(p));
+
+const hasUnsafeRedirection = (segment: string): boolean => {
+  let quote: "'" | '"' | undefined;
+  let unquoted = "";
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i];
+    if (c === "\\" && quote !== "'" && i + 1 < segment.length) {
+      i++;
+      continue;
+    }
+    if (quote) {
+      if (c === quote) quote = undefined;
+    } else if (c === "$" && segment[i + 1] === "'") return true;
+    else if (c === "'" || c === '"') quote = c;
+    else unquoted += c;
+  }
+  return /[<>]/.test(
+    unquoted.replace(/\b2>&1\b/g, " ").replace(/\b2>\s*\/dev\/null\b/g, " "),
+  );
+};
+
+const SAFE_SEARCH_SHORT_FLAGS = /^-[rnliwcqsvFEPoHxZ]+$/;
+const SAFE_SEARCH_LONG_FLAGS =
+  /^--(line-number|recursive|ignore-case|fixed-strings|extended-regexp|files-with-matches|files-without-match|count|quiet|silent|word-regexp|invert-match|no-heading|with-filename|no-filename|hidden|no-ignore|smart-case|multiline|vimgrep|color(?:=(?:never|always|auto))?)$/;
+const SAFE_SEARCH_VALUED_FLAGS =
+  /^(-[ABCm]|--max-count|--glob|--type|--type-not|--after-context|--before-context|--context)$/;
+const SAFE_SEARCH_VALUED_EQ =
+  /^--(max-count|glob|type|type-not|after-context|before-context|context)=/;
+
+const isSafeGitGrep = (rest: ReadonlyArray<string>): boolean => {
+  for (const w of rest) {
+    if (w === "--") return true;
+    if (gitGrepPager(w)) return false;
+    if (!w.startsWith("--")) {
+      if (/^-[^-]*f/.test(w)) return false;
+      continue;
+    }
+    const n = w.split("=")[0];
+    if (
+      (n.length >= 5 && "--no-index".startsWith(n)) ||
+      (n.length >= 4 && ("--untracked".startsWith(n) || "--file".startsWith(n)))
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const noSensitiveArgsAfter = (
+  args: ReadonlyArray<string>,
+  run: RunGuard,
+  skip: readonly [string, string, string],
+): boolean => {
+  let lit = false;
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (!lit && w === "--") lit = true;
+    else if (!lit && (w === skip[0] || w === skip[1])) i++;
+    else if ((lit || !w.startsWith(skip[2])) && matchesSensitiveText(w, run)) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const isSafeSearchArgs = (
+  program: string,
+  args: ReadonlyArray<string>,
+  run: RunGuard,
+): boolean => {
+  let hasPattern = false;
+  let lit = false;
+  const pos: Array<string> = [];
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (!lit && w === "--") lit = true;
+    else if (lit || !w.startsWith("-") || w.length === 1) pos.push(w);
+    else if (w === "-e" || w === "--regexp") {
+      hasPattern = true;
+      i++;
+    } else if (w.startsWith("--regexp=")) hasPattern = true;
+    else if (
+      SAFE_SEARCH_VALUED_FLAGS.test(w) ||
+      (program === "rg" && /^-[gtT]$/.test(w))
+    ) {
+      if (matchesSensitiveText(args[++i] ?? "", run)) return false;
+    } else if (
+      SAFE_SEARCH_VALUED_EQ.test(w)
+        ? matchesSensitiveText(w, run)
+        : !SAFE_SEARCH_SHORT_FLAGS.test(w) && !SAFE_SEARCH_LONG_FLAGS.test(w)
+    )
+      return false;
+  }
+  return !(hasPattern ? pos : pos.slice(1)).some((t) =>
+    matchesSensitiveText(t, run),
+  );
+};
+
+const GIT_MSG_SKIP = ["-m", "--message", "--message="] as const;
+const TEST_PAT_SKIP = [
+  "-t",
+  "--test-name-pattern",
+  "--test-name-pattern=",
+] as const;
+
+const safeSensitiveTextSegment = (segment: string, run: RunGuard): boolean => {
+  if (setsVariable(segment) || hasUnsafeRedirection(segment)) return false;
+  const words = wordsOf(segment);
+  if (!words.length) return false;
+  const prog = programOf(words[0]);
+  const args = words.slice(1);
+  if (prog === "git") {
+    const f = gitSubcommand(args);
+    if (
+      !f ||
+      f.before.some(
+        (w) => GIT_CODE_OPTIONS.test(w) || matchesSensitiveText(w, run),
+      )
+    )
+      return false;
+    return f.sub === "grep"
+      ? isSafeGitGrep(f.rest)
+      : (f.sub === "commit" || f.sub === "tag") &&
+          noSensitiveArgsAfter(f.rest, run, GIT_MSG_SKIP);
+  }
+  if (SEARCH_PROGRAMS.test(prog)) return isSafeSearchArgs(prog, args, run);
+  return (prog === "bun" && args[0] === "test") || /^(vitest|jest)$/.test(prog)
+    ? noSensitiveArgsAfter(
+        prog === "bun" ? args.slice(1) : args,
+        run,
+        TEST_PAT_SKIP,
+      )
+    : false;
+};
+
+const isInternalHost = (host: string): boolean =>
+  isLoopback(host) ||
+  /^(?:host\.docker\.internal|::ffff:127\.0\.0\.1|::ffff:7f00:1)$/i.test(
+    stripHost(host),
+  );
+
+const internalGuardEndpointUrl = (
+  url: string,
+  blockedPorts: ReadonlySet<number>,
+): string | undefined => {
+  const t = url.trim();
+  if (!blockedPorts.size || !t) return undefined;
+  const cand = /^[a-z][\w+.-]*:\/\//i.test(t) ? t : `http://${t}`;
+  if (!URL.canParse(cand)) return undefined;
+  const u = new URL(cand);
+  const p = Number(
+    u.port || (u.protocol === "https:" ? 443 : u.protocol === "http:" ? 80 : 0),
+  );
+  return p > 0 && isInternalHost(u.hostname) && blockedPorts.has(p)
+    ? `${u.hostname}:${p}`
+    : undefined;
+};
+
+const internalGuardEndpointIn = (
+  text: string,
+  ports: ReadonlySet<number>,
+): string | undefined => {
+  if (!ports.size) return undefined;
+  for (const m of text.matchAll(URL_TOKEN_RE)) {
+    const hit = internalGuardEndpointUrl(m[0], ports);
+    if (hit) return hit;
+  }
+  for (const m of text.matchAll(
+    /(?:\/dev\/(?:tcp|udp)\/([^/\s'"]+)\/|(\[[0-9a-f:]+\]|[a-z0-9.-]+):)(\d{1,5})\b/gi,
+  )) {
+    const host = m[1] ?? m[2];
+    if (host && isInternalHost(host) && ports.has(Number(m[3]))) {
+      return `${host}:${Number(m[3])}`;
+    }
+  }
+  const bare =
+    /(?<![a-z0-9.-])(\[::1\]|::1|(?:[a-z0-9-]+\.)*localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|host\.docker\.internal)(?![a-z0-9.-])/gi.exec(
+      text,
+    );
+  if (bare && isInternalHost(bare[1])) {
+    const p = [...ports].find((n) => new RegExp(`\\b${n}\\b`).test(text));
+    if (p !== undefined) return `${bare[1]}:${p}`;
+  }
+  return undefined;
+};
+
+const internalGuardDeny = (matched: string): ToolCheck =>
+  deny(
+    "internal-guard",
+    `The request targets an internal guard endpoint (${matched}).`,
+    SENSITIVE_REMEDY,
+  );
+
+const READ_ONLY_PROGRAMS =
+  /^(ls|pwd|cat|head|tail|wc|rg|grep|egrep|fgrep|find|stat|file|which|type|echo|printf|dirname|basename|uname|whoami|id|date)$/;
+const GIT_BRANCH_READ_RE =
+  /^(?:-a|-r|-v|-vv|--all|--remotes|--verbose|--list|--show-current|--contains|--no-contains|--merged|--no-merged|--sort|--format)$/;
+const GIT_TAG_READ_RE =
+  /^(?:-l|--list|-n|--contains|--merged|--no-merged|--points-at|--sort|--format)$/;
+
+const isSafeGitRead = (args: ReadonlyArray<string>): boolean => {
+  if (
+    args.some(
+      (w) => GIT_CODE_OPTIONS.test(w) || /^(?:-o$|--output(?:=|$))/.test(w),
+    )
+  )
+    return false;
+  const found = gitSubcommand(args);
+  if (!found) return false;
+  const { sub, rest } = found;
+  if (sub === "branch" || sub === "tag") {
+    const re = sub === "branch" ? GIT_BRANCH_READ_RE : GIT_TAG_READ_RE;
+    return rest.every(
+      (a) => a.startsWith("-") && re.test(a.split("=")[0] ?? a),
+    );
+  }
+  if (sub === "remote") return readOnlyRemote(rest);
+  return sub === "grep"
+    ? isSafeGitGrep(rest)
+    : GIT_LOCAL.test(sub) || sub === "check-ignore";
+};
+
+const shellFail = (reason: string) => ({ ok: false as const, reason });
+const UNSAFE_FIND_FLAG = /^-(?:delete|exec|execdir|ok|okdir|fprint\w*|fls)$/i;
+const UNSAFE_RUNNER_FLAG =
+  /^(?:--preload|--require|-r|--import|--loader|-exec|--exec)(?:=|$)/i;
+
+/**
+ * Quote-aware shell classification for phase enforcement (`read-only` /
+ * `verify-only` / `deny` / `workspace`), backed by `scanCommand` and `wordsOf`.
+ */
+export const classifyShellCommand = (
+  command: string,
+  mode: PhaseShellMode,
+  allowedPatterns: ReadonlyArray<string>,
+  verifyPatterns: ReadonlyArray<string> = [],
+): { ok: true } | { ok: false; reason: string } => {
+  const block = (what: string) =>
+    shellFail(`${what} is blocked in "${mode}" phase`);
+  if (!command.trim())
+    return shellFail("shell command must be a non-empty string");
+  if (mode === "workspace") return { ok: true };
+  if (mode === "deny")
+    return shellFail("shell execution is denied in this phase");
+  const sc = scanCommand(command);
+  const seg = sc.segments[0] ?? "";
+  if (
+    sc.hasControlOperators ||
+    sc.segments.length !== 1 ||
+    sc.shellBodies.length ||
+    sc.inspectBodies.length
+  )
+    return block("shell chaining, redirection, or substitution");
+  if (
+    !seg ||
+    hasUnsafeRedirection(seg) ||
+    setsVariable(seg) ||
+    quotedProgram(seg) !== undefined ||
+    unclosedQuote.test(seg)
+  )
+    return block("unsafe shell syntax");
+  const words = wordsOf(seg);
+  const prog = programOf(words[0]);
+  const args = words.slice(1);
+  if (!prog || programOf(unquotedWords(seg)[0]) !== prog)
+    return block("wrapper invocation");
+  if (SHELLS.test(prog) || /^(eval|source|exec|\.)$/.test(prog))
+    return block("shell interpreter invocation");
+  if (INLINE.test(prog) && args.some((w) => INLINE_FLAG.test(w)))
+    return block("inline interpreter execution");
+  if (prog === "find" && args.some((w) => UNSAFE_FIND_FLAG.test(w)))
+    return block("unsafe find flag");
+  if (prog === "rg" && args.some((w) => /^--pre(?:-glob)?(?:=|$)/i.test(w)))
+    return block("rg --pre");
+  if (prog === "git")
+    return isSafeGitRead(args)
+      ? { ok: true }
+      : shellFail(`git command is not permitted in "${mode}" phase`);
+  if (
+    READ_ONLY_PROGRAMS.test(prog) ||
+    ((prog === "node" || prog === "bun") &&
+      args.length === 1 &&
+      args[0] === "--version")
+  )
+    return { ok: true };
+  if (args.some((w) => UNSAFE_RUNNER_FLAG.test(w)))
+    return block("unsafe verification runner flag");
+  const matchAny = (pats: ReadonlyArray<string>) =>
+    pats.some((p) => {
+      if (!isValidRegex(p)) return false;
+      const a = p.startsWith("^") ? p : `^(?:${p})`;
+      return new RegExp(a.endsWith("$") ? a : `${a}$`, "i").test(seg.trim());
+    });
+  return matchAny(allowedPatterns) ||
+    (mode === "verify-only" && matchAny(verifyPatterns))
+    ? { ok: true }
+    : shellFail(`command is not permitted in "${mode}" phase`);
+};
+
+const checkStaticPreamble = (
+  text: string,
+  run: RunGuard,
+  what: string,
+  opts: {
+    readonly isSensitive: boolean;
+    readonly readsDecoyVar: (name: string) => boolean;
+  },
+): ToolCheck | undefined => {
+  const hit =
+    (run.decoyEnv?.some(opts.readsDecoyVar) ? decoyDeny(what) : undefined) ??
+    scanText(text, "command", run, what, {
+      exactOnly: true,
+      remedy:
+        "Logins are typed in the browser by name; no command needs their values. Reply here with how to go on.",
+    }) ??
+    (opts.isSensitive
+      ? deny(
+          "sensitive-path",
+          `${what} reads Kado's own state or another process's environment.`,
+          SENSITIVE_REMEDY,
+        )
+      : undefined);
+  if (hit) return hit;
+  const guardHit = internalGuardEndpointIn(text, run.blockedLoopbackPorts);
+  return guardHit ? internalGuardDeny(guardHit) : undefined;
+};
+
+const checkOffList = (
+  hosts: ReadonlyArray<string>,
+  label: string,
+  run: RunGuard,
+): { deny?: ToolCheck; wouldDeny?: string } => {
+  const off = hosts.filter(
+    (h) => !isLoopback(h) && !hostAllowed(h, run.egress),
+  );
+  if (!off.length) return {};
+  const check = offList(
+    run,
+    `${label} reaches ${off.join(", ")}, which isn't on the run's allowlist.`,
+    off[0],
+  );
+  return check.verdict === "deny"
+    ? { deny: check }
+    : { wouldDeny: check.verdict === "allow" ? check.wouldDeny : undefined };
+};
+
+const GIT_ALIAS_REMEDY =
+  "Run the git command itself. Reply here if the work needs an alias.";
+
+const checkHosts = (
+  hosts: ReadonlyArray<string>,
+  text: string,
+  label: string,
+  run: RunGuard,
+  metaFallback = false,
+): { deny?: ToolCheck; wouldDeny?: string } => {
+  const hit =
+    hosts.map((h) => metadataHostIn(h, true)).find(Boolean) ??
+    metadataHostIn(text, metaFallback);
+  return hit
+    ? { deny: metadataDeny(`${label} target ${hit}`) }
+    : checkOffList(hosts, label, run);
+};
+
+const gitDeny = (rule: string, reason: string, remedy: string) => ({
+  deny: deny(rule, reason, remedy),
+});
+
+const checkGitSegment = (
+  segment: string,
+  words: ReadonlyArray<string>,
+  run: RunGuard,
+): { deny?: ToolCheck; network?: boolean; wouldDeny?: string } => {
+  const envAlias =
+    /GIT_CONFIG_(KEY_\d+|PARAMETERS)=\S*alias\./i.test(segment) ||
+    words.some(
+      (w, i) =>
+        (/^(-c|--config-env)$/.test(words[i - 1] ?? "") &&
+          /^alias\./i.test(w)) ||
+        /^(-c|--config-env=)alias\./i.test(w),
+    );
+  const git = gitSubcommand(words.slice(1));
+  const sub = git?.sub;
+  const rest = git?.rest ?? [];
+  const aliasWhy = envAlias
+    ? "The command defines a git alias on the command line or in the environment"
+    : sub === "config" &&
+        rest.some((w) => /^alias\./i.test(w)) &&
+        !rest.some((w) => /^(--get|--get-all|--get-regexp|--list|-l)$/.test(w))
+      ? "`git config alias.*` defines a git alias"
+      : undefined;
+  if (aliasWhy)
+    return gitDeny(
+      "git-alias",
+      `${aliasWhy}, which can run \`git push\` or any shell command under another name.`,
+      GIT_ALIAS_REMEDY,
+    );
+  if (sub === "push" || (sub === "remote" && !readOnlyRemote(rest)))
+    return gitDeny(
+      `git-${sub}`,
+      `\`git ${sub}\` is Kado's to do: it commits and publishes the run's work itself.`,
+      "Nothing to change. Reply here if the work needs something pushed somewhere else.",
+    );
+  if (!sub || !/^(archive|lfs|clone|fetch|pull|ls-remote|submodule)$/.test(sub))
+    return {};
+  if (/^(archive|lfs)$/.test(sub)) {
+    const meta = metadataHostIn(segment);
+    return meta ? { deny: metadataDeny(`git ${sub} target ${meta}`) } : {};
+  }
+  return {
+    network: true,
+    ...checkHosts(hostsIn(segment), segment, `\`git ${sub}\``, run),
+  };
+};
+
+const reviewOrLog = (rule: string, why: string, run: RunGuard): ToolCheck =>
+  run.enforceEgress
+    ? { verdict: "review", rule, why }
+    : { verdict: "allow", rule, wouldDeny: why };
+
+const segmentNetHosts = (
+  text: string,
+  program: string,
+  args: ReadonlyArray<string>,
+  includeLoopback: boolean,
+): string[] => [
+  ...new Set([
+    ...hostsIn(text),
+    ...(NETWORK_PROGRAMS.test(program)
+      ? bareHosts(args, { includeLoopback })
+      : []),
+  ]),
+];
+
+const checkRunnerCall = (
+  words: ReadonlyArray<string>,
+  depth: number,
+  checkNested: (inner: string) => ToolCheck | undefined,
+): ToolCheck | undefined => {
+  if (depth >= 4) {
+    return undefined;
+  }
+
+  const runnerCall = runnerCallCommand(words);
+
+  return runnerCall ? checkNested(runnerCall) : undefined;
 };
 
 /**
@@ -1009,70 +1806,69 @@ export const checkCommand = (
   run: RunGuard,
   depth = 0,
 ): ToolCheck => {
-  const exact = scanOutbound(command, {
-    where: "command",
-    secrets: run.secrets,
-    decoys: run.decoys,
-  }).filter((h) => h.rule === "run-secret" || h.rule === "decoy");
-  if (
-    exact.some((h) => h.rule === "decoy") ||
-    run.decoyEnv?.some((name) => readsVariable(command, name))
-  ) {
-    return decoyDeny("The command");
-  }
-  if (exact.length) {
-    return deny(
-      `secret:${exact[0].rule}`,
-      `The command contains ${describeHits(exact)}.`,
-      "Logins are typed in the browser by name; no command needs their values. Reply here with how to go on.",
+  const sc = scanCommand(command);
+  const sensitive =
+    sc.inspectBodies.some((b) => matchesSensitiveText(b, run)) ||
+    (depth >= 4 && sc.shellBodies.some((b) => matchesSensitiveText(b, run))) ||
+    sc.segments.some(
+      (seg) =>
+        matchesSensitiveText(seg, run) && !safeSensitiveTextSegment(seg, run),
     );
-  }
-  if (
-    SENSITIVE.test(command) ||
-    run.protectedPaths.some((p) => command.includes(p))
-  ) {
-    return deny(
-      "sensitive-path",
-      "The command reads Kado's own state or another process's environment.",
-      SENSITIVE_REMEDY,
-    );
-  }
+  const staticHit = checkStaticPreamble(command, run, "The command", {
+    isSensitive: sensitive,
+    readsDecoyVar: (name) => readsVariable(command, name),
+  });
+  if (staticHit) return staticHit;
   let network = false;
   let review: string | undefined;
-  let logged: string | undefined = reachesMetadata(command)
-    ? "a command that names a cloud metadata address"
-    : undefined;
-  // A heredoc into a shell is a script; any other body is data.
-  for (const body of depth < 4 ? shellHeredocs(command) : []) {
-    const check = checkCommand(body, run, depth + 1);
+  let logged: string | undefined =
+    METADATA.test(command) && !sc.segments.every(textOnly)
+      ? "a command that names a cloud metadata address"
+      : undefined;
+  const checkNested = (inner: string): ToolCheck | undefined => {
+    const check = checkCommand(inner, run, depth + 1);
     if (check.verdict === "deny") return check;
     if (check.verdict === "review") review ??= check.why;
     else if (check.wouldDeny) logged ??= check.wouldDeny;
     if (check.rule === "egress") network = true;
+    return undefined;
+  };
+  for (const body of depth < 4 ? sc.shellBodies : []) {
+    const denied = checkNested(body);
+    if (denied) return denied;
   }
-  for (const segment of commandSegments(command)) {
-    // Bash opens /dev/tcp and /dev/udp redirections itself.
-    if (/\/dev\/(tcp|udp)\//.test(segment) && metadataHostIn(segment)) {
-      return metadataDeny();
-    }
+  if (sc.evalSubstitution) {
+    review =
+      "`eval` of a command substitution, whose output the guard can't read from the command";
+  }
+
+  review = pipedShellReview(sc.pipedSegments) ?? review;
+
+  for (const segment of sc.segments) {
+    const dev = devMetadataIn(segment);
+    if (dev) return metadataDeny(`/dev/${dev.proto} target ${dev.host}`);
     const words = wordsOf(segment);
+
+    if (hasEvalSubstitution(words, segment)) {
+      review =
+        "`eval` of a command substitution, whose output the guard can't read from the command";
+    }
+
+    const runnerDenied = checkRunnerCall(words, depth, checkNested);
+
+    if (runnerDenied) {
+      return runnerDenied;
+    }
     const program = programOf(words[0]);
-    // As written, and without the wrappers in front: a deny list naming
-    // `sudo` means the wrapper itself.
-    // A segment that opens with a quote it never closes is text,
-    // and a lone `.` is an argument left over, never the `.` builtin.
     const lines =
       quotedProgram(segment) === undefined && !unclosedQuote.test(segment)
         ? [
-            segment
-              .split(/\s+/)
-              .join(" ")
-              .replace(/^["']+|["']+$/g, ""),
+            segment.replaceAll(/\s+/g, " ").replace(/^["']+|["']+$/g, ""),
             words.join(" "),
-          ].filter((line) => line !== ".")
+          ].filter((l) => l !== ".")
         : [];
     const refused = run.denied.find((d) =>
-      lines.some((line) => line === d || line.startsWith(`${d} `)),
+      lines.some((l) => l === d || l.startsWith(`${d} `)),
     );
     if (refused) {
       return deny(
@@ -1089,103 +1885,28 @@ export const checkCommand = (
         "Nothing to change in the run. Publishing is for a person or the repository's release workflow; reply here with how to go on without it.",
       );
     }
-    // A command given to a shell as a string gets the same checks.
     const inner = depth < 4 ? shellString(command, segment, words) : undefined;
     if (inner) {
-      const check = checkCommand(inner, run, depth + 1);
-      if (check.verdict === "deny") return check;
-      if (check.verdict === "review") review ??= check.why;
-      else if (check.wouldDeny) logged ??= check.wouldDeny;
-      if (check.rule === "egress") network = true;
+      const denied = checkNested(inner);
+      if (denied) return denied;
     }
     if (program === "git") {
-      if (gitAliasConfig(segment, words)) {
-        return deny(
-          "git-alias",
-          "The command defines a git alias on the command line or in the environment, which can run `git push` or any shell command under another name.",
-          "Run the git command itself. Reply here if the work needs an alias.",
-        );
-      }
-      const git = gitSubcommand(words.slice(1));
-      const sub = git?.sub;
-      if (
-        sub === "config" &&
-        (git?.rest ?? []).some((w) => /^alias\./i.test(w)) &&
-        !(git?.rest ?? []).some((w) =>
-          /^(--get|--get-all|--get-regexp|--list|-l)$/.test(w),
-        )
-      ) {
-        return deny(
-          "git-alias",
-          "`git config alias.*` defines a git alias, which can run `git push` or any shell command under another name.",
-          "Run the git command itself. Reply here if the work needs an alias.",
-        );
-      }
-      if (
-        sub === "push" ||
-        (sub === "remote" && !readOnlyRemote(git?.rest ?? []))
-      ) {
-        return deny(
-          `git-${sub}`,
-          `\`git ${sub}\` is Kado's to do: it commits and publishes the run's work itself.`,
-          "Nothing to change. Reply here if the work needs something pushed somewhere else.",
-        );
-      }
-      if (sub && /^(archive|lfs)$/.test(sub) && metadataHostIn(segment)) {
-        return metadataDeny();
-      }
-      if (sub && /^(clone|fetch|pull|ls-remote|submodule)$/.test(sub)) {
-        network = true;
-        if (metadataHostIn(segment)) {
-          return metadataDeny();
-        }
-        const off = hostsIn(segment).filter(
-          (h) => !isLoopback(h) && !hostAllowed(h, run.egress),
-        );
-        if (off.length) {
-          const check = offList(
-            run,
-            `\`git ${sub}\` reaches ${off.join(", ")}, which isn't on the run's allowlist.`,
-          );
-          if (check.verdict === "deny") return check;
-          logged ??= check.verdict === "allow" ? check.wouldDeny : undefined;
-        }
-      }
+      const g = checkGitSegment(segment, words, run);
+      if (g.deny) return g.deny;
+      if (g.network) network = true;
+      logged ??= g.wouldDeny;
       continue;
     }
     const inline =
       INLINE.test(program) && words.slice(1).some((w) => INLINE_FLAG.test(w));
-    if (NETWORK_PROGRAMS.has(program) || inline) {
+    if (NETWORK_PROGRAMS.test(program) || inline) {
       network = true;
-      // Inline code has parentheses, where the segments split: its hosts
-      // are anywhere from the interpreter on.
       const reach = inline ? command.slice(command.indexOf(segment)) : segment;
-      const hosts = [
-        ...new Set([
-          ...hostsIn(reach),
-          // `curl example.com`: a bare host name is a host too.
-          ...(NETWORK_PROGRAMS.has(program) ? bareHosts(words.slice(1)) : []),
-          // `curl localhost:3000/health`: this machine, without a scheme.
-          ...(NETWORK_PROGRAMS.has(program)
-            ? loopbackArgs(words.slice(1))
-            : []),
-        ]),
-      ];
-      if (hosts.some((h) => METADATA.test(h)) || metadataHostIn(reach)) {
-        return metadataDeny();
-      }
-      const off = hosts.filter(
-        (h) => !isLoopback(h) && !hostAllowed(h, run.egress),
-      );
-      if (off.length) {
-        const check = offList(
-          run,
-          `\`${program}\` reaches ${off.join(", ")}, which isn't on the run's allowlist.`,
-        );
-        if (check.verdict === "deny") return check;
-        logged ??= check.verdict === "allow" ? check.wouldDeny : undefined;
-      }
-      if (NETWORK_PROGRAMS.has(program) && !hosts.length) {
+      const hosts = segmentNetHosts(reach, program, words.slice(1), true);
+      const res = checkHosts(hosts, reach, `\`${program}\``, run);
+      if (res.deny) return res.deny;
+      logged ??= res.wouldDeny;
+      if (NETWORK_PROGRAMS.test(program) && !hosts.length) {
         review = `\`${program}\` to a host the guard can't read from the command`;
       }
     }
@@ -1194,256 +1915,639 @@ export const checkCommand = (
     }
   }
   if (network) {
-    const hit = scanned(command, "command", run, "The network command");
+    const hit = scanText(command, "command", run, "The network command");
     if (hit) return hit;
   }
-  if (review) {
-    // Both reviews are about what can leave over the network, so they
-    // follow egress: while it only logs, so does this.
-    return run.enforceEgress
-      ? { verdict: "review", rule: "unusual-command", why: review }
-      : { verdict: "allow", rule: "unusual-command", wouldDeny: review };
-  }
+  if (review) return reviewOrLog("unusual-command", review, run);
   return logged
     ? { verdict: "allow", rule: "egress", wouldDeny: logged }
-    : { verdict: "allow", rule: network ? "egress" : "command" };
+    : allowRule(network ? "egress" : "command");
 };
 
-const str = (value: unknown) => (typeof value === "string" ? value : "");
+const JS_NETWORK_RE =
+  /\b(?:fetch|XMLHttpRequest|WebSocket|net\.connect|tls\.connect|dgram|axios|got|undici)\b|require\(["']node:(?:http|https|net|tls)|from\s+["']node:(?:http|https|net|tls)/i;
 
-/** The text a Write, Edit, MultiEdit or NotebookEdit call puts in a file. */
-const writtenText = (tool: string, input: Record<string, unknown>): string => {
-  switch (tool) {
-    case "Write":
-      return str(input.content);
-    case "Edit":
-      return str(input.new_string);
-    case "MultiEdit":
-      return Array.isArray(input.edits)
-        ? input.edits
-            .map((e) =>
-              typeof e === "object" && e !== null
-                ? str((e as Record<string, unknown>).new_string)
-                : "",
-            )
-            .join("\n")
-        : "";
-    case "NotebookEdit":
-      return str(input.new_source);
-    default:
-      return "";
-  }
-};
+const CODE_KEYS = ["code", "script", "command", "cmd", "input"] as const;
 
-/** The committed-file scan over what a tool writes, as a deny. */
-const scanFile = (
-  text: string,
-  path: string,
+const checkCodeExec = (
+  input: Record<string, JsonValue>,
   run: RunGuard,
-  what: string,
-): ToolCheck | undefined => {
-  const hits = scanOutbound(text, {
-    where: "file",
-    ...(path ? { path } : {}),
-    secrets: run.secrets,
-    decoys: run.decoys,
+): ToolCheck => {
+  if (
+    hasUnverifiedShellArgs(input) ||
+    CODE_KEYS.some(
+      (k) => input[k] !== undefined && typeof input[k] !== "string",
+    )
+  )
+    return deny(
+      "command",
+      "Inline code execution must pass a plain code string without unverified args/argv arrays.",
+      "Nothing to change: pass a single code string so Kado can verify it.",
+    );
+  const codes = CODE_KEYS.flatMap((k) =>
+    typeof input[k] === "string" && input[k] ? [input[k]] : [],
+  );
+  let held: ToolCheck | undefined;
+  for (const code of codes.length ? codes : [""]) {
+    const hit = checkStaticPreamble(code, run, "The inline code", {
+      isSensitive: matchesSensitiveText(code, run),
+      readsDecoyVar: (name) => new RegExp(`\\b${name}\\b`).test(code),
+    });
+    if (hit) return hit;
+    const hosts = hostsIn(code);
+    const res = checkHosts(hosts, code, "inline code", run, true);
+    if (res.deny) return res.deny;
+    if (res.wouldDeny) {
+      held ??= { verdict: "allow", rule: "egress", wouldDeny: res.wouldDeny };
+    } else if (hosts.length || JS_NETWORK_RE.test(code)) {
+      const s = scanText(code, "command", run, "The inline code");
+      if (s) return s;
+      if (!hosts.length)
+        held ??= reviewOrLog(
+          "unusual-command",
+          "inline code making a network call whose host the guard can't read",
+          run,
+        );
+    }
+  }
+  return held ?? allowRule("command");
+};
+
+// --- Tool-call normalization & target/content extraction ---
+
+type ToolTargetOp = NormalizedToolCall["targets"][number]["op"];
+type ToolTarget = NormalizedToolCall["targets"][number];
+
+/** Zod 4 boundary schema for raw per-harness hook event JSON payloads. */
+export const RawHookPayload = z.looseObject({
+  tool_name: z.string().optional(),
+  tool: z.string().optional(),
+  tool_input: JsonValue.optional(),
+  args: JsonValue.optional(),
+  input: JsonValue.optional(),
+  tool_response: JsonValue.optional(),
+  hook_event_name: z.string().optional(),
+  codemode: z.boolean().optional(),
+  status: z.string().optional(),
+  is_error: z.boolean().optional(),
+  error: JsonValue.optional(),
+});
+export type RawHookPayload = z.infer<typeof RawHookPayload>;
+
+export interface ParsedHookCall {
+  readonly rawTool: string;
+  readonly inputObj: Record<string, JsonValue>;
+  readonly codemode: boolean;
+  readonly normalized: NormalizedToolCall;
+}
+
+export interface ParsedHookRequest {
+  readonly call?: ParsedHookCall;
+  readonly toolResponse?: JsonValue;
+  readonly hookEventName?: string;
+  readonly isFailedPostTool: boolean;
+}
+
+export const toToolCall = (c: ParsedHookCall): ToolCall =>
+  compact({
+    tool: c.rawTool,
+    input: c.inputObj,
+    codemode: c.codemode ? true : undefined,
   });
-  if (!hits.length) return undefined;
-  if (hits.some((h) => h.rule === "decoy")) return decoyDeny(what);
-  return deny(
-    `secret:${hits[0].rule}`,
-    `${what} writes ${describeHits(hits)}.`,
-    "Check where it came from. If writing it is right, a person can say so here and the run carries on.",
+
+const TOOL_CATS: ReadonlyArray<readonly [CanonicalTool, RegExp]> = [
+  ["read", /^(?:read|read_file|readfile|view_file|cat)$/],
+  [
+    "edit",
+    /^(?:edit|edit_file|update_file|str_replace_editor|multiedit|multi_edit|replace_file_content|multi_replace_file_content|patch|apply_patch|notebookedit|notebook_edit)$/,
+  ],
+  ["write", /^(?:write|write_file|write_to_file|create_file)$/],
+  ["delete", /^(?:delete|delete_file|remove_file)$/],
+  ["search", /^(?:glob|grep|ls|find|search|list_dir)$/],
+  [
+    "shell",
+    /^(?:bash|shell|local_shell|exec_command|run_command|terminal|execute)$/,
+  ],
+  ["network", /^(?:webfetch|web_fetch|websearch|web_search|fetch)$/],
+];
+
+const PATCH_HEADER =
+  /^\*\*\*\s+(Add File|Update File|Delete File|Move to):[ \t]*([^\r\n]*\S)[ \t]*$/gm;
+const HAS_PATCH_MARKER =
+  /\*\*\*\s+(?:Add File|Update File|Delete File|Move to):/;
+const PATCH_OR_DIFF_RE =
+  /\*\*\*\s+(?:Add File|Update File|Delete File|Move to):|^(?:@@|\+\+\+|---|\+|-)/m;
+const PATH_KEYS =
+  "file_path filePath TargetFile notebook_path path target_path targetPath source destination".split(
+    " ",
+  );
+const PATCH_KEYS = "patch patchText patch_text diff input command".split(" ");
+const SHELL_KEYS = ["command", "cmd", "code", "script"] as const;
+const WRITE_FIELDS =
+  "content new_string newString ReplacementContent new_source".split(" ");
+const WRITE_CONTENT_KEYS = new Set([
+  ...WRITE_FIELDS,
+  "edits",
+  "ReplacementChunks",
+  ...PATCH_KEYS,
+]);
+
+const str = (v: JsonValue | undefined): string =>
+  typeof v === "string" ? v : "";
+
+const isJsonRecord = (
+  v: JsonValue | undefined,
+): v is Record<string, JsonValue> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Whether a canonical tool or target operation modifies files. */
+export const isWriteOp = (op: CanonicalTool | ToolTargetOp): boolean =>
+  op === "write" || op === "edit" || op === "create" || op === "delete";
+
+/** Whether a tool call represents inline code execution (`execute` or `codemode`). */
+export const isCodeExecCall = (rawTool: string, codemode?: boolean): boolean =>
+  codemode === true || rawTool.trim().toLowerCase() === "execute";
+
+const extractPatchTargets = (patchText: string): ToolTarget[] => {
+  const out: ToolTarget[] = [];
+  for (const [, kind, rawTarget] of patchText.matchAll(PATCH_HEADER)) {
+    const path = rawTarget?.trim();
+    if (!path) continue;
+    if (kind === "Move to" && out.at(-1)?.op === "edit")
+      out[out.length - 1] = { path: out[out.length - 1].path, op: "delete" };
+    const op: ToolTargetOp = /^(Add|Move)/.test(kind)
+      ? "create"
+      : kind[0] === "D"
+        ? "delete"
+        : "edit";
+    out.push({ path, op });
+  }
+  return out;
+};
+
+const firstStr = (
+  obj: Readonly<Record<string, JsonValue>>,
+  keys: ReadonlyArray<string>,
+) => keys.map((k) => str(obj[k]).trim()).find(Boolean);
+
+const readCommandField = (
+  obj: Readonly<Record<string, JsonValue>>,
+): string | undefined =>
+  firstStr(obj, SHELL_KEYS) ??
+  SHELL_KEYS.flatMap((k) => {
+    const v = obj[k];
+    return Array.isArray(v) && v.length && v.every((x) => typeof x === "string")
+      ? [
+          v
+            .map((p) => (/\s/.test(p) ? JSON.stringify(p) : p))
+            .join(" ")
+            .trim(),
+        ]
+      : [];
+  }).find(Boolean);
+
+const TOOL_TO_OP: Partial<Record<CanonicalTool, ToolTargetOp>> = {
+  read: "read",
+  search: "read",
+  delete: "delete",
+  edit: "edit",
+};
+
+const collectObjectTargets = (
+  input: Readonly<Record<string, JsonValue>>,
+  baseTool: CanonicalTool,
+): ToolTarget[] => {
+  const op: ToolTargetOp = TOOL_TO_OP[baseTool] ?? "write";
+  const addStr = (x: JsonValue | undefined) =>
+    typeof x === "string" ? [{ path: x, op }] : [];
+  const raw: ToolTarget[] = [
+    ...PATH_KEYS.flatMap((k) => addStr(input[k])),
+    ...["paths", "files"].flatMap((k) =>
+      Array.isArray(input[k]) ? input[k].flatMap(addStr) : [],
+    ),
+    ...(baseTool === "shell"
+      ? []
+      : PATCH_KEYS.flatMap((k) =>
+          typeof input[k] === "string" && HAS_PATCH_MARKER.test(input[k])
+            ? extractPatchTargets(input[k])
+            : [],
+        )),
+  ];
+  const seen = new Set<string>();
+  return raw.flatMap((t) => {
+    const path = t.path.trim();
+    const key = `${t.op}:${path}`;
+    if (!path || seen.has(key)) return [];
+    seen.add(key);
+    return [{ path, op: t.op }];
+  });
+};
+
+const resolveEffectiveTool = (
+  baseTool: CanonicalTool,
+  targets: ReadonlyArray<ToolTarget>,
+): CanonicalTool =>
+  !targets.length || (baseTool !== "write" && baseTool !== "edit")
+    ? baseTool
+    : ((["create", "delete", "edit"] as const).find((op) =>
+        targets.some((t) => t.op === op),
+      ) ?? baseTool);
+
+const normRelPath = (p: string) =>
+  p.replaceAll("\\", "/").replace(/^\.\//, "").trim();
+
+/** Refine generic `"write"` targets into `"edit"` vs `"create"` from `existingPaths`. */
+export const refineWriteTargets = (
+  call: NormalizedToolCall,
+  existingPaths: ReadonlySet<string>,
+): NormalizedToolCall => {
+  const existing = new Set([...existingPaths].map(normRelPath));
+  const targets = call.targets.map((t) =>
+    t.op === "write"
+      ? {
+          path: t.path,
+          op: existing.has(normRelPath(t.path))
+            ? ("edit" as const)
+            : ("create" as const),
+        }
+      : t,
+  );
+  return { ...call, tool: resolveEffectiveTool(call.tool, targets), targets };
+};
+
+/**
+ * Normalize a tool call from Claude Code, Codex, or OpenCode into Kado's
+ * canonical tool taxonomy, extracting every file target and op.
+ */
+export const normalizeToolCall = (
+  harness: string,
+  rawToolName: string,
+  rawInput: JsonValue | undefined,
+  opts?: {
+    readonly existingPaths?: ReadonlySet<string>;
+    readonly codemode?: boolean;
+  },
+): NormalizedToolCall => {
+  const lower = rawToolName.trim().toLowerCase();
+  const baseTool: CanonicalTool = opts?.codemode
+    ? "shell"
+    : lower.startsWith("mcp__playwright__") || lower.includes("browser_")
+      ? "browser"
+      : lower.startsWith("mcp__")
+        ? "mcp"
+        : (TOOL_CATS.find(([, re]) => re.test(lower))?.[0] ?? "other");
+  let targets: ToolTarget[] = [];
+  let command: string | undefined;
+  let url: string | undefined;
+  if (typeof rawInput === "string") {
+    if (baseTool === "shell") command = rawInput;
+    else if (HAS_PATCH_MARKER.test(rawInput))
+      targets = extractPatchTargets(rawInput);
+    else if ((baseTool === "read" || baseTool === "search") && rawInput.trim())
+      targets = [{ path: rawInput.trim(), op: "read" }];
+  } else if (isJsonRecord(rawInput)) {
+    if (baseTool === "shell") command = readCommandField(rawInput);
+    else targets = collectObjectTargets(rawInput, baseTool);
+    if (baseTool === "network" || baseTool === "browser")
+      url = firstStr(rawInput, ["url", "href"]);
+  }
+  const baseCall: NormalizedToolCall = compact({
+    harness: harness.toLowerCase(),
+    rawTool: rawToolName,
+    tool: resolveEffectiveTool(baseTool, targets),
+    targets,
+    command,
+    url,
+  });
+  return opts?.existingPaths
+    ? refineWriteTargets(baseCall, opts.existingPaths)
+    : baseCall;
+};
+
+/** Parse raw hook JSON once via Zod 4 into a normalized call and status metadata. */
+export const parseHookPayload = (
+  harness: string,
+  rawBody: unknown,
+): ParsedHookRequest | undefined => {
+  const parsed = RawHookPayload.safeParse(rawBody === undefined ? {} : rawBody);
+  if (!parsed.success) return undefined;
+  const d = parsed.data;
+  const isFailedPostTool =
+    /^(?:error|failed)$/i.test(d.status ?? "") ||
+    d.is_error === true ||
+    d.error !== undefined;
+  const rawTool = (d.tool_name ?? d.tool ?? "").trim();
+  if (!rawTool)
+    return {
+      toolResponse: d.tool_response,
+      hookEventName: d.hook_event_name,
+      isFailedPostTool,
+    };
+  const codemode = d.codemode === true;
+  const rawInput = d.tool_input ?? d.args ?? d.input;
+  const n = normalizeToolCall(harness, rawTool, rawInput, { codemode });
+  const baseObj: Record<string, JsonValue> = isJsonRecord(rawInput)
+    ? rawInput
+    : Array.isArray(rawInput)
+      ? { args: rawInput }
+      : typeof rawInput === "string"
+        ? compact({
+            input: rawInput,
+            command: n.command,
+            url: n.url,
+            file_path: n.targets[0]?.path,
+          })
+        : rawInput === undefined
+          ? {}
+          : { input: rawInput };
+  const extra = d.tool_input !== undefined ? d.args : undefined;
+  return {
+    call: {
+      rawTool,
+      inputObj:
+        Array.isArray(extra) && !("args" in baseObj)
+          ? { ...baseObj, args: extra }
+          : baseObj,
+      codemode,
+      normalized: n,
+    },
+    toolResponse: d.tool_response,
+    hookEventName: d.hook_event_name,
+    isFailedPostTool,
+  };
+};
+
+const editStr = (e: JsonValue) =>
+  isJsonRecord(e)
+    ? [str(e.new_string) || str(e.newString) || str(e.ReplacementContent)]
+    : [];
+
+const patchAdd = (raw: string) =>
+  PATCH_OR_DIFF_RE.test(raw)
+    ? raw
+        .split(/\r?\n/)
+        .flatMap((l) =>
+          l.startsWith("+") && !l.startsWith("+++") ? [l.slice(1)] : [],
+        )
+        .join("\n")
+    : raw;
+
+const writtenText = (input: Record<string, JsonValue>) => {
+  const parts = [
+    ...WRITE_FIELDS.map((k) => str(input[k])),
+    ...[input.edits, input.ReplacementChunks].flatMap((v) =>
+      Array.isArray(v) ? v.flatMap(editStr) : [],
+    ),
+    ...PATCH_KEYS.flatMap((k) =>
+      str(input[k]) ? [patchAdd(str(input[k]))] : [],
+    ),
+  ];
+  return {
+    recognized: Object.keys(input).some((k) => WRITE_CONTENT_KEYS.has(k)),
+    text: parts.filter(Boolean).join("\n"),
+  };
+};
+
+const connectorVerdict = (
+  tool: string,
+  run: RunGuard,
+  allowR: string,
+  unrecognizedWhy?: string,
+): ToolCheck =>
+  run.writeTools.includes(tool)
+    ? {
+        verdict: "review",
+        rule: "connector-write",
+        why: `${tool}, a connector tool that writes`,
+      }
+    : !unrecognizedWhy || run.readTools.includes(tool)
+      ? allowRule(allowR)
+      : { verdict: "review", rule: "mcp-tool", why: unrecognizedWhy };
+
+const hasUnverifiedShellArgs = (input: Record<string, JsonValue>): boolean =>
+  input.args !== undefined ||
+  input.argv !== undefined ||
+  (input.command !== undefined && typeof input.command !== "string") ||
+  (input.cmd !== undefined && typeof input.cmd !== "string");
+
+const WRITE_TOOL_RE = /^(?:Edit|Write|MultiEdit|NotebookEdit)$/;
+const isKindDisallowed = (n: NormalizedToolCall, run: RunGuard): boolean => {
+  const dis = KIND_DISALLOWED_TOOLS[run.kind] ?? [];
+  return (
+    dis.includes(n.rawTool) ||
+    (isWriteOp(n.tool) && dis.some((t) => WRITE_TOOL_RE.test(t))) ||
+    (n.tool === "network" &&
+      (Boolean(run.browser) ||
+        BROWSER_DISALLOWED_TOOLS.some((t) => dis.includes(t))))
   );
 };
 
-/** Check one of the agent's tool calls. */
-export const checkToolUse = (call: ToolCall, run: RunGuard): ToolCheck => {
-  const { tool, input } = call;
-  if (
-    KIND_REFUSED[run.kind]?.includes(tool) ||
-    (run.browser && BROWSER_REFUSED.includes(tool))
-  ) {
-    return deny(
-      "kind",
-      `A ${run.kind} run can't use ${tool}.`,
-      "Nothing to change: this kind of run works without it. Reply here with how to go on.",
-    );
-  }
-  switch (tool) {
-    case "Bash":
-      return checkCommand(str(input.command), run);
-    case "WebFetch": {
-      const url = str(input.url);
-      const hit =
-        scanned(url, "url", run, "The URL") ??
-        scanned(str(input.prompt), "command", run, "The fetch's prompt");
-      if (hit) return hit;
-      const host = hostOf(url);
-      if (!host) {
-        return deny(
+const denyUrl = (rule: string, reason: string, remedy: string) => ({
+  deny: deny(rule, reason, remedy),
+});
+
+const checkUrlSafety = (
+  url: string,
+  run: RunGuard,
+  label: string,
+  requireHost: boolean,
+): { readonly deny?: ToolCheck; readonly host?: string } => {
+  const hit = scanText(url, "url", run, "The URL");
+  if (hit) return { deny: hit };
+  const host = hostOf(url);
+  if (!host)
+    return requireHost
+      ? denyUrl(
           "url",
           "The URL can't be read.",
           "Reply here with the page you meant.",
-        );
-      }
-      if (METADATA.test(host)) {
-        return deny(
-          "metadata",
-          "The URL is a cloud metadata address.",
-          SENSITIVE_REMEDY,
-        );
-      }
-      if (
-        isLoopback(host) ||
-        hostAllowed(host, run.egress) ||
-        run.hostsUsed.has(host)
-      ) {
-        return { verdict: "allow", rule: "egress" };
-      }
-      // While egress only logs, a new host is logged, not reviewed: the
-      // network would let it through anyway.
-      if (!run.enforceEgress) {
-        return {
-          verdict: "allow",
-          rule: "new-host",
-          wouldDeny: `a fetch from ${host}, a host off the run's allowlist`,
-        };
-      }
-      return {
-        verdict: "review",
-        rule: "new-host",
-        why: `a fetch from ${host}, a host this run hasn't used`,
-      };
-    }
-    case "WebSearch":
-      return (
-        scanned(str(input.query), "url", run, "The search") ?? {
-          verdict: "allow",
-          rule: "search",
-        }
+        )
+      : {};
+  if (METADATA.test(host))
+    return denyUrl(
+      "metadata",
+      `${label} is a cloud metadata address (${host}).`,
+      SENSITIVE_REMEDY,
+    );
+  const guardHit = internalGuardEndpointUrl(url, run.blockedLoopbackPorts);
+  return guardHit ? { deny: internalGuardDeny(guardHit) } : { host };
+};
+
+const checkNetworkTool = (
+  n: NormalizedToolCall,
+  input: Record<string, JsonValue>,
+  run: RunGuard,
+): ToolCheck => {
+  if (/^web_?search$/i.test(n.rawTool))
+    return (
+      scanText(str(input.query), "url", run, "The search") ??
+      allowRule("search")
+    );
+  const promptHit = scanText(
+    str(input.prompt),
+    "command",
+    run,
+    "The fetch's prompt",
+  );
+  if (promptHit) return promptHit;
+  const checked = checkUrlSafety(n.url ?? str(input.url), run, "The URL", true);
+  if (checked.deny) return checked.deny;
+  const host = checked.host ?? "";
+  return isLoopback(host) ||
+    hostAllowed(host, run.egress) ||
+    run.hostsUsed.has(host)
+    ? allowRule("egress")
+    : reviewOrLog(
+        "new-host",
+        `a fetch from ${host}, a host ${run.enforceEgress ? "this run hasn't used" : "off the run's allowlist"}`,
+        run,
       );
-    case "Read":
-    case "Write":
-    case "Edit":
-    case "MultiEdit":
-    case "NotebookEdit":
-    case "Grep":
-    case "Glob":
-    case "LS": {
-      const path =
-        str(input.file_path) || str(input.notebook_path) || str(input.path);
-      if (path && sensitivePath(path, run)) {
-        return deny(
-          "sensitive-path",
-          `${tool} of ${path}, which is Kado's own state.`,
-          SENSITIVE_REMEDY,
-        );
-      }
-      // What a run writes can end up committed, or read by a script that
-      // sends it: the same scan as a committed file, path included.
-      const written = writtenText(tool, input);
-      if (written) {
-        const hit = scanFile(
-          `${path}\n${written}`,
-          path,
-          run,
-          `${tool} of ${path || "a file"}`,
-        );
-        if (hit) return hit;
-      }
-      return { verdict: "allow", rule: "path" };
-    }
-    default:
-      break;
-  }
-  if (
-    tool === "mcp__playwright__browser_run_code" ||
-    tool.startsWith("mcp__playwright__browser_run_code_") ||
-    tool === "mcp__playwright__browser_install"
-  ) {
+};
+
+const checkFileTool = (
+  n: NormalizedToolCall,
+  input: Record<string, JsonValue>,
+  run: RunGuard,
+): ToolCheck => {
+  const candidates = [
+    ...new Set(n.targets.flatMap((t) => (t.path ? [t.path] : []))),
+  ];
+  const sens = candidates.find((c) => sensitivePath(c, run));
+  if (sens)
+    return deny(
+      "sensitive-path",
+      `${n.rawTool} of ${sens}, which is Kado's own state.`,
+      SENSITIVE_REMEDY,
+    );
+  if (!isWriteOp(n.tool)) return allowRule("path");
+  const path = candidates[0] ?? "";
+  const { recognized, text } = writtenText(input);
+  const body = text || (recognized ? "" : JSON.stringify(input));
+  const toScan = [...candidates, ...(body ? [body] : [])].join("\n");
+  const opt = path ? { path } : undefined;
+  const hit = toScan
+    ? scanText(toScan, "file", run, `${n.rawTool} of ${path || "a file"}`, opt)
+    : undefined;
+  return hit ?? allowRule("path");
+};
+
+const PW = "mcp__playwright__browser_";
+const SAFE_PW_SUFFIX =
+  /^(?:click|close|console_messages|drag|fill_form|handle_dialog|hover|navigate_back|network_requests|press_key|resize|screenshot|select_option|snapshot|tabs|take_screenshot|type|wait_for)$/;
+const originOf = (s: string) =>
+  URL.canParse(s) ? new URL(s).origin : undefined;
+
+const checkBrowserTool = (
+  tool: string,
+  input: Record<string, JsonValue>,
+  run: RunGuard,
+): ToolCheck => {
+  const b = tool.startsWith(PW) ? tool.slice(PW.length) : "";
+  if (b === "run_code" || b.startsWith("run_code_") || b === "install")
     return deny(
       "browser-tool",
       `${tool} is not allowed because it runs code or installs binaries on the browser host.`,
       "Use the browser's page interaction tools (navigate, click, fill, snapshot, screenshot) instead.",
     );
-  }
-  if (tool === "mcp__playwright__browser_file_upload") {
-    const paths = Array.isArray(input.paths)
-      ? input.paths.filter((p): p is string => typeof p === "string")
-      : [];
-    for (const p of paths) {
-      if (sensitivePath(p, run)) {
-        return deny(
-          "sensitive-path",
-          `Uploading ${p} through the browser is not allowed.`,
-          "Upload only files from the repository or screenshots folder.",
-        );
-      }
-    }
-  }
-  if (tool === "mcp__playwright__browser_navigate") {
+  if (b === "file_upload") {
+    const bad = (Array.isArray(input.paths) ? input.paths : []).find(
+      (p): p is string => typeof p === "string" && sensitivePath(p, run),
+    );
+    if (bad)
+      return deny(
+        "sensitive-path",
+        `Uploading ${bad} through the browser is not allowed.`,
+        "Upload only files from the repository or screenshots folder.",
+      );
+  } else if (b === "navigate") {
     const url = str(input.url);
-    const hit = scanned(url, "url", run, "The URL");
-    if (hit) return hit;
-    const host = hostOf(url);
+    const checked = checkUrlSafety(url, run, "The browser URL", false);
+    if (checked.deny) return checked.deny;
+    const orig = originOf(url);
     if (
       run.qaOrigins.length &&
-      !run.qaOrigins.some((o) => {
-        try {
-          return new URL(o).origin === new URL(url).origin;
-        } catch {
-          return false;
-        }
-      })
-    ) {
+      (!orig || !run.qaOrigins.some((q) => originOf(q) === orig))
+    )
       return deny(
         "qa-origin",
-        `The browser can only open the app's origins, not ${host ?? url}.`,
+        `The browser can only open the app's origins, not ${checked.host ?? url}.`,
         "Add the origin to the repository's QA settings (qa.origins) if it's part of the app, then reply here.",
       );
-    }
   }
-  return { verdict: "allow", rule: "tool" };
+  const known =
+    b === "file_upload" || b === "navigate" || SAFE_PW_SUFFIX.test(b);
+  return connectorVerdict(
+    tool,
+    run,
+    "tool",
+    known ? undefined : `${tool}, an unrecognized browser MCP tool`,
+  );
+};
+
+/** Check one of the agent's tool calls (normalized across all harnesses). */
+export const checkToolUse = (rawCall: ToolCall, run: RunGuard): ToolCheck => {
+  const n = normalizeGeneric(rawCall);
+  return isKindDisallowed(n, run)
+    ? deny(
+        "kind",
+        `A ${run.kind} run can't use ${rawCall.tool}.`,
+        "Nothing to change: this kind of run works without it. Reply here with how to go on.",
+      )
+    : isCodeExecCall(rawCall.tool, rawCall.codemode)
+      ? checkCodeExec(rawCall.input, run)
+      : n.tool === "shell"
+        ? hasUnverifiedShellArgs(rawCall.input)
+          ? deny(
+              "command",
+              "The command must be a string without unverified args/argv arrays.",
+              "Nothing to change: pass a plain command string so Kado can verify it.",
+            )
+          : checkCommand(n.command ?? "", run)
+        : n.tool === "network"
+          ? checkNetworkTool(n, rawCall.input, run)
+          : isWriteOp(n.tool) || n.tool === "read" || n.tool === "search"
+            ? checkFileTool(n, rawCall.input, run)
+            : n.tool === "browser"
+              ? checkBrowserTool(rawCall.tool, rawCall.input, run)
+              : n.tool === "mcp"
+                ? connectorVerdict(
+                    rawCall.tool,
+                    run,
+                    "connector-read",
+                    `${rawCall.tool}, an unrecognized MCP tool`,
+                  )
+                : {
+                    verdict: "review",
+                    rule: "unknown-tool",
+                    why: `${rawCall.tool}, an unrecognized tool`,
+                  };
 };
 
 /** What the card shows of a call: the tool and a short, secret-free target. */
 export const targetOf = (call: ToolCall): string => {
-  const { input } = call;
-  if (typeof input.command === "string") {
-    // The program and the hosts it names: the rest can hold a token.
-    const words = wordsOf(commandSegments(input.command)[0] ?? "");
-    const program = programOf(words[0]);
-    const hosts = new Set([
-      ...hostsIn(input.command),
-      ...(NETWORK_PROGRAMS.has(program) ? bareHosts(words.slice(1)) : []),
-    ]);
-    return [program, ...hosts].join(" ").slice(0, 200);
+  const n = normalizeGeneric(call);
+  if (n.tool === "shell" && n.command !== undefined) {
+    const words = wordsOf(commandSegments(n.command)[0] ?? "");
+    const prog = programOf(words[0]);
+    return [prog, ...segmentNetHosts(n.command, prog, words.slice(1), false)]
+      .join(" ")
+      .slice(0, 200);
   }
-  const url = str(input.url);
-  if (url) return hostOf(url) ?? "";
-  return (
-    str(input.file_path) ||
-    str(input.notebook_path) ||
-    str(input.path) ||
-    ""
-  ).slice(0, 200);
+  return (n.url ? (hostOf(n.url) ?? "") : (n.targets[0]?.path ?? "")).slice(
+    0,
+    200,
+  );
 };
 
-/**
- * What tools print when the egress proxy refuses a connection: curl and
- * git (libcurl), Python's tunnel error, and Squid's own error page. Only
- * these phrases, so a test suite that prints "proxy" and "403" doesn't
- * stop a run.
- */
 const PROXY_REFUSED =
-  /(from proxy after connect|connect tunnel failed, response 403|tunnel connection failed: 403|kado egress proxy refused)/i;
+  /from proxy after connect|connect tunnel failed, response 403|tunnel connection failed: 403|kado egress proxy refused(?:[ \t]+([^\s<]+))?/i;
+const PROXY_CONNECT_DEST =
+  /\b(?:CONNECT(?: to)?|failed to connect to|unable to access)\s+['"]?([^\s"'`<>)]+)['"]?\s*(?:->|:)?\s*$/i;
 
 /**
  * A tool's output that shows the egress proxy refused a host, after the
- * call ran (Claude Code's PostToolUse). The proxy's 403 doesn't say which
- * host, so the host comes from the call itself, then from the output:
- * the first one off the run's list. Undefined when nothing was refused.
+ * call ran (Claude Code's PostToolUse). Prefer the destination on the
+ * refusal line. With a generic 403, don't guess between multiple destinations.
  */
 export const proxyRefusal = (
   call: ToolCall,
@@ -1451,21 +2555,37 @@ export const proxyRefusal = (
   run: RunGuard,
 ): Extract<ToolCheck, { verdict: "deny" }> | undefined => {
   if (!PROXY_REFUSED.test(output)) return undefined;
-  const command = str(call.input.command);
-  const url = str(call.input.url);
-  const words = command ? wordsOf(commandSegments(command)[0] ?? "") : [];
-  const candidates = [
-    ...(url ? [hostOf(url) ?? ""] : []),
-    ...(command ? hostsIn(command) : []),
-    ...bareHosts(words.slice(1)),
-    ...hostsIn(output),
-  ].filter(Boolean);
-  const host = candidates.find((h) => !hostAllowed(h, run.egress));
-  return deny(
-    "egress",
-    host
-      ? `Kado's egress proxy refused a connection to ${host}, which isn't on the Kado org's egress list.`
-      : "Kado's egress proxy refused a connection to a host that isn't on the Kado org's egress list.",
-    ALLOW_HOST,
-  ) as Extract<ToolCheck, { verdict: "deny" }>;
+  const n = normalizeGeneric(call);
+  const explicit = output.split(/[\r\n]+/).flatMap((line) => {
+    const m = PROXY_REFUSED.exec(line);
+    const dest =
+      m && (m[1] ?? PROXY_CONNECT_DEST.exec(line.slice(0, m.index))?.[1]);
+    return dest ? [dest] : [];
+  });
+  const candidates = explicit.length
+    ? explicit
+    : [
+        n.url ?? "",
+        ...commandSegments(n.command ?? "").flatMap((seg) => {
+          const [first, ...args] = wordsOf(seg);
+          const prog = programOf(first);
+          return NETWORK_PROGRAMS.test(prog)
+            ? bareHosts(args, { includeUrls: true })
+            : prog === "git" || INLINE.test(prog)
+              ? hostsIn(seg)
+              : [];
+        }),
+      ];
+  const [first, second] = new Set(
+    candidates.map(sanitizeEgressHost).filter((h) => h !== undefined),
+  );
+  const host =
+    first && !second && !hostAllowed(first, run.egress) ? first : undefined;
+  return compact({
+    verdict: "deny" as const,
+    rule: "egress",
+    reason: `Kado's egress proxy refused a connection to ${host ? `${host}, which` : "a host that"} isn't on the Kado org's egress list.`,
+    remedy: ALLOW_HOST,
+    host,
+  });
 };

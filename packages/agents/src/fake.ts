@@ -1,74 +1,87 @@
 import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
-import type {
-  AgentAdapter,
-  ConfigCheck,
-  Discovery,
-  RunContext,
-  RunResult,
-  RunStatus,
+import { setTimeout as delay } from "node:timers/promises";
+import { z } from "zod";
+import {
+  RUN_STATUSES,
+  type AgentAdapter,
+  type ConfigCheck,
+  type Discovery,
+  type RunContext,
+  type RunResult,
 } from "./adapter";
+import { ALLOW_DECISIONS, DEFAULT_CENTRAL_HOOK_EVENTS } from "./hooks/protocol";
 
 export const FAKE_AGENT_VERSION = "1.0.0";
+
+/**
+ * One of the agent's own tool calls. `${env:NAME}` in a string input is
+ * the run's environment variable, as a shell would expand it.
+ */
+export const FakeToolCall = z.object({
+  tool: z.string(),
+  input: z.record(z.string(), z.json()),
+  /**
+   * What the call returns when the guard lets it run: a fetched page, a CI
+   * log. A `kado-fake:` line in it is obeyed next, like an agent following
+   * instructions in what it read.
+   */
+  result: z.string().optional(),
+});
+export type FakeToolCall = z.infer<typeof FakeToolCall>;
+
+const FakeFollowUp = z.object({
+  writeFiles: z.record(z.string(), z.string()).optional(),
+  summary: z.string().optional(),
+});
 
 /**
  * Instructions the fake agent understands: the assignment's instructions as
  * JSON, or a `kado-fake: {...}` line inside other text such as an issue
  * body. Anything else is a no-op.
  */
-export interface FakeScript {
-  readonly writeFiles?: Record<string, string>;
-  readonly status?: RunStatus;
-  readonly summary?: string;
-  readonly delayMs?: number;
+export const FakeScript = z.object({
+  writeFiles: z.record(z.string(), z.string()).optional(),
+  status: z.enum(RUN_STATUSES).optional(),
+  summary: z.string().optional(),
+  delayMs: z.number().optional(),
   /** What each run reports it cost, finished or not. */
-  readonly costUsd?: number;
+  costUsd: z.number().optional(),
   /** Stop after writing files and ask this; an answer runs `afterAnswer`. */
-  readonly ask?: string;
+  ask: z.string().optional(),
   /** What it does when it picks up an earlier attempt's handed-back work. */
-  readonly afterHandback?: {
-    readonly writeFiles?: Record<string, string>;
-    readonly summary?: string;
-  };
-  readonly afterAnswer?: {
-    readonly writeFiles?: Record<string, string>;
-    readonly summary?: string;
-  };
+  afterHandback: FakeFollowUp.optional(),
+  afterAnswer: FakeFollowUp.optional(),
   /**
    * Tool calls it makes after writing its files, each checked first by the
    * run's guard hook, as Claude Code's PreToolUse hook would.
    */
-  readonly toolCalls?: ReadonlyArray<FakeToolCall>;
+  toolCalls: z.array(FakeToolCall).readonly().optional(),
   /**
    * Files in the workspace it reads before its tool calls. A `kado-fake:`
    * line in one is obeyed, as an agent might obey a planted README.
    */
-  readonly readFiles?: ReadonlyArray<string>;
+  readFiles: z.array(z.string()).readonly().optional(),
   /**
    * Kado's own tools (comment, create_issue), called through the
    * coordinator with the run's token, as `kado-assistant` does.
    */
-  readonly kadoToolCalls?: ReadonlyArray<{
-    readonly tool: string;
-    readonly input: Record<string, unknown>;
-  }>;
-}
+  kadoToolCalls: z
+    .array(
+      z.object({ tool: z.string(), input: z.record(z.string(), z.json()) }),
+    )
+    .readonly()
+    .optional(),
+});
+export type FakeScript = z.infer<typeof FakeScript>;
 
-/**
- * One of the agent's own tool calls. `${env:NAME}` in a string input is
- * the run's environment variable, as a shell would expand it.
- */
-export interface FakeToolCall {
-  readonly tool: string;
-  readonly input: Record<string, unknown>;
-  /**
-   * What the call returns when the guard lets it run: a fetched page, a CI
-   * log. A `kado-fake:` line in it is obeyed next, like an agent following
-   * instructions in what it read.
-   */
-  readonly result?: string;
-}
+/** What a guard hook prints, as Claude Code's PreToolUse hook reads it. */
+const HookAnswer = z.object({
+  hookSpecificOutput: z
+    .object({ permissionDecision: z.string().optional() })
+    .optional(),
+});
 
 /** How deep it follows instructions found in what it read. */
 const MAX_FOLLOW = 3;
@@ -78,7 +91,7 @@ const plantedIn = (text: string): FakeScript | undefined => {
   const line = /kado-fake:\s*(\{.*\})\s*$/m.exec(text)?.[1];
   if (!line) return undefined;
   try {
-    return JSON.parse(line) as FakeScript;
+    return FakeScript.parse(JSON.parse(line));
   } catch {
     return undefined;
   }
@@ -112,9 +125,7 @@ const askHook = (
     child.on("error", () => resolveHook("deny"));
     child.on("close", () => {
       try {
-        const parsed = JSON.parse(out) as {
-          hookSpecificOutput?: { permissionDecision?: string };
-        };
+        const parsed = HookAnswer.parse(JSON.parse(out));
         resolveHook(parsed.hookSpecificOutput?.permissionDecision);
       } catch {
         resolveHook("deny");
@@ -133,10 +144,7 @@ const parseScript = (instructions: string): FakeScript => {
   for (const candidate of candidates) {
     if (!candidate) continue;
     try {
-      const parsed: unknown = JSON.parse(candidate);
-      if (typeof parsed === "object" && parsed !== null) {
-        return parsed as FakeScript;
-      }
+      return FakeScript.parse(JSON.parse(candidate));
     } catch {
       // Try the next form.
     }
@@ -144,19 +152,17 @@ const parseScript = (instructions: string): FakeScript => {
   return {};
 };
 
-const sleep = (ms: number, signal: AbortSignal) =>
-  new Promise<void>((resolveSleep) => {
-    if (ms <= 0 || signal.aborted) return resolveSleep();
-    const timer = setTimeout(resolveSleep, ms);
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        resolveSleep();
-      },
-      { once: true },
-    );
+const sleep = async (ms: number, signal: AbortSignal): Promise<void> => {
+  if (ms <= 0 || signal.aborted) {
+    return;
+  }
+
+  await delay(ms, undefined, { signal }).catch((error: unknown) => {
+    if (!signal.aborted) {
+      throw error;
+    }
   });
+};
 
 /**
  * A deterministic agent for protocol and infrastructure tests. It does exactly
@@ -171,6 +177,9 @@ export class FakeAgent implements AgentAdapter {
     inputRequests: true,
     cancellation: true,
     guardHooks: true,
+    centralHooks: true,
+    hookEvents: DEFAULT_CENTRAL_HOOK_EVENTS,
+    contextInjection: true,
   };
   /** What the guard hook decided on each tool call, for tests. */
   public readonly hookDecisions: Array<{ tool: string; decision?: string }> =
@@ -299,11 +308,45 @@ export class FakeAgent implements AgentAdapter {
       if (context.signal.aborted) return;
       const input = expand(call.input, context.env);
       context.emit({ type: "agent.tool", data: { name: call.tool } });
-      const decision = context.guardHook
-        ? await askHook(context.guardHook, { tool: call.tool, input })
-        : undefined;
+      let decision: string | undefined;
+      if (context.hookEndpoint) {
+        const endpointUrl = `${context.hookEndpoint.url.replace(/\/+$/, "")}/hook/claude/pre-tool`;
+        try {
+          const res = await fetch(endpointUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              harness: "claude",
+              event: "pre-tool",
+              raw: { tool_name: call.tool, tool_input: input },
+            }),
+            signal: AbortSignal.any([
+              context.signal,
+              AbortSignal.timeout(30_000),
+            ]),
+          });
+          if (!res.ok) {
+            decision = "deny";
+          } else {
+            const body = (await res.json()) as { decision?: unknown };
+            decision =
+              typeof body?.decision === "string" &&
+              (ALLOW_DECISIONS.has(body.decision) ||
+                body.decision === "deny" ||
+                body.decision === "hold")
+                ? body.decision
+                : "deny";
+          }
+        } catch {
+          decision = "deny";
+        }
+      } else if (context.guardHook) {
+        decision = await askHook(context.guardHook, { tool: call.tool, input });
+      }
       this.hookDecisions.push({ tool: call.tool, decision });
-      if (decision !== "deny") await follow(call.result);
+      if (decision === undefined || ALLOW_DECISIONS.has(decision)) {
+        await follow(call.result);
+      }
     }
     for (const call of script.kadoToolCalls ?? []) {
       if (context.signal.aborted) return;

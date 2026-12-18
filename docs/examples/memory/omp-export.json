@@ -1,0 +1,55 @@
+{
+  "manifest": {
+    "protocol_version": "0.6",
+    "origin": "store:6f0c1b7e-2f4a-4a43-9c0e-5d6a1f0e9a11",
+    "origin_name": "Kado",
+    "exported_at": "2026-01-02T00:00:00.000Z",
+    "selection": "snapshot",
+    "intent": "copy",
+    "media_types": [
+      "text/plain"
+    ],
+    "extensions_required": []
+  },
+  "memories": [
+    {
+      "identifier": "c1a42555-c93a-54e4-9cbb-2e6ee36c0983",
+      "version": 1,
+      "created_at": "2026-01-01T00:00:00.000Z",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "media_type": "text/plain",
+      "body": "Sam owns the CLI",
+      "rev": "7145298bd7cbd5e6",
+      "protocol_version": "0.6",
+      "scope": [
+        "org:acme",
+        "repo:acme/web"
+      ],
+      "checksum": "sha256:7145298bd7cbd5e68bf39e92d01aa5dcb0091f6c1377957992c9ec095644fa90",
+      "provenance": [
+        {
+          "id": "operator",
+          "kind": "human",
+          "contribution": "wrote",
+          "at": "2026-01-01T00:00:00.000Z"
+        }
+      ],
+      "kado": {
+        "id": "not_0123456789abcdef0123",
+        "kind": "area",
+        "subject": "packages/cli",
+        "repository": "web",
+        "source": "operator",
+        "status": "active",
+        "count": 1
+      }
+    }
+  ],
+  "tombstones": [
+    {
+      "identifier": "0b9a3c2e-7d51-5f8a-9a3e-1c2d3e4f5a6b",
+      "forgotten_at": "2026-01-01T12:00:00.000Z",
+      "reason": "user_request"
+    }
+  ]
+}

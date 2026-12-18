@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { App } from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import { describe, expect, it } from "bun:test";
+import { z } from "zod";
 import { buildInstallation } from "../src/kado";
 
 const synth = (context: Record<string, unknown> = {}) => {
@@ -63,9 +64,9 @@ describe("data stack", () => {
           RestrictPublicBuckets: true,
         },
         LifecycleConfiguration: {
-          Rules: [
+          Rules: Match.arrayWith([
             Match.objectLike({ ExpirationInDays: 90, Status: "Enabled" }),
-          ],
+          ]),
         },
       }),
     });
@@ -93,13 +94,13 @@ describe("QA screenshots", () => {
         }),
         BucketEncryption: Match.anyValue(),
         LifecycleConfiguration: {
-          Rules: [
+          Rules: Match.arrayWith([
             Match.objectLike({
               Id: "expire-screenshots",
               ExpirationInDays: 90,
               Status: "Enabled",
             }),
-          ],
+          ]),
         },
       }),
     });
@@ -164,8 +165,26 @@ describe("QA logins", () => {
     expect(dispatch).toContain(
       '{"Action":"secretsmanager:GetSecretValue","Effect":"Allow","Resource":{"Fn::Join":["",["arn:",{"Ref":"AWS::Partition"},":secretsmanager:us-east-1:111111111111:secret:kado/secrets/*"]]}}',
     );
-    // Never the pools' secrets, which sit beside them.
-    expect(JSON.stringify(policies)).not.toContain(":secret:kado/*");
+    // Never the pools' secrets, which sit beside them. Per-org connection
+    // secrets are the one other path the coordinator reads.
+    // No other role (dispatch, QA) reaches any kado secret but its logins.
+    for (const [id, policy] of policies) {
+      if (id.startsWith("Api") || id.startsWith("IngressProcessor")) continue;
+      for (const path of JSON.stringify(policy).match(/:secret:kado\/[^"]*/g) ??
+        []) {
+        expect(path).toBe(":secret:kado/secrets/*");
+      }
+    }
+    // Only the ingress and API roles read per-org connection secrets.
+    const withConnections = policies
+      .filter(([, p]) => JSON.stringify(p).includes("kado/connections/*"))
+      .map(([id]) => id);
+    expect(withConnections.length).toBeGreaterThan(0);
+    for (const id of withConnections) {
+      expect(id.startsWith("Api") || id.startsWith("IngressProcessor")).toBe(
+        true,
+      );
+    }
   });
 });
 
@@ -262,6 +281,64 @@ describe("application stack", () => {
       MaximumRetryAttempts: 0,
       FunctionName: { Ref: Match.stringLikeRegexp("^Recovery") },
     });
+  });
+
+  it("grants Dispatcher and Recovery scoped Bedrock InvokeModel access for Lead", () => {
+    const policies = Object.entries(app.findResources("AWS::IAM::Policy"));
+    for (const name of ["Dispatcher", "Recovery"]) {
+      const policy = policies.find(([id]) => id.startsWith(name));
+      const text = JSON.stringify(policy?.[1]);
+      expect(text).toContain("bedrock:InvokeModel");
+      expect(text).toContain("foundation-model/anthropic.*");
+      expect(text).toContain("inference-profile/*");
+    }
+  });
+
+  it("grants Api, IngressProcessor, Dispatcher, and Recovery read-only access to ModelKeys", () => {
+    const [modelKeysId] = Object.entries(
+      app.findResources("AWS::SecretsManager::Secret"),
+    )
+      .filter(([id]) => id.startsWith("ModelKeys"))
+      .map(([id]) => id);
+    expect(modelKeysId).toBeDefined();
+    const policies = Object.entries(app.findResources("AWS::IAM::Policy"));
+    const asArray = <T>(value: T | Array<T> | undefined): Array<T> =>
+      value === undefined ? [] : Array.isArray(value) ? value : [value];
+    const refsModelKeys = (resource: unknown): boolean =>
+      typeof resource === "object" &&
+      resource !== null &&
+      "Ref" in resource &&
+      (resource as { Ref?: unknown }).Ref === modelKeysId;
+
+    for (const name of ["Api", "IngressProcessor", "Dispatcher", "Recovery"]) {
+      const policy = policies.find(([id]) => id.startsWith(name));
+      const statements: Array<{
+        Effect?: string;
+        Action?: string | Array<string>;
+        Resource?: unknown;
+      }> = policy?.[1]?.Properties?.PolicyDocument?.Statement ?? [];
+      const matching = statements.filter(
+        (s) =>
+          s.Effect === "Allow" &&
+          asArray(s.Resource).some((r) => refsModelKeys(r)),
+      );
+      expect(
+        matching.some((s) =>
+          asArray(s.Action).includes("secretsmanager:GetSecretValue"),
+        ),
+      ).toBe(true);
+      expect(
+        matching.some((s) =>
+          asArray(s.Action).some((a) =>
+            [
+              "secretsmanager:PutSecretValue",
+              "secretsmanager:UpdateSecret",
+              "secretsmanager:DeleteSecret",
+            ].includes(a),
+          ),
+        ),
+      ).toBe(false);
+    }
   });
 
   it("bounds log retention", () => {
@@ -637,9 +714,16 @@ describe.skipIf(!existsSync(join(__dirname, "..", "stages")))(
 
     it("names no organizations or pools, beyond the API's own host", () => {
       for (const name of ["dev", "prod"]) {
-        const { "kado:domainName": host, ...rest } = JSON.parse(
-          readFileSync(join(__dirname, "..", "stages", `${name}.json`), "utf8"),
-        ) as Record<string, unknown>;
+        const { "kado:domainName": host, ...rest } = z
+          .record(z.string(), z.unknown())
+          .parse(
+            JSON.parse(
+              readFileSync(
+                join(__dirname, "..", "stages", `${name}.json`),
+                "utf8",
+              ),
+            ),
+          );
         expect(host).toMatch(/^api\.[a-z0-9.-]+$/);
         expect(JSON.stringify(rest)).not.toMatch(/pool|repositor/i);
       }

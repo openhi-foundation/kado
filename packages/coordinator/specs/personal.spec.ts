@@ -164,13 +164,95 @@ describe("a repository that moved", () => {
     expect(await coordinator.getRepository("acme/app")).toBeUndefined();
     expect(await coordinator.getRepository("acme/api")).toBeDefined();
   });
+
+  it("never rewrites Slack channels for workspaces that do not own the destination owner", async () => {
+    const { coordinator } = await setup();
+    await coordinator.putSlackWorkspace("T2", { owners: ["alice", "acme"] });
+    await coordinator.putRepository("alice/app", settings());
+    await coordinator.putSlackChannel("T1", "C1", {
+      repository: "alice/app",
+    });
+    await coordinator.putSlackChannel("T2", "C2", {
+      repository: "alice/app",
+    });
+
+    expect(await coordinator.moveRepository("alice/app", "acme/app")).toBe(2);
+    expect((await coordinator.getSlackChannel("T1", "C1"))?.repository).toBe(
+      "alice/app",
+    );
+    expect((await coordinator.getSlackChannel("T2", "C2"))?.repository).toBe(
+      "acme/app",
+    );
+  });
+
+  it("never rewrites related repositories across Kado orgs or unseeded owners", async () => {
+    const { coordinator } = await setup();
+    await coordinator.putSlackWorkspace("T2", { owners: [] });
+    await coordinator.linkOrg("mallory", "T2", "mallory");
+
+    await coordinator.putRepository("alice/app", settings());
+    await coordinator.putRepository(
+      "alice/web",
+      settings({ related: [{ repository: "alice/app", note: "same org" }] }),
+    );
+    await coordinator.putRepository(
+      "mallory/spy",
+      settings({ related: [{ repository: "alice/app", note: "other org" }] }),
+    );
+
+    // Moving alice/app -> mallory/app crosses tenants: alice/web stays untouched,
+    // mallory/spy matches the destination org.
+    await coordinator.moveRepository("alice/app", "mallory/app");
+    expect(
+      (await coordinator.getRepository("alice/web"))?.settings.related,
+    ).toEqual([{ repository: "alice/app", note: "same org" }]);
+    expect(
+      (await coordinator.getRepository("mallory/spy"))?.settings.related,
+    ).toEqual([{ repository: "mallory/app", note: "other org" }]);
+
+    // Unseeded owners only rewrite their own owner and never collide with a seeded org id.
+    await coordinator.kadoOrgs.create({ id: "bob", name: "Bob Corp" });
+    await coordinator.connectKadoOrg(
+      "bob",
+      { provider: "github", accountId: "bob-gh" },
+      "bob-admin",
+    );
+    await coordinator.putRepository("bob/app", settings());
+    await coordinator.putRepository(
+      "bob/web",
+      settings({ related: [{ repository: "bob/app", note: "unseeded" }] }),
+    );
+    await coordinator.putRepository(
+      "carol/web",
+      settings({
+        related: [{ repository: "bob/app", note: "other unseeded" }],
+      }),
+    );
+    await coordinator.putRepository(
+      "bob-gh/web",
+      settings({
+        related: [{ repository: "bob/app", note: "seeded collision" }],
+      }),
+    );
+
+    await coordinator.moveRepository("bob/app", "bob/api");
+    expect(
+      (await coordinator.getRepository("bob/web"))?.settings.related,
+    ).toEqual([{ repository: "bob/api", note: "unseeded" }]);
+    expect(
+      (await coordinator.getRepository("carol/web"))?.settings.related,
+    ).toEqual([{ repository: "bob/app", note: "other unseeded" }]);
+    expect(
+      (await coordinator.getRepository("bob-gh/web"))?.settings.related,
+    ).toEqual([{ repository: "bob/app", note: "seeded collision" }]);
+  });
 });
 
 describe("an account that moved", () => {
   it("hands its machines, hours and notes to the new one, which keeps its own", async () => {
     const { coordinator, memory } = await setup();
-    await coordinator.putPool("p", PoolSettings.parse({ mode: "on-demand" }));
-    await coordinator.assignOwner("alice", "p");
+    await coordinator.pools.put("p", PoolSettings.parse({ mode: "on-demand" }));
+    await coordinator.pools.assignOwner("alice", "p");
     await coordinator.putOrgSettings(
       "alice",
       OrgSettings.parse({ timeZone: "Europe/Lisbon" }),
@@ -191,8 +273,8 @@ describe("an account that moved", () => {
       OrgSettings.parse({ timeZone: "America/New_York" }),
     );
     await coordinator.moveOwner("alice", "acme", "T1");
-    expect(await coordinator.poolForOwner("acme")).toBe("p");
-    expect(await coordinator.poolForOwner("alice")).toBeUndefined();
+    expect(await coordinator.pools.forOwner("acme")).toBe("p");
+    expect(await coordinator.pools.forOwner("alice")).toBeUndefined();
     expect((await coordinator.getOrgSettings("acme")).timeZone).toBe(
       "America/New_York",
     );

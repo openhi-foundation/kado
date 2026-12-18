@@ -1,17 +1,22 @@
 import { z } from "zod";
+import { AgentLoopSpec, PhaseEvidenceReceipt } from "./agent-loop";
 import { GuardDenial, RunGuardInfo } from "./guard";
+import { HookPolicySpec } from "./hooks";
+import { JsonValue } from "./json";
 import { ASSIGNMENT_STATES } from "./lifecycle";
-import { ModelTier } from "./models";
 import { Outcome } from "./outcome";
-import { RoleRun } from "./roles";
+import { ModelSize, RoleRun } from "./roles";
 import { ContainerStatus, LocalModelStatus } from "./workers";
+import { ExpectedResult, StepId } from "./workflows";
+
+export { JsonValue };
 
 const Id = z.string().min(1).max(128);
 
 export const AssignmentStateSchema = z.enum(ASSIGNMENT_STATES);
 
 export const Versions = z.object({
-  protocol: z.number().int(),
+  protocol: z.int(),
   worker: z.string(),
   adapters: z.record(z.string(), z.string()).default({}),
 });
@@ -80,7 +85,7 @@ export const AttachmentInfo = z.object({
       (t) => IMAGE_MIME_TYPES.includes(t) || Object.hasOwn(DOCUMENT_FORMATS, t),
       "an image or a document type Kado reads",
     ),
-  size: z.number().int().nonnegative().max(MAX_ATTACHMENT_BYTES),
+  size: z.int().nonnegative().max(MAX_ATTACHMENT_BYTES),
   /** Where it was posted, such as "Slack, from Dana" or "acme/app#3". */
   from: z.string().max(200),
 });
@@ -108,15 +113,43 @@ export const QaPlan = z.object({
 export type QaPlan = z.infer<typeof QaPlan>;
 
 /**
- * Work as the worker sees it once claimed.
+ * A piece of work, independent of where it came from or how it is done: a
+ * stable id, a title and the instructions for doing it. Coding work adds a
+ * git workspace; knowledge work has none.
  */
-export const AssignmentSpec = z.object({
-  assignmentId: Id,
+export const WorkItem = z.object({
   taskId: Id,
   title: z.string(),
   instructions: z.string(),
+  /** What the work should produce; a code change when left out. */
+  expected: ExpectedResult.optional(),
+});
+export type WorkItem = z.infer<typeof WorkItem>;
+
+/**
+ * A git-backed workspace for a work item: the repository to check out and
+ * the ref to start from. Work with no repository has no workspace.
+ */
+export const WorkItemWorkspace = z.object({
   repository: z.string().min(1),
-  baseRef: z.string().default("HEAD"),
+  baseRef: z.string().min(1).optional(),
+});
+export type WorkItemWorkspace = z.infer<typeof WorkItemWorkspace>;
+
+/**
+ * Work as the worker sees it once claimed. It is a work item with the
+ * assignment's placement and role; repository and baseRef are absent for
+ * knowledge work.
+ */
+export const AssignmentSpec = WorkItem.extend({
+  assignmentId: Id,
+  /** Absent for work with no repository, such as knowledge work. */
+  repository: z.string().min(1).optional(),
+  /**
+   * The ref to start from for coding work. Absent for work with no
+   * repository; the coding path supplies its own base.
+   */
+  baseRef: z.string().min(1).optional(),
   requiredCapabilities: z.array(z.string()).default([]),
   agentProfile: z.string().optional(),
   /**
@@ -126,20 +159,19 @@ export const AssignmentSpec = z.object({
    */
   kind: AssignmentKind.optional(),
   /** How much model this needs; the runtime picks its model for the tier. */
-  tier: ModelTier.optional(),
+  tier: ModelSize.optional(),
   /** A model someone asked for by name ("with opus"), over the tier. */
   model: z.string().optional(),
   /**
    * The role the work is in and the agent the coordinator picked for this
    * worker from the role's agents (`local`: this machine's own model), with
-   * the role's instructions for the prompt. Older coordinators don't send
-   * it.
+   * the role's instructions for the prompt.
    */
   role: RoleRun.optional(),
   /**
    * An earlier attempt was handed back with work in progress: start from
    * its commits (fetched with GET /v1/assignments/:id/partial), measuring
-   * changes from their base. Per repository; older coordinators don't send it.
+   * changes from their base.
    */
   continueFrom: z
     .array(
@@ -153,13 +185,11 @@ export const AssignmentSpec = z.object({
   /**
    * More repositories checked out beside `repository` for this run, each
    * at its own base, with how it relates. Changes in any of them become a
-   * PR in that repository. Older coordinators don't send it.
+   * PR in that repository.
    */
   workspace: z
     .array(
-      z.object({
-        repository: z.string().min(1),
-        baseRef: z.string().default("HEAD"),
+      WorkItemWorkspace.extend({
         note: z.string().default(""),
         /** Continuing saved work: changes are measured from here. */
         diffBase: z.string().optional(),
@@ -187,45 +217,71 @@ export const AssignmentSpec = z.object({
       sessionId: z.string().optional(),
       /** The agent's saved session can be fetched from the coordinator. */
       hasSession: z.boolean().default(false),
+      phaseId: StepId.optional(),
+      cycle: z.int().min(1).max(100).optional(),
     })
     .optional(),
   /**
    * Images from where the work was asked for, fetched with
-   * GET /v1/assignments/:id/attachments/:index. Older coordinators don't
-   * send it.
+   * GET /v1/assignments/:id/attachments/:index.
    */
   attachments: z.array(AttachmentInfo).max(MAX_ATTACHMENTS).optional(),
   /**
    * A QA run's plan from the person who asked: the steps to run, in order,
-   * and what to know while running them. Older coordinators don't send it,
-   * and older workers drop it.
+   * and what to know while running them.
    */
   qaPlan: QaPlan.optional(),
   /**
    * What the worker's guard checks this run's actions against beyond its
-   * own repositories. Older coordinators don't send it.
+   * own repositories.
    */
   guard: RunGuardInfo.optional(),
   /**
    * A build run that gets the browser and the board's QA login. The
    * coordinator sets it from the card's labels or the repository's QA
-   * settings, never from the card's text. Older coordinators don't send it.
+   * settings, never from the card's text.
    */
   browser: z.boolean().optional(),
   /**
    * The development approach this card runs with, chosen by the coordinator
    * from the organization's setting and the card: its name and the
-   * instructions the worker adds to the prompt. Older coordinators don't send it.
+   * instructions the worker adds to the prompt.
    */
   approach: z
     .object({ name: z.string().min(1), instructions: z.string().min(1) })
     .optional(),
+  /**
+   * Optional GFL-derived agent execution loop (default OODA cycle or org/repo
+   * override) with phase-scoped permissions and evidence requirements.
+   */
+  agentLoop: AgentLoopSpec.optional(),
+  /**
+   * Optional GFL-derived central hook policy (contextual nudges, skill
+   * injections, and phase-aware rules).
+   */
+  hooks: HookPolicySpec.optional(),
 });
 export type AssignmentSpec = z.infer<typeof AssignmentSpec>;
 
+/** The git workspace an assignment runs in, when it has one. */
+export const workItemWorkspaceOf = (
+  assignment: Pick<AssignmentSpec, "repository" | "baseRef">,
+): WorkItemWorkspace | undefined => {
+  if (!assignment.repository) {
+    return undefined;
+  }
+  if (!assignment.baseRef) {
+    return { repository: assignment.repository };
+  }
+  return {
+    repository: assignment.repository,
+    baseRef: assignment.baseRef,
+  };
+};
+
 export const Lease = z.object({
   attemptId: Id,
-  generation: z.number().int().positive(),
+  generation: z.int().positive(),
   expiresAt: z.string(),
 });
 export type Lease = z.infer<typeof Lease>;
@@ -271,7 +327,7 @@ export const ClaimRequest = z.object({
   conversationsFor: z.array(z.string()).optional(),
   /**
    * Paused for other work (`kado worker pause`, or a lock or process it
-   * watches): nothing is handed out. Older workers don't send it.
+   * watches): nothing is handed out.
    */
   paused: z.boolean().optional(),
   /** Why, such as "accelerator held by kay-train (pid 4242)". */
@@ -280,7 +336,7 @@ export const ClaimRequest = z.object({
   localModel: LocalModelStatus.optional(),
   /**
    * Tooling this machine has for roles that need it, such as browser or
-   * figma. Older workers don't send it; a QA-capable agent counts as a
+   * figma. A QA-capable agent counts as a
    * browser.
    */
   tooling: z.array(z.string().max(40)).max(20).optional(),
@@ -297,8 +353,7 @@ export const ClaimRequest = z.object({
   offers: z.array(z.string().max(200)).max(50).optional(),
   /**
    * A self-hosted worker's container runtime: pool members run every task
-   * in a container, and take nothing without one. Older workers don't send
-   * it.
+   * in a container, and take nothing without one.
    */
   container: ContainerStatus.optional(),
 });
@@ -309,7 +364,7 @@ export type ClaimRequest = z.infer<typeof ClaimRequest>;
  * The token is limited to that repository and expires within the hour.
  */
 export const Checkout = z.object({
-  url: z.string().url(),
+  url: z.url(),
   token: z.string().min(1),
   expiresAt: z.string(),
 });
@@ -331,15 +386,15 @@ export const ClaimResponse = z.object({
   /**
    * Lets the agent read its organization's notes while this lease lasts,
    * and, on a conversation turn, use Kado's assistant tools. Nothing
-   * else. Older coordinators don't send one.
+   * else.
    */
   notesToken: z.string().optional(),
   /** Suggested delay before the next poll when nothing was claimed. */
-  retryAfterMs: z.number().int().nonnegative(),
+  retryAfterMs: z.int().nonnegative(),
   /**
    * This worker is a member of a pool, added by an operator: it takes the
    * pool's work for any of its owners' repositories, cloning from the
-   * checkouts it's given. Older coordinators don't send it.
+   * checkouts it's given.
    */
   member: z
     .object({
@@ -353,7 +408,7 @@ export type ClaimResponse = z.infer<typeof ClaimResponse>;
 
 export const LeaseRef = z.object({
   attemptId: Id,
-  generation: z.number().int().positive(),
+  generation: z.int().positive(),
 });
 export type LeaseRef = z.infer<typeof LeaseRef>;
 
@@ -392,6 +447,8 @@ export const SessionUpload = LeaseRef.extend({
   files: z
     .array(z.object({ path: z.string(), gzipBase64: z.string() }))
     .max(20),
+  phaseId: StepId.optional(),
+  cycle: z.int().min(1).max(100).optional(),
 });
 export type SessionUpload = z.infer<typeof SessionUpload>;
 
@@ -399,6 +456,8 @@ export const SessionDownload = z.object({
   agent: z.string(),
   sessionId: z.string(),
   files: z.array(z.object({ path: z.string(), gzipBase64: z.string() })),
+  phaseId: StepId.optional(),
+  cycle: z.int().min(1).max(100).optional(),
 });
 export type SessionDownload = z.infer<typeof SessionDownload>;
 
@@ -422,7 +481,7 @@ export const AttemptEvent = z.object({
   eventId: Id,
   type: z.string().min(1).max(64),
   at: z.string(),
-  data: z.record(z.string(), z.unknown()).default({}),
+  data: z.record(z.string(), JsonValue).default({}),
 });
 export type AttemptEvent = z.infer<typeof AttemptEvent>;
 
@@ -432,8 +491,8 @@ export const EventsRequest = LeaseRef.extend({
 export type EventsRequest = z.infer<typeof EventsRequest>;
 
 export const EventsResponse = z.object({
-  accepted: z.number().int(),
-  duplicates: z.number().int(),
+  accepted: z.int(),
+  duplicates: z.int(),
 });
 export type EventsResponse = z.infer<typeof EventsResponse>;
 
@@ -468,12 +527,19 @@ export type FileChange = z.infer<typeof FileChange>;
  * Commits made by the attempt: a git bundle from baseSha to headSha, kept as
  * the record, and the same changes as files for publishing. The coordinator
  * publishes them; workers never push.
+ *
+ * The bundle and branch are optional: the coordinator can rebuild the commit
+ * from `files`, and a caller that isn't git-based can report the same change
+ * without either. Work that produces no code at all reports an artifact
+ * instead of commits.
  */
 export const CommitUpload = z.object({
   baseSha: z.string().regex(/^[0-9a-f]{40}$/),
   headSha: z.string().regex(/^[0-9a-f]{40}$/),
-  branch: z.string().min(1),
-  bundleBase64: z.string().min(1),
+  /** The branch the commits were made on, when there is one. */
+  branch: z.string().min(1).optional(),
+  /** A git bundle from baseSha to headSha, when one was made. */
+  bundleBase64: z.string().min(1).optional(),
   message: z.string().min(1).max(10_000),
   /**
    * Empty only for a merge that changes no files against baseSha, such as
@@ -492,6 +558,13 @@ export const CommitUpload = z.object({
 });
 export type CommitUpload = z.infer<typeof CommitUpload>;
 
+/**
+ * A run's commits as the coordinator keeps them beside the bundle, for
+ * publishing: everything but the bundle.
+ */
+export const StoredChanges = CommitUpload.omit({ bundleBase64: true });
+export type StoredChanges = z.infer<typeof StoredChanges>;
+
 export const Provenance = z.object({
   agent: z.string(),
   agentVersion: z.string().optional(),
@@ -504,9 +577,15 @@ export const Provenance = z.object({
 });
 export type Provenance = z.infer<typeof Provenance>;
 
-/** Commits in one of the workspace's other repositories. */
+/**
+ * Commits in one of the workspace's other repositories. These are saved so
+ * the next attempt can resume from the bundle, so they keep the git fields
+ * that a primary result may leave out.
+ */
 export const RepositoryCommits = CommitUpload.extend({
   repository: z.string().min(1),
+  branch: z.string().min(1),
+  bundleBase64: z.string().min(1),
 });
 export type RepositoryCommits = z.infer<typeof RepositoryCommits>;
 
@@ -539,7 +618,7 @@ export const Screenshot = z.object({
 export type Screenshot = z.infer<typeof Screenshot>;
 
 /** Token counts a run may report, at most: far beyond any real run. */
-const TokenCount = z.number().int().nonnegative().max(1e12);
+const TokenCount = z.int().nonnegative().max(1e12);
 
 /** One model's tokens in a run, by kind, so each can be priced at its own rate. */
 export const ModelTokens = z.object({
@@ -584,12 +663,14 @@ export const ResultRequest = LeaseRef.extend({
   /** Changes in the workspace's other repositories, one entry each. */
   workspaceCommits: z.array(RepositoryCommits).max(10).optional(),
   provenance: Provenance,
-  /** A QA run's screenshots. Older workers don't send any. */
+  /** A QA run's screenshots. */
   screenshots: z.array(Screenshot).max(MAX_SCREENSHOTS).optional(),
-  /** What the run used. Older workers don't send it. */
+  /** What the run used. */
   usage: Usage.optional(),
   /** The ids of members' messages the agent was handed while it ran. */
   steeringDelivered: z.array(z.string().max(200)).max(100).optional(),
+  /** Per-phase execution and verification receipts for loop-driven runs. */
+  phaseReceipts: z.array(PhaseEvidenceReceipt).max(100).optional(),
 });
 export type ResultRequest = z.infer<typeof ResultRequest>;
 
@@ -609,9 +690,12 @@ export const ReconcileRequest = z.object({
   result: ResultRequest.omit({ attemptId: true, generation: true }).optional(),
   /**
    * Work in progress saved when an unfinished attempt was handed back. Kept
-   * by the coordinator for whoever picks the work up; never published.
+   * by the coordinator for whoever picks the work up; never published. It is
+   * resumed from its bundle, so unlike a finished `result` it must carry one.
    */
-  partial: CommitUpload.optional(),
+  partial: CommitUpload.extend({
+    bundleBase64: z.string().min(1),
+  }).optional(),
   /** The same, for each of the workspace's other repositories. */
   workspacePartials: z.array(RepositoryCommits).max(10).optional(),
   /**
@@ -621,7 +705,7 @@ export const ReconcileRequest = z.object({
   handback: z.enum(["shutdown", "time_limit"]).optional(),
   /**
    * What the unfinished run used before it was handed back; a finished
-   * `result` carries its own. Older workers don't send it.
+   * `result` carries its own.
    */
   usage: Usage.optional(),
 });
@@ -639,9 +723,46 @@ export const UploadSlot = z.object({
   /** Send `{ $upload: ref }` as the request body once it's there. */
   ref: z.string().min(1),
   /** PUT the body here. */
-  url: z.string().url(),
+  url: z.url(),
 });
 export type UploadSlot = z.infer<typeof UploadSlot>;
+
+/**
+ * A request body too big to send directly: the worker put it in its upload
+ * slot, and this is the only key of the body.
+ */
+export const StagedUpload = z.strictObject({ $upload: z.string() });
+export type StagedUpload = z.infer<typeof StagedUpload>;
+
+/**
+ * A response too big to send directly: the coordinator left it in storage,
+ * and this is the only key of the body.
+ */
+export const StagedDownload = z.strictObject({ $download: z.string() });
+export type StagedDownload = z.infer<typeof StagedDownload>;
+
+/** POST /v1/assignments/:id/wait. */
+export const WaitResponse = z.object({ waiting: z.boolean() });
+export type WaitResponse = z.infer<typeof WaitResponse>;
+
+/** POST /v1/assignments/:id/answered. */
+export const AnsweredResponse = z.object({ running: z.boolean() });
+export type AnsweredResponse = z.infer<typeof AnsweredResponse>;
+
+/** POST /v1/assignments/:id/session. */
+export const SessionSaved = z.object({ saved: z.boolean() });
+export type SessionSaved = z.infer<typeof SessionSaved>;
+
+/** GET /v1/whoami: the worker the token belongs to. */
+export const WhoamiResponse = z.object({
+  workerId: z.string(),
+  machineName: z.string(),
+});
+export type WhoamiResponse = z.infer<typeof WhoamiResponse>;
+
+/** GET /v1/egress: the allowlist for a worker's own egress proxy. */
+export const EgressResponse = z.object({ hosts: z.array(z.string()) });
+export type EgressResponse = z.infer<typeof EgressResponse>;
 
 export const ReconcileResponse = z.object({
   decision: z.enum(["accepted", "requeued", "superseded", "already_final"]),
@@ -658,7 +779,7 @@ export type ProtocolError = z.infer<typeof ProtocolError>;
 
 export const HealthResponse = z.object({
   ok: z.literal(true),
-  protocol: z.object({ min: z.number().int(), max: z.number().int() }),
+  protocol: z.object({ min: z.int(), max: z.int() }),
   coordinatorVersion: z.string(),
 });
 export type HealthResponse = z.infer<typeof HealthResponse>;

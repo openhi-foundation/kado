@@ -51,11 +51,11 @@ const setup = async () => {
     ),
     now: () => now,
   });
-  await coordinator.putPool(
+  await coordinator.pools.put(
     "initech",
     PoolSettings.parse({ mode: "on-demand", slots: 2 }),
   );
-  await coordinator.assignOwner("initech", "initech");
+  await coordinator.pools.assignOwner("initech", "initech");
   const notified: Array<string> = [];
   // GitHub, faked: the callback's code is the login that signed in.
   const access = new CliAccess({

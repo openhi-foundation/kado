@@ -87,7 +87,7 @@ export const BROWSER_LABEL = "browser";
  * ask its build run for the browser. Labels are the team's to set; the
  * card's text is not read.
  */
-export const labelsAskForBrowser = (labels: unknown): boolean =>
-  String(labels ?? "")
+export const labelsAskForBrowser = (labels: string | undefined): boolean =>
+  (labels ?? "")
     .split(",")
     .some((l) => l.trim().toLowerCase() === BROWSER_LABEL);

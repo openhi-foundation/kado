@@ -28,7 +28,9 @@ const memoryLock = (): AccountLock => {
       const deadline = Date.now() + waitMs;
       while (held) {
         if (Date.now() >= deadline) return undefined;
-        await new Promise((wake) => setTimeout(wake, 5));
+        await new Promise((wake) => {
+          setTimeout(wake, 5);
+        });
       }
       held = `lck_${++n}`;
       return held;
@@ -61,7 +63,9 @@ const setup = (initial: AccountSecret | undefined) => {
     async (s) => {
       refreshes.push(s.refreshToken);
       // Slow enough that a second caller is waiting on the lock meanwhile.
-      await new Promise((wake) => setTimeout(wake, 20));
+      await new Promise((wake) => {
+        setTimeout(wake, 20);
+      });
       return answer();
     },
     (line) => logs.push(line),

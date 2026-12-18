@@ -1,11 +1,31 @@
 import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DECOY_KEY_ENV, MIN_DECOY_KEY_BYTES } from "@kado/protocol";
+import {
   containerClonePath,
   inContainerConfig,
+  laptopKeyNames,
   type WorkerConfig,
 } from "@kado/worker";
 import { describe, expect, it } from "bun:test";
-import { laptopModelCredentials, readClaudeLogin } from "../src/claude-login";
-import { laptopWorkerLaunch } from "../src/laptop";
+import {
+  laptopModelCredentials,
+  mergeWorkerEnv,
+  readClaudeLogin,
+  readWorkerEnv,
+  removeWorkerEnvKeys,
+  writeWorkerEnv,
+} from "../src/claude-login";
+import { readServiceInstallConfig } from "../src/commands";
+import { ensureLaptopDecoyKey, laptopWorkerLaunch } from "../src/laptop";
+import { writePendingJoin } from "../src/session";
 import type { ContainerCheck } from "../src/setup";
 
 const config: WorkerConfig = {
@@ -109,6 +129,45 @@ describe("a laptop's worker", () => {
       "--once",
     ]);
   });
+
+  it("forwards KADO_DECOY_KEY by name when set, never placing its value on argv", () => {
+    const decoyKey = "d".repeat(MIN_DECOY_KEY_BYTES);
+    const launch = laptopWorkerLaunch({
+      config,
+      check: ready,
+      home: "/Users/me/.kado",
+      env: { [DECOY_KEY_ENV]: decoyKey },
+    });
+    const env = launch.argv.flatMap((arg, i) =>
+      launch.argv[i - 1] === "-e" ? [arg] : [],
+    );
+    expect(env).toContain(DECOY_KEY_ENV);
+    expect(launch.argv.join(" ")).not.toContain(decoyKey);
+  });
+
+  it("generates and persists a 0600 decoy key in home when unset, and reuses it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kado-laptop-decoy-"));
+    try {
+      const first = ensureLaptopDecoyKey(dir, {});
+      expect(Buffer.byteLength(first)).toBeGreaterThanOrEqual(
+        MIN_DECOY_KEY_BYTES,
+      );
+      const keyPath = join(dir, "decoy-key");
+      expect(readFileSync(keyPath, "utf8").trim()).toBe(first);
+      expect(statSync(keyPath).mode & 0o777).toBe(0o600);
+      expect(ensureLaptopDecoyKey(dir, {})).toBe(first);
+
+      const override = "e".repeat(MIN_DECOY_KEY_BYTES);
+      expect(ensureLaptopDecoyKey(dir, { [DECOY_KEY_ENV]: override })).toBe(
+        override,
+      );
+      expect(() =>
+        ensureLaptopDecoyKey(dir, { [DECOY_KEY_ENV]: "too-short" }),
+      ).toThrow(DECOY_KEY_ENV);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("a laptop's clones inside the worker container", () => {
@@ -210,5 +269,94 @@ describe("a laptop's Claude subscription", () => {
         now: parsed.expiresAt + 1,
       }).env,
     ).toEqual({});
+  });
+
+  it("persists and reads 0600 worker.env for background services and rejects loose permissions", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "kado-env-"));
+    try {
+      const envPath = await writeWorkerEnv(
+        { ANTHROPIC_API_KEY: "sk-ant-test" },
+        dir,
+      );
+      expect(statSync(envPath).mode & 0o777).toBe(0o600);
+      await writeWorkerEnv({ OPENAI_API_KEY: "sk-openai-test" }, dir);
+      expect(
+        await readWorkerEnv(["ANTHROPIC_API_KEY", "OPENAI_API_KEY"], dir),
+      ).toEqual({
+        ANTHROPIC_API_KEY: "sk-ant-test",
+        OPENAI_API_KEY: "sk-openai-test",
+      });
+      // Non-allowlisted keys are ignored.
+      expect(await readWorkerEnv(["ANTHROPIC_API_KEY"], dir)).toEqual({
+        ANTHROPIC_API_KEY: "sk-ant-test",
+      });
+      // Explicit shell env wins over worker.env.
+      expect(
+        mergeWorkerEnv(
+          {
+            ANTHROPIC_API_KEY: "sk-from-file",
+            OPENAI_API_KEY: "sk-openai-from-file",
+          },
+          { ANTHROPIC_API_KEY: "sk-from-shell" },
+        ),
+      ).toEqual({ OPENAI_API_KEY: "sk-openai-from-file" });
+      // Rejects newline injection.
+      await expect(
+        writeWorkerEnv({ ANTHROPIC_API_KEY: "bad\nKEY=evil" }, dir),
+      ).rejects.toThrow(/invalid line breaks/);
+      // Rejects world-readable worker.env.
+      chmodSync(envPath, 0o644);
+      await expect(readWorkerEnv(["ANTHROPIC_API_KEY"], dir)).rejects.toThrow(
+        /chmod 600/,
+      );
+      // Removing a single key keeps remaining keys at 0600; removing the rest deletes the file.
+      chmodSync(envPath, 0o600);
+      expect(await removeWorkerEnvKeys(["ANTHROPIC_API_KEY"], dir)).toEqual([
+        "ANTHROPIC_API_KEY",
+      ]);
+      expect(statSync(envPath).mode & 0o777).toBe(0o600);
+      expect(
+        await readWorkerEnv(["ANTHROPIC_API_KEY", "OPENAI_API_KEY"], dir),
+      ).toEqual({ OPENAI_API_KEY: "sk-openai-test" });
+      expect(await removeWorkerEnvKeys([], dir)).toEqual(["OPENAI_API_KEY"]);
+      expect(
+        await readWorkerEnv(["ANTHROPIC_API_KEY", "OPENAI_API_KEY"], dir),
+      ).toEqual({});
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to pending join.json when reading worker service install config before enrollment", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "kado-service-install-"));
+    try {
+      await writePendingJoin(
+        {
+          requestId: "req_1",
+          pool: "team",
+          config: {
+            kind: "laptop",
+            coordinatorUrl: "https://kado.example.com",
+            machineName: "laptop",
+            repositories: {},
+            claudeLogin: true,
+            localAgent: "claude",
+            localModels: {
+              claude: {
+                baseUrl: "http://127.0.0.1:11434",
+                model: "qwen3",
+                apiKeyEnv: "OLLAMA_API_KEY",
+              },
+            },
+          },
+        },
+        dir,
+      );
+      const existing = await readServiceInstallConfig(dir);
+      expect(existing?.claudeLogin).toBe(true);
+      expect(laptopKeyNames(existing!)).toContain("OLLAMA_API_KEY");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

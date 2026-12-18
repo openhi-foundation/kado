@@ -11,6 +11,7 @@ import type { ArtifactStore } from "../artifacts";
 import type { Coordinator } from "../coordinator";
 import { MAX_PROMPT_CHARS, type ImageModel } from "../images";
 import { imageType, type ScreenshotHost } from "../screenshots";
+import { textValue } from "../text";
 import { Refused, type Tool } from "./assistant";
 
 /** The most picture bytes one call hands back inline, under the API's size limit. */
@@ -118,18 +119,18 @@ export const imageTools = (deps: {
           );
         }
 
-        const prompt = String(input.prompt ?? "").trim();
+        const prompt = textValue.parse(input.prompt ?? "").trim();
         if (!prompt) throw new Refused("say what the picture shows");
         if (prompt.length > MAX_PROMPT_CHARS) {
           throw new Refused(
             `the prompt is ${prompt.length} characters; at most ${MAX_PROMPT_CHARS}`,
           );
         }
-        const mode = String(input.mode ?? "generate");
+        const mode = textValue.parse(input.mode ?? "generate");
         if (!["generate", "variation", "edit"].includes(mode)) {
           throw new Refused("mode is generate, variation or edit");
         }
-        const size = String(input.size ?? "square");
+        const size = textValue.parse(input.size ?? "square");
         if (!(size in SIZES)) {
           throw new Refused("size is square, landscape or portrait");
         }
@@ -139,7 +140,7 @@ export const imageTools = (deps: {
         }
         let source: Buffer | undefined;
         if (mode !== "generate") {
-          const data = String(input.sourceBase64 ?? "");
+          const data = textValue.parse(input.sourceBase64 ?? "");
           if (!data) {
             throw new Refused(
               `${mode} needs source: a PNG or JPEG in the workspace`,
@@ -155,7 +156,7 @@ export const imageTools = (deps: {
               `source is over ${MAX_SOURCE_IMAGE_BYTES / 1024 / 1024} MB`,
             );
           }
-          if (mode === "edit" && !String(input.edit ?? "").trim()) {
+          if (mode === "edit" && !textValue.parse(input.edit ?? "").trim()) {
             throw new Refused("edit says which part of source to change");
           }
         }

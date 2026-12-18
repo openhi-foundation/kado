@@ -1,8 +1,8 @@
 import type { OrgSpend } from "@kado/protocol";
-import type { Coordinator } from "./coordinator";
+import type { BoardRecord } from "./substrate/types/boards";
+import { DEFAULT_MONTHLY_CAP_USD, orgOf } from "./substrate/utils/strings";
 
-/** The cap every organization has until an operator sets its own. */
-export const DEFAULT_MONTHLY_CAP_USD = 100;
+export { DEFAULT_MONTHLY_CAP_USD, orgOf };
 
 /** Share of the cap at which Kado warns, once a month. */
 export const WARN_AT = 0.8;
@@ -12,13 +12,6 @@ export const BUDGET_HOLD = "budget_hold";
 
 /** The calendar month a moment falls in, "YYYY-MM" in UTC. */
 export const monthOf = (at: Date): string => at.toISOString().slice(0, 7);
-
-/**
- * The GitHub organization a run counts against: its repository's owner.
- * Its Kado org's cap covers it.
- */
-export const orgOf = (repository: string): string =>
-  repository.split("/")[0].toLowerCase();
 
 const MONTHS = [
   "January",
@@ -111,6 +104,14 @@ export type ChannelPost = (
   text: string,
 ) => Promise<boolean>;
 
+/** Coordinator slice needed to collect and route monthly budget notices. */
+export interface BudgetNoticeSource {
+  dueBudgetNotices(): Promise<
+    ReadonlyArray<{ readonly kind: "warn" | "cap"; readonly spend: OrgSpend }>
+  >;
+  listBoards(): Promise<ReadonlyArray<BoardRecord>>;
+}
+
 /**
  * Warn each Kado org once a month at 80% of its cap and once at the cap,
  * in the Slack channels Kado checks in on its GitHub organizations' boards
@@ -120,7 +121,7 @@ export type ChannelPost = (
  * Returns how many notices went out.
  */
 export const sendBudgetNotices = async (
-  coordinator: Coordinator,
+  coordinator: BudgetNoticeSource,
   post: ChannelPost,
   log: (line: Record<string, unknown>) => void = (line) =>
     console.log(JSON.stringify(line)),
@@ -160,7 +161,7 @@ export const sendBudgetNotices = async (
 
 /** The Slack channels Kado checks in on these GitHub organizations' boards in. */
 const checkinChannels = async (
-  coordinator: Coordinator,
+  coordinator: Pick<BudgetNoticeSource, "listBoards">,
   orgs: ReadonlyArray<string>,
 ) => {
   const found = new Map<string, { team: string; channel: string }>();

@@ -2,11 +2,13 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { HEADERS, PoolSettings, PROTOCOL_VERSION } from "@kado/protocol";
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { z } from "zod";
 import {
-  AwsPoolCloud,
   Coordinator,
+  CoordinatorError,
   createDocumentClient,
   createTable,
   EgressSync,
@@ -14,13 +16,23 @@ import {
   FileArtifactStore,
   key,
   LOCAL_AWS_CONFIG,
-  md5Crypt,
+  sha512Crypt,
+  stableSalt,
   Router,
   startDynamoDbLocal,
-  type DynamoDbLocal,
-  type EgressConfig,
-  type PoolRecord,
 } from "../src";
+import type {
+  DynamoDbLocal,
+  EgressConfig,
+  EgressControl,
+  EgressRequest,
+  PoolRecord,
+} from "../src";
+import {
+  createEgressSync,
+  installEgressControls,
+  syncEgress,
+} from "../src/egress/runtime";
 
 let dynamo: DynamoDbLocal;
 let tables = 0;
@@ -49,10 +61,10 @@ const installation = async () => {
       await mkdtemp(join(tmpdir(), "kado-art-")),
     ),
   });
-  await c.putPool("acme", PoolSettings.parse({ mode: "on-demand" }));
-  await c.putPool("globex", PoolSettings.parse({ mode: "on-demand" }));
-  await c.assignOwner("acme-co", "acme");
-  await c.assignOwner("globex", "globex");
+  await c.pools.put("acme", PoolSettings.parse({ mode: "on-demand" }));
+  await c.pools.put("globex", PoolSettings.parse({ mode: "on-demand" }));
+  await c.pools.assignOwner("acme-co", "acme");
+  await c.pools.assignOwner("globex", "globex");
   await c.kadoOrgs.create({ id: "acme", name: "Acme" });
   await c.connectKadoOrg(
     "acme",
@@ -65,18 +77,15 @@ const installation = async () => {
 
 /** Records each command a fake AWS client gets, answering with `reply`. */
 const fakeClient = (
-  reply: (name: string, input: Record<string, unknown>) => unknown,
+  reply: (name: string, input: Record<string, unknown>) => object,
 ) => {
   const sent: Array<{ name: string; input: Record<string, unknown> }> = [];
   return {
     sent,
-    send: async (command: unknown) => {
-      const c = command as {
-        constructor: { name: string };
-        input: Record<string, unknown>;
-      };
-      sent.push({ name: c.constructor.name, input: c.input });
-      return reply(c.constructor.name, c.input);
+    send: async (command: { constructor: { name: string }; input: object }) => {
+      const input = command.input as Record<string, unknown>;
+      sent.push({ name: command.constructor.name, input });
+      return reply(command.constructor.name, input);
     },
   };
 };
@@ -139,11 +148,31 @@ const credentialsFor = (pool: PoolRecord) =>
     password: `test-password-${pool.poolId}`,
   });
 
-describe("md5-crypt for Squid's users file", () => {
+describe("sha512-crypt for Squid's users file", () => {
   it("matches the standard algorithm", () => {
-    // openssl passwd -1 -salt saltsalt password
-    expect(md5Crypt("password", "saltsalt")).toBe(
-      "$1$saltsalt$qjXMvbEw8oaL.CzflDtaK/",
+    // openssl passwd -6 -salt saltsalt password
+    expect(sha512Crypt("password", "saltsalt")).toBe(
+      "$6$saltsalt$qFmFH.bQmmtXzyBY0s9v7Oicd2z4XSIecDzlB5KiA2/jctKu9YterLp8wwnSq.qc.eoxqOmSuNp2xS0ktL3nh/",
+    );
+  });
+
+  it("writes $6$ entries Squid-style verification accepts", () => {
+    const password = "a-long-random-pool-password-0123456789";
+    const entry = sha512Crypt(password, stableSalt("pool-1:secret"));
+    expect(entry).toMatch(/^\$6\$[./0-9A-Za-z]{8}\$[./0-9A-Za-z]{86}$/);
+    // crypt(3) verification: hash the candidate with the stored salt.
+    const salt = entry.split("$")[2];
+    expect(sha512Crypt(password, salt)).toBe(entry);
+    expect(sha512Crypt("wrong", salt)).not.toBe(entry);
+  });
+
+  it("handles passwords shorter and longer than one hash block", () => {
+    // openssl passwd -6 -salt 0123456789abcdef <password>
+    expect(sha512Crypt("x".repeat(63), "0123456789abcdef")).toBe(
+      "$6$0123456789abcdef$d93jJ/TiHggjf0uUF742LRYWO09EdhYCT8y6zdQuFl8Dc4d/GaJxI/l7mSclUiy.uFzTHGZXb02QsgDuDtZGy/",
+    );
+    expect(sha512Crypt("x".repeat(65), "0123456789abcdef")).toBe(
+      "$6$0123456789abcdef$ci5XGCFOSR0YoEaPZSAeXyqNZuZ8zdpnCX2qZi6cRWnl1PRJzRUItBAtQ06b.K9x3maCUeeLqLvbWsGwZULH61",
     );
   });
 });
@@ -210,7 +239,7 @@ describe("keeping the egress allowlist in step", () => {
       "dns",
     ]);
     const users = bucket.objects.get("egress/users")!.body;
-    expect(users).toMatch(/^pool-acme:\$1\$[^$]+\$\S+\npool-globex:\$1\$/);
+    expect(users).toMatch(/^pool-acme:\$6\$[^$]+\$\S+\npool-globex:\$6\$/);
     // Only hashes: never the password itself.
     expect(users).not.toContain("test-password");
     const rules = bucket.objects.get("egress/rules.conf")!.body;
@@ -380,191 +409,611 @@ describe("keeping the egress allowlist in step", () => {
   });
 });
 
-describe("a pool's proxy credentials", () => {
-  const cloud = (egress = true) =>
-    new AwsPoolCloud({
-      prefix: "kado",
-      region: "us-east-1",
-      accountId: "123456789012",
-      clusterArn: "arn:cluster",
-      subnetIds: ["subnet-1"],
-      securityGroupId: "sg-1",
-      fileSystemId: "fs-1",
-      fileSystemArn: "arn:fs",
-      image: "img:1",
-      executionRoleArn: "arn:exec",
-      boundaryArn: "arn:boundary",
-      logGroup: "logs",
-      coordinatorUrl: "https://kado",
-      ...(egress
-        ? {
-            egressProxy: "http://proxy.kado-egress.internal:3128",
-            noProxy: "localhost,.efs.us-east-1.amazonaws.com",
-            egressEnforce: false,
-          }
-        : {}),
-    });
-  const pool = {
-    poolId: "acme",
-    mode: "on-demand",
-    slots: 1,
-    cpu: 1024,
-    memory: 4096,
-    idleExitMs: 60_000,
-    status: "active",
-    resources: { secretArn: "arn:secret" },
-    createdAt: "",
-    updatedAt: "",
-  } as unknown as PoolRecord;
+const emptyResolver = () =>
+  fakeClient((name) =>
+    name === "ListFirewallDomainsCommand" ? { Domains: [] } : {},
+  );
 
-  /** A secret store of one secret. */
-  const secretStore = (initial: Record<string, unknown> | undefined) => {
-    let value = initial ? JSON.stringify(initial) : undefined;
-    const client = fakeClient((name, input) => {
-      if (name === "GetSecretValueCommand") {
-        if (value === undefined) {
-          throw Object.assign(new Error("missing"), {
-            name: "ResourceNotFoundException",
-          });
-        }
-        return { SecretString: value };
-      }
-      value = String(input.SecretString);
-      return { ARN: "arn:secret" };
+const emptyFirewall = () =>
+  fakeClient(() => ({
+    UpdateToken: "token-1",
+    RuleGroup: { RulesSource: { RulesString: "pass tls old" } },
+  }));
+
+describe("product egress controls on EgressSync", () => {
+  it("keeps allowed hosts in poolLists() and sync() when controls return allow: true", async () => {
+    const c = await installation();
+    const seen: Array<EgressRequest> = [];
+    const bucket = fakeBucket();
+    const resolver = emptyResolver();
+    const allowAll: EgressControl = {
+      name: "allow-all",
+      check: (request) => {
+        seen.push(request);
+        return { allow: true };
+      },
+    };
+    const sync = new EgressSync({
+      config: config(),
+      coordinator: c,
+      credentials: credentialsFor,
+      egressControls: [allowAll],
+      s3: bucket.client,
+      resolver,
     });
-    return { client, read: () => JSON.parse(value ?? "{}") };
+    const lists = Object.fromEntries(
+      (await sync.poolLists()).map((l) => [l.pool.poolId, l.hosts]),
+    );
+    expect(lists.acme).toContain("qa.acme.example");
+    expect(lists.acme).toContain("github.com");
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((r) => r.purpose === "allowlist")).toBe(true);
+    expect(seen.every((r) => !r.protectedData)).toBe(true);
+    expect(await sync.sync()).toEqual([
+      "proxy:users",
+      "proxy:rules.conf",
+      "dns",
+    ]);
+    expect(bucket.objects.get("egress/rules.conf")?.body).toContain(
+      "^qa\\.acme\\.example$",
+    );
+  });
+
+  it("blocks and logs refused extra and base hosts across Squid, Firewall, and DNS", async () => {
+    const c = await installation();
+    const bucket = fakeBucket();
+    const resolver = emptyResolver();
+    const firewall = emptyFirewall();
+    const logs: Array<{ message: string; data?: Record<string, unknown> }> = [];
+    const blockHosts: EgressControl = {
+      name: "host-policy",
+      check: (request) =>
+        request.host === "qa.acme.example" || request.host === "pypi.org"
+          ? { allow: false, reason: "disallowed destination" }
+          : { allow: true },
+    };
+    const proxySync = new EgressSync({
+      config: config(),
+      coordinator: c,
+      credentials: credentialsFor,
+      egressControls: [blockHosts],
+      s3: bucket.client,
+      resolver,
+      log: (message, data) => logs.push({ message, data }),
+    });
+    const lists = Object.fromEntries(
+      (await proxySync.poolLists()).map((l) => [l.pool.poolId, l.hosts]),
+    );
+    expect(lists.acme).not.toContain("qa.acme.example");
+    expect(lists.acme).not.toContain("pypi.org");
+    expect(lists.globex).not.toContain("pypi.org");
+    expect(lists.acme).toContain("github.com");
+    expect(logs).toContainEqual({
+      message: "egress host refused",
+      data: {
+        poolId: "acme",
+        owner: "acme-co",
+        host: "qa.acme.example",
+        reason: "host-policy: disallowed destination",
+      },
+    });
+    await proxySync.sync();
+    const rules = bucket.objects.get("egress/rules.conf")?.body ?? "";
+    expect(rules).not.toContain("qa\\.acme\\.example");
+    expect(rules).not.toContain("pypi\\.org");
+    expect(rules).toContain("github\\.com");
+    const dnsUpdate = resolver.sent.find(
+      (s) => s.name === "UpdateFirewallDomainsCommand",
+    );
+    const dnsDomains = dnsUpdate?.input.Domains as Array<string> | undefined;
+    expect(dnsDomains).not.toContain("qa.acme.example");
+    expect(dnsDomains).not.toContain("pypi.org");
+    expect(dnsDomains).toContain("github.com");
+    const fwSync = new EgressSync({
+      config: config({
+        mode: "firewall",
+        bucket: undefined,
+        ruleGroupArn:
+          "arn:aws:network-firewall:us-east-1:1:stateful-rulegroup/kado-egress",
+      }),
+      coordinator: c,
+      egressControls: [blockHosts],
+      firewall,
+      resolver: emptyResolver(),
+    });
+    await fwSync.sync();
+    const fwUpdate = firewall.sent.find(
+      (s) => s.name === "UpdateRuleGroupCommand",
+    );
+    const rulesString = JSON.stringify(fwUpdate?.input ?? {});
+    expect(rulesString).not.toContain("qa.acme.example");
+    expect(rulesString).not.toContain("pypi.org");
+  });
+
+  it("isolates base-host refusals per pool in Squid when one owner is protected", async () => {
+    const c = await installation();
+    const bucket = fakeBucket();
+    const seen: Array<EgressRequest> = [];
+    const noPypiForProtected: EgressControl = {
+      name: "protected-egress",
+      check: (request) => {
+        seen.push(request);
+        return request.protectedData && request.host === "pypi.org"
+          ? { allow: false, reason: "protected data cannot reach pypi" }
+          : { allow: true };
+      },
+    };
+    const sync = new EgressSync({
+      config: config({ dnsDomainListId: undefined }),
+      coordinator: c,
+      credentials: credentialsFor,
+      egressControls: [noPypiForProtected],
+      protectedOwner: (owner) => owner === "acme-co",
+      s3: bucket.client,
+    });
+    const lists = Object.fromEntries(
+      (await sync.poolLists()).map((l) => [l.pool.poolId, l.hosts]),
+    );
+    expect(lists.acme).not.toContain("pypi.org");
+    expect(lists.globex).toContain("pypi.org");
+    expect(seen.some((r) => r.owner === "acme-co" && r.protectedData)).toBe(
+      true,
+    );
+    expect(seen.some((r) => r.owner === "globex" && !r.protectedData)).toBe(
+      true,
+    );
+    await sync.sync();
+    const rules = bucket.objects.get("egress/rules.conf")?.body ?? "";
+    expect(rules).toContain("acl kado_user_2 proxy_auth pool-globex");
+    expect(rules).not.toContain("kado_base dstdom_regex -n -i ^pypi\\.org$");
+    expect(rules).toContain("kado_hosts_2 dstdom_regex -n -i ^pypi\\.org$");
+  });
+
+  it("propagates a throwing EgressControl and blocks poolLists() and sync() before writing AWS targets", async () => {
+    const c = await installation();
+    const bucket = fakeBucket();
+    const resolver = emptyResolver();
+    const firewall = emptyFirewall();
+    const broken: EgressControl = {
+      name: "broken-control",
+      check: () => {
+        throw new Error("egress policy service unavailable");
+      },
+    };
+    const proxySync = new EgressSync({
+      config: config(),
+      coordinator: c,
+      credentials: credentialsFor,
+      egressControls: [broken],
+      s3: bucket.client,
+      resolver,
+    });
+    await expect(proxySync.poolLists()).rejects.toThrow(
+      "egress policy service unavailable",
+    );
+    await expect(proxySync.sync()).rejects.toThrow(
+      "egress policy service unavailable",
+    );
+    expect(bucket.client.sent).toEqual([]);
+    expect(resolver.sent).toEqual([]);
+    const fwSync = new EgressSync({
+      config: config({
+        mode: "firewall",
+        bucket: undefined,
+        ruleGroupArn:
+          "arn:aws:network-firewall:us-east-1:1:stateful-rulegroup/kado-egress",
+      }),
+      coordinator: c,
+      egressControls: [broken],
+      firewall,
+      resolver,
+    });
+    await expect(fwSync.sync()).rejects.toThrow(
+      "egress policy service unavailable",
+    );
+    expect(firewall.sent).toEqual([]);
+    expect(resolver.sent).toEqual([]);
+  });
+
+  it("still consults egressControls when an active pool has zero owners", async () => {
+    const c = await installation();
+    await c.pools.put("unowned", PoolSettings.parse({ mode: "on-demand" }));
+    const seenOwners: Array<string> = [];
+    const control: EgressControl = {
+      name: "unowned-check",
+      check: (request) => {
+        seenOwners.push(request.owner);
+        return request.host === "pypi.org"
+          ? { allow: false, reason: "no pypi" }
+          : { allow: true };
+      },
+    };
+    const sync = new EgressSync({
+      config: config(),
+      coordinator: c,
+      egressControls: [control],
+    });
+    const lists = Object.fromEntries(
+      (await sync.poolLists()).map((l) => [l.pool.poolId, l.hosts]),
+    );
+    expect(lists.unowned).not.toContain("pypi.org");
+    expect(seenOwners).toContain("");
+  });
+
+  it("filters base hosts through egressControls even when there are zero active pools", async () => {
+    const bucket = fakeBucket();
+    const resolver = emptyResolver();
+    const blockPypi: EgressControl = {
+      name: "no-pypi",
+      check: (request) =>
+        request.host === "pypi.org"
+          ? { allow: false, reason: "pypi blocked" }
+          : { allow: true },
+    };
+    const sync = new EgressSync({
+      config: config(),
+      coordinator: {
+        pools: {
+          list: async () => [],
+          ownersFor: async () => [],
+        } as unknown as Coordinator["pools"],
+        guard: { egressForOwners: async () => [] },
+      },
+      credentials: credentialsFor,
+      egressControls: [blockPypi],
+      s3: bucket.client,
+      resolver,
+    });
+    expect(await sync.sync()).toEqual([
+      "proxy:users",
+      "proxy:rules.conf",
+      "dns",
+    ]);
+    const rules = bucket.objects.get("egress/rules.conf")?.body ?? "";
+    expect(rules).not.toContain("pypi\\.org");
+    expect(rules).toContain("github\\.com");
+    const dnsUpdate = resolver.sent.find(
+      (s) => s.name === "UpdateFirewallDomainsCommand",
+    );
+    const dnsDomains = dnsUpdate?.input.Domains as Array<string> | undefined;
+    expect(dnsDomains).not.toContain("pypi.org");
+    expect(dnsDomains).toContain("github.com");
+  });
+});
+
+const updatedDnsDomains = (
+  resolver: ReturnType<typeof emptyResolver>,
+): Array<string> => {
+  const update = resolver.sent.find(
+    (s) => s.name === "UpdateFirewallDomainsCommand",
+  );
+
+  return z.array(z.string()).parse(update?.input.Domains);
+};
+
+const firewallRuleInput = (firewall: ReturnType<typeof emptyFirewall>) =>
+  JSON.stringify(
+    firewall.sent.find((s) => s.name === "UpdateRuleGroupCommand")?.input ?? {},
+  );
+
+describe("runtime egress control wiring", () => {
+  afterEach(() => {
+    installEgressControls(undefined);
+  });
+
+  const regulatedControl: EgressControl = {
+    name: "regulated-egress",
+    check: (request) => {
+      if (request.protectedData && request.host === "pypi.org") {
+        return { allow: false, reason: "protected owner blocked" };
+      }
+
+      if (request.host === "qa.acme.example") {
+        return { allow: false, reason: "custom host blocked" };
+      }
+
+      return { allow: true };
+    },
   };
 
-  it("are made once and kept in the pool's secret beside the slots", async () => {
-    const aws = cloud();
-    const store = secretStore({
-      slots: { "1": { workerId: "w", token: "t" } },
+  const proxyEnv: NodeJS.ProcessEnv = {
+    KADO_EGRESS_MODE: "proxy",
+    KADO_EGRESS_ENFORCE: "1",
+    AWS_REGION: "us-east-1",
+    KADO_COORDINATOR_URL: "https://api.dev.kado.example",
+    KADO_EGRESS_BUCKET: "rules",
+    KADO_EGRESS_PREFIX: "egress/",
+    KADO_EGRESS_DNS_LIST_ID: "rslvr-fdl-1",
+    KADO_EGRESS_DNS_EXTRA: "*.efs.us-east-1.amazonaws.com",
+  };
+
+  const firewallEnv: NodeJS.ProcessEnv = {
+    KADO_EGRESS_MODE: "firewall",
+    KADO_EGRESS_ENFORCE: "1",
+    AWS_REGION: "us-east-1",
+    KADO_COORDINATOR_URL: "https://api.dev.kado.example",
+    KADO_EGRESS_RULE_GROUP_ARN:
+      "arn:aws:network-firewall:us-east-1:1:stateful-rulegroup/kado-egress",
+    KADO_EGRESS_DNS_LIST_ID: "rslvr-fdl-1",
+    KADO_EGRESS_DNS_EXTRA: "*.efs.us-east-1.amazonaws.com",
+  };
+
+  it("keeps default open-source behavior when no controls or egress mode are configured", async () => {
+    const c = await installation();
+
+    expect(createEgressSync({ coordinator: c, env: {} })).toBeUndefined();
+    await syncEgress(undefined);
+
+    const bucket = fakeBucket();
+    const resolver = emptyResolver();
+    const sync = createEgressSync({
+      coordinator: c,
+      credentials: credentialsFor,
+      s3: bucket.client,
+      resolver,
+      env: proxyEnv,
     });
-    (aws as unknown as { secrets: unknown }).secrets = store.client;
-    const first = await aws.proxyCredentials(pool);
-    expect(first?.user).toBe("pool-acme");
-    expect(first?.password.length).toBeGreaterThanOrEqual(32);
-    expect(store.read().slots["1"].workerId).toBe("w");
-    expect(await aws.proxyCredentials(pool)).toEqual(first);
-    // New slots keep the same credentials.
-    await aws.writeIdentities(pool, { "2": { workerId: "w2", token: "t2" } });
-    expect(store.read()).toEqual({
-      slots: { "2": { workerId: "w2", token: "t2" } },
-      proxy: first,
+
+    expect(sync).toBeDefined();
+    await syncEgress(sync);
+
+    const rules = bucket.objects.get("egress/rules.conf")?.body ?? "";
+
+    expect(rules).toContain("^qa\\.acme\\.example$");
+    expect(rules).toContain("pypi\\.org");
+
+    const failingBucket = fakeBucket(500);
+    const failingResolver = emptyResolver();
+    const failingSync = createEgressSync({
+      coordinator: c,
+      credentials: credentialsFor,
+      s3: failingBucket.client,
+      resolver: failingResolver,
+      env: proxyEnv,
     });
+
+    await syncEgress(failingSync);
+    expect(failingBucket.objects.size).toBe(0);
+    expect(failingResolver.sent.map((s) => s.name)).toContain(
+      "UpdateFirewallDomainsCommand",
+    );
   });
 
-  it("survive a slot update that runs beside the first sync", async () => {
-    const aws = cloud();
-    const store = secretStore({ slots: {} });
-    (aws as unknown as { secrets: unknown }).secrets = store.client;
-    const [credentials] = await Promise.all([
-      aws.proxyCredentials(pool),
-      aws.writeIdentities(pool, { "1": { workerId: "w", token: "t" } }),
+  it("allows hosts when installed controls permit them", async () => {
+    const c = await installation();
+    const seen: Array<EgressRequest> = [];
+    const bucket = fakeBucket();
+    const resolver = emptyResolver();
+
+    installEgressControls([
+      {
+        name: "allow-all",
+        check: (request) => {
+          seen.push(request);
+
+          return { allow: true };
+        },
+      },
     ]);
-    expect(credentials?.user).toBe("pool-acme");
-    expect(store.read()).toEqual({
-      slots: { "1": { workerId: "w", token: "t" } },
-      proxy: credentials,
+
+    const sync = createEgressSync({
+      coordinator: c,
+      credentials: credentialsFor,
+      s3: bucket.client,
+      resolver,
+      env: proxyEnv,
     });
+
+    await syncEgress(sync);
+
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((r) => r.purpose === "allowlist")).toBe(true);
+    expect(bucket.objects.get("egress/rules.conf")?.body).toContain(
+      "^qa\\.acme\\.example$",
+    );
+    expect(
+      resolver.sent.some((s) => s.name === "UpdateFirewallDomainsCommand"),
+    ).toBe(true);
   });
 
-  it("aren't made without an egress proxy", async () => {
-    const aws = cloud(false);
-    const store = secretStore({ slots: {} });
-    (aws as unknown as { secrets: unknown }).secrets = store.client;
-    expect(await aws.proxyCredentials(pool)).toBeUndefined();
-    await aws.writeIdentities(pool, {});
-    expect(store.read()).toEqual({ slots: {} });
-  });
+  it("blocks refused hosts across Squid, Firewall, and DNS with protectedOwner isolation", async () => {
+    const c = await installation();
+    const bucket = fakeBucket();
+    const proxyResolver = emptyResolver();
+    const fwResolver = emptyResolver();
+    const firewall = emptyFirewall();
+    const logged: Array<{ message: string; data?: Record<string, unknown> }> =
+      [];
 
-  it("aren't in the task definition: only the proxy's address is", async () => {
-    const aws = cloud();
-    const ecs = fakeClient(() => ({
-      taskDefinition: { taskDefinitionArn: "arn:td" },
-    }));
-    (aws as unknown as { ecs: unknown }).ecs = ecs;
-    await aws.registerTaskDefinition(pool, {
-      roleArn: "arn:role",
-      secretArn: "arn:secret",
-      accessPointId: "fsap",
-      accessPointArn: "arn:ap",
+    installEgressControls([regulatedControl], {
+      protectedOwner: (owner) => owner === "acme-co",
     });
-    const env = Object.fromEntries(
-      (
-        ecs.sent[0].input as {
-          containerDefinitions: Array<{
-            environment: Array<{ name: string; value: string }>;
-          }>;
-        }
-      ).containerDefinitions[0].environment.map((e) => [e.name, e.value]),
+
+    const proxySync = createEgressSync({
+      coordinator: c,
+      credentials: credentialsFor,
+      s3: bucket.client,
+      resolver: proxyResolver,
+      env: proxyEnv,
+      log: (message, data) => logged.push({ message, data }),
+    });
+
+    await syncEgress(proxySync);
+
+    const rules = bucket.objects.get("egress/rules.conf")?.body;
+
+    expect(rules).not.toContain("qa\\.acme\\.example");
+    expect(rules).not.toContain("kado_base dstdom_regex -n -i ^pypi\\.org$");
+    expect(rules).toContain("kado_hosts_2 dstdom_regex -n -i ^pypi\\.org$");
+    expect(logged).toContainEqual({
+      message: "egress host refused",
+      data: {
+        poolId: "acme",
+        owner: "acme-co",
+        host: "qa.acme.example",
+        reason: "regulated-egress: custom host blocked",
+      },
+    });
+
+    const proxyDns = updatedDnsDomains(proxyResolver);
+
+    expect(proxyDns).not.toContain("qa.acme.example");
+    expect(proxyDns).toContain("github.com");
+
+    const fwSync = createEgressSync({
+      coordinator: c,
+      firewall,
+      resolver: fwResolver,
+      env: firewallEnv,
+    });
+
+    await syncEgress(fwSync);
+    expect(firewallRuleInput(firewall)).not.toContain("qa.acme.example");
+
+    const fwDns = updatedDnsDomains(fwResolver);
+
+    expect(fwDns).not.toContain("qa.acme.example");
+    expect(fwDns).toContain("github.com");
+
+    installEgressControls(undefined);
+
+    const resetBucket = fakeBucket();
+    const resetSync = createEgressSync({
+      coordinator: c,
+      credentials: credentialsFor,
+      s3: resetBucket.client,
+      resolver: emptyResolver(),
+      env: proxyEnv,
+    });
+
+    await syncEgress(resetSync);
+    expect(resetBucket.objects.get("egress/rules.conf")?.body).toContain(
+      "^qa\\.acme\\.example$",
     );
-    expect(env.KADO_EGRESS_PROXY).toBe(
-      "http://proxy.kado-egress.internal:3128",
-    );
-    expect(env.KADO_EGRESS_NO_PROXY).toContain(".efs.us-east-1.amazonaws.com");
-    expect(env.KADO_EGRESS_ENFORCE).toBe("0");
-    expect(env.HTTPS_PROXY).toBeUndefined();
-    expect(JSON.stringify(env)).not.toContain("@");
-    expect(aws.fingerprint(pool)).not.toBe(cloud(false).fingerprint(pool));
   });
 
-  it("tell the workers' guard whether egress enforces in firewall mode too, and nothing when open", async () => {
-    const envOf = async (
-      extra: Partial<ConstructorParameters<typeof AwsPoolCloud>[0]>,
-    ) => {
-      const aws = new AwsPoolCloud({
-        ...(cloud(false) as unknown as { config: object }).config,
-        ...extra,
-      } as ConstructorParameters<typeof AwsPoolCloud>[0]);
-      const ecs = fakeClient(() => ({
-        taskDefinition: { taskDefinitionArn: "arn:td" },
-      }));
-      (aws as unknown as { ecs: unknown }).ecs = ecs;
-      await aws.registerTaskDefinition(pool, {
-        roleArn: "arn:role",
-        secretArn: "arn:secret",
-        accessPointId: "fsap",
-        accessPointArn: "arn:ap",
-      });
-      return Object.fromEntries(
-        (
-          ecs.sent[0].input as {
-            containerDefinitions: Array<{
-              environment: Array<{ name: string; value: string }>;
-            }>;
-          }
-        ).containerDefinitions[0].environment.map((e) => [e.name, e.value]),
-      );
-    };
-    expect(
-      (await envOf({ egressMode: "firewall", egressEnforce: false }))
-        .KADO_EGRESS_ENFORCE,
-    ).toBe("0");
-    expect(
-      (await envOf({ egressMode: "firewall", egressEnforce: true }))
-        .KADO_EGRESS_ENFORCE,
-    ).toBe("1");
-    expect((await envOf({})).KADO_EGRESS_ENFORCE).toBeUndefined();
-  });
+  it("propagates throwing controls, AggregateError controls, throwing protectedOwner, and CoordinatorError fail-closed", async () => {
+    const c = await installation();
+    const bucket = fakeBucket();
+    const resolver = emptyResolver();
+    const firewall = emptyFirewall();
 
-  it("go with workers that have no public IP behind the firewall", async () => {
-    const aws = new AwsPoolCloud({
-      ...(cloud(false) as unknown as { config: object }).config,
-      assignPublicIp: false,
-    } as ConstructorParameters<typeof AwsPoolCloud>[0]);
-    const ecs = fakeClient(() => ({ failures: [] }));
-    (aws as unknown as { ecs: unknown }).ecs = ecs;
-    await aws.runTask(pool, "arn:td", 1);
-    expect(
-      (
-        ecs.sent[0].input as {
-          networkConfiguration: {
-            awsvpcConfiguration: { assignPublicIp: string };
-          };
-        }
-      ).networkConfiguration.awsvpcConfiguration.assignPublicIp,
-    ).toBe("DISABLED");
+    installEgressControls([
+      {
+        name: "broken-control",
+        check: () => {
+          throw new Error("egress policy service unavailable");
+        },
+      },
+    ]);
+
+    const brokenSync = createEgressSync({
+      coordinator: c,
+      credentials: credentialsFor,
+      s3: bucket.client,
+      resolver,
+      firewall,
+      env: proxyEnv,
+    });
+
+    await expect(syncEgress(brokenSync)).rejects.toThrow(
+      "egress policy service unavailable",
+    );
+    expect(bucket.client.sent).toEqual([]);
+    expect(resolver.sent).toEqual([]);
+    expect(firewall.sent).toEqual([]);
+
+    installEgressControls([
+      {
+        name: "aggregate-throw",
+        check: () => {
+          throw new AggregateError(
+            [new Error("nested")],
+            "egress allowlist sync failed for proxy",
+          );
+        },
+      },
+    ]);
+
+    const aggSync = createEgressSync({
+      coordinator: c,
+      credentials: credentialsFor,
+      s3: bucket.client,
+      resolver,
+      env: proxyEnv,
+    });
+
+    await expect(syncEgress(aggSync)).rejects.toThrow(
+      "egress allowlist sync failed for proxy",
+    );
+    expect(bucket.client.sent).toEqual([]);
+    expect(resolver.sent).toEqual([]);
+
+    installEgressControls([
+      {
+        name: "primitive-throw",
+        check: () => {
+          throw "egress allowlist sync failed for proxy";
+        },
+      },
+    ]);
+
+    const primitiveSync = createEgressSync({
+      coordinator: c,
+      credentials: credentialsFor,
+      s3: bucket.client,
+      resolver,
+      firewall,
+      env: proxyEnv,
+    });
+
+    await expect(syncEgress(primitiveSync)).rejects.toBe(
+      "egress allowlist sync failed for proxy",
+    );
+    expect(bucket.client.sent).toEqual([]);
+    expect(resolver.sent).toEqual([]);
+    expect(firewall.sent).toEqual([]);
+
+    installEgressControls(
+      [
+        {
+          name: "allow",
+          check: () => ({ allow: true }),
+        },
+      ],
+      {
+        protectedOwner: () => {
+          throw new Error("owner protection store unavailable");
+        },
+      },
+    );
+
+    const ownerFailSync = createEgressSync({
+      coordinator: c,
+      credentials: credentialsFor,
+      s3: bucket.client,
+      resolver,
+      env: proxyEnv,
+    });
+
+    await expect(syncEgress(ownerFailSync)).rejects.toThrow(
+      "owner protection store unavailable",
+    );
+    expect(bucket.client.sent).toEqual([]);
+    expect(resolver.sent).toEqual([]);
+
+    const coordError = new CoordinatorError(
+      "forbidden",
+      "egress policy denied",
+    );
+
+    await expect(
+      syncEgress({
+        sync: async () => {
+          throw coordError;
+        },
+      }),
+    ).rejects.toBe(coordError);
   });
 });
 
@@ -587,7 +1036,9 @@ describe("a Kado org's egress list", () => {
         /AWS service name.*VPC endpoints/,
       );
     }
-    expect(await c.egressForOwners(["acme-co"])).toEqual(["qa.acme.example"]);
+    expect(await c.guard.egressForOwners(["acme-co"])).toEqual([
+      "qa.acme.example",
+    ]);
   });
 
   it("refuses wildcards on a public suffix, which would open DNS for every pool", async () => {
@@ -614,7 +1065,7 @@ describe("a Kado org's egress list", () => {
       add: ["acme.github.io", "*.acme.dev", "staging.acme.vercel.app"],
     });
     c.kadoOrgs.forget();
-    expect((await c.egressForOwners(["acme-co"])).sort()).toEqual([
+    expect((await c.guard.egressForOwners(["acme-co"])).sort()).toEqual([
       "*.acme.dev",
       "acme.github.io",
       "qa.acme.example",
@@ -629,7 +1080,7 @@ describe("a Kado org's egress list", () => {
     await c.kadoOrgs.setEgress(org.id, {});
     await (
       c as unknown as {
-        client: { send(command: unknown): Promise<unknown> };
+        client: DynamoDBDocumentClient;
         tableName: string;
       }
     ).client.send(
@@ -673,7 +1124,7 @@ describe("a worker's own egress allowlist", () => {
       return res.body as { hosts: Array<string> };
     };
 
-    const { token: poolToken } = await c.enrollSlot("acme", 1, versions);
+    const { token: poolToken } = await c.pools.enrollSlot("acme", 1, versions);
     const pooled = await get(poolToken, { owners: "globex" });
     expect(pooled.hosts).toContain("qa.acme.example");
     expect(pooled.hosts).toContain("github.com");
@@ -707,5 +1158,77 @@ describe("a worker's own egress allowlist", () => {
     expect((await get(poolToken, { owners: "initech" })).hosts).not.toContain(
       "qa.initech.example",
     );
+  });
+
+  it("never lets POST /v1/claim conversationsFor leak another tenant's egress hosts", async () => {
+    const c = await installation();
+    await c.kadoOrgs.create({ id: "globex", name: "Globex" });
+    await c.connectKadoOrg(
+      "globex",
+      { provider: "github", accountId: "globex" },
+      "admin",
+    );
+    await c.setKadoOrgEgress("globex", { add: ["qa.globex.example"] });
+
+    await c.kadoOrgs.create({ id: "initech", name: "Initech" });
+    await c.connectKadoOrg(
+      "initech",
+      { provider: "github", accountId: "initech" },
+      "admin",
+    );
+    await c.setKadoOrgEgress("initech", { add: ["qa.initech.example"] });
+    c.kadoOrgs.forget();
+
+    const router = new Router({
+      coordinator: c,
+      adminToken: async () => "admin-secret",
+    });
+    const claim = async (token: string, conversationsFor: Array<string>) => {
+      const res = await router.handle({
+        method: "POST",
+        path: "/v1/claim",
+        headers: {
+          authorization: `Bearer ${token}`,
+          [HEADERS.protocolVersion]: String(PROTOCOL_VERSION),
+        },
+        body: JSON.stringify({
+          profiles: [{ id: "claude", agent: "claude" }],
+          conversationsFor,
+        }),
+      });
+      expect(res.status).toBe(200);
+    };
+    const egress = async (token: string) => {
+      const res = await router.handle({
+        method: "GET",
+        path: "/v1/egress",
+        headers: {
+          authorization: `Bearer ${token}`,
+          [HEADERS.protocolVersion]: String(PROTOCOL_VERSION),
+        },
+      });
+      expect(res.status).toBe(200);
+      return z.object({ hosts: z.array(z.string()) }).parse(res.body).hosts;
+    };
+
+    const { token: poolToken } = await c.pools.enrollSlot("acme", 1, versions);
+    await claim(poolToken, ["globex", "initech"]);
+    const pooledHosts = await egress(poolToken);
+    expect(pooledHosts).toContain("qa.acme.example");
+    expect(pooledHosts).not.toContain("qa.globex.example");
+    expect(pooledHosts).not.toContain("qa.initech.example");
+
+    const { code } = await c.createGrant();
+    const { token: laptopToken } = await c.enroll({
+      grant: code,
+      machineName: "laptop",
+      platform: "darwin",
+      versions,
+    });
+    await claim(laptopToken, ["acme-co", "GLOBEX", "initech"]);
+    const laptopHosts = await egress(laptopToken);
+    expect(laptopHosts).toContain("qa.initech.example");
+    expect(laptopHosts).not.toContain("qa.acme.example");
+    expect(laptopHosts).not.toContain("qa.globex.example");
   });
 });

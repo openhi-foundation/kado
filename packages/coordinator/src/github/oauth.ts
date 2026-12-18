@@ -1,5 +1,8 @@
+import type { Permission } from "../substrate/types/github";
 import { AccountTokenError, requestToken } from "./account";
 import type { GitHubApp } from "./app";
+
+export { atLeast, type Permission } from "../substrate/types/github";
 
 /**
  * People signing in to the Kado App on the web, to prove their GitHub
@@ -47,22 +50,6 @@ export class GitHubUserSignIn {
     return login;
   }
 }
-
-export type Permission =
-  "admin" | "maintain" | "write" | "triage" | "read" | "none";
-
-const RANK: Record<Permission, number> = {
-  none: 0,
-  read: 1,
-  triage: 2,
-  write: 3,
-  maintain: 4,
-  admin: 5,
-};
-
-/** Whether a permission is at least another. */
-export const atLeast = (have: Permission, need: Permission) =>
-  RANK[have] >= RANK[need];
 
 /**
  * A person's access to a repository, as the App's installation sees it:

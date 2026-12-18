@@ -3,7 +3,7 @@
 #
 # The development environment comes in layers, so nothing is rebuilt per task:
 # - This image: what nearly every repository needs. git, Node 24 and npm, Bun
-#   (bun and bunx), pnpm through corepack, a C toolchain and make, Python 3,
+#   (bun and bunx), standalone pnpm, a C toolchain and make, Python 3,
 #   a JDK, jq, ripgrep, curl, unzip, the GitHub CLI, and mise. No JAVA_HOME:
 #   Java tools find `java` on PATH, where a repository's pinned JDK (through
 #   mise) comes first; the worker passes mise's JAVA_HOME when it sets one.
@@ -25,23 +25,53 @@
 # worker's own environment in /proc is another user's, so the agent can't
 # read the task role's credentials URI or Kado's model keys.
 
-ARG BUN_IMAGE=oven/bun:1.4.0
-ARG NODE_IMAGE=node:24-bookworm-slim
+# Built-in BuildKit frontend is used intentionally (no `# syntax=docker/dockerfile:1`)
+# so builds never pull `docker.io/docker/dockerfile:1` from Docker Hub.
+ARG NODE_IMAGE=public.ecr.aws/docker/library/node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+ARG BUN_VERSION=1.4.0
+ARG BUN_SHA256_X64=184fb4595f0d401a217cf7c78c1bc430ba83314dab7a8b94805babbf7fa7097f
+ARG BUN_SHA256_ARM64=4b1a332ee861983eb93bcfe6f770fff94e3e31b2c388bdaea3c8ed35e58eed0e
 
-FROM ${BUN_IMAGE} AS bun
+FROM ${NODE_IMAGE} AS bun
+ARG TARGETARCH
+ARG BUN_VERSION
+ARG BUN_SHA256_X64
+ARG BUN_SHA256_ARM64
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+ && printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+ && target_arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && case "$target_arch" in \
+      amd64) build="x64-baseline"; sha256="$BUN_SHA256_X64" ;; \
+      arm64) build="aarch64"; sha256="$BUN_SHA256_ARM64" ;; \
+      *) echo "unsupported arch: ${target_arch}" >&2; exit 1 ;; \
+    esac \
+ && zip="bun-linux-${build}.zip" \
+ && cd /tmp \
+ && curl -fsSLO --retry 5 "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${zip}" \
+ && echo "${sha256}  ${zip}" | sha256sum -c - \
+ && unzip -q "${zip}" \
+ && install -m 0755 "bun-linux-${build}/bun" /usr/local/bin/bun \
+ && rm -rf "${zip}" "bun-linux-${build}"
 
 FROM ${NODE_IMAGE} AS build
-COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+COPY --link --from=bun /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /app
 COPY package.json bun.lock bunfig.toml ./
 COPY packages/protocol/package.json packages/protocol/
 COPY packages/agents/package.json packages/agents/
+COPY packages/product/package.json packages/product/
 COPY packages/coordinator/package.json packages/coordinator/
+COPY packages/aws/package.json packages/aws/
 COPY packages/worker/package.json packages/worker/
 COPY packages/cli/package.json packages/cli/
 COPY tests/scenarios/package.json tests/scenarios/
 COPY infra/cdk/package.json infra/cdk/
-RUN bun install --frozen-lockfile --filter '@kado/cli'
+RUN --mount=type=cache,target=/root/.bun/install/cache \
+    bun install --frozen-lockfile --filter '@kado/cli'
 COPY packages packages
 # The image is the public build: when building from kado-cloud, strip any
 # hosted-only packages/* paths listed in public-paths (absent in public kado).
@@ -52,17 +82,23 @@ RUN for p in protocol agents coordinator worker cli; do \
     done
 
 FROM ${NODE_IMAGE}
-# Agent CLIs at versions published at least a week before this was written.
+# Default 7-day soak policy: agent CLI and tool versions default to releases
+# published at least 7 days before pinning. Explicit security/EOL exceptions:
+# - CLAUDE_CODE_VERSION=2.1.345: `stable` channel pin avoiding 2.1.346-2.1.348
+#   beta-header/retry regressions.
+# - CODEX_VERSION=0.177.4: required for nested `apply_patch` security hook
+#   interception and wire-compatibility fixes.
+# - OPENCODE_VERSION=v2.5.1: V1 1.19.x EOL exception.
 # Claude Code is under Anthropic's proprietary terms, so the published image
 # doesn't carry it: the worker installs this version onto its own disk
 # (/usr/local/lib/kado-claude, root's, the agent only runs it) each time it starts. Kado's own, unpublished image is
 # built with AGENTS='claude,codex,opencode' (or 'all') and bundles it.
-ARG CLAUDE_CODE_VERSION=2.1.303
+ARG CLAUDE_CODE_VERSION=2.1.345
 # Comma-separated agent CLIs baked into the image: claude, codex, opencode,
 # or all. The default carries only the open-source ones.
 ARG AGENTS=codex,opencode
-ARG CODEX_VERSION=0.163.0
-ARG OPENCODE_VERSION=1.19.3
+ARG CODEX_VERSION=0.177.4
+ARG OPENCODE_VERSION=v2.5.1
 # The Playwright MCP server QA runs use, published 2026-09-28, at least two
 # weeks before it was pinned; keep it in step with PLAYWRIGHT_MCP_VERSION in
 # packages/agents/src/claude-code.ts. Its own Playwright installs Chromium
@@ -135,6 +171,7 @@ RUN apt-get update \
  && chmod 0440 /etc/sudoers.d/kado \
  && visudo -cf /etc/sudoers.d/kado \
  && agent_pkgs="@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
+ && install_opencode=0 \
  && agents=$(printf '%s' "$AGENTS" | tr -d ' \t') \
  && if [ -z "$(printf %s "$agents" | tr -d ,)" ]; then echo "AGENTS is empty (use claude, codex, opencode or all)" >&2; exit 1; fi \
  && agents=",$agents," \
@@ -151,19 +188,31 @@ RUN apt-get update \
       case "$a" in \
         claude) agent_pkgs="$agent_pkgs @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}";; \
         codex) agent_pkgs="$agent_pkgs @openai/codex@${CODEX_VERSION}";; \
-        opencode) agent_pkgs="$agent_pkgs opencode-ai@${OPENCODE_VERSION}";; \
+        opencode) install_opencode=1;; \
         *) echo "unknown agent '$a' in AGENTS (use claude, codex, opencode or all)" >&2; exit 1;; \
       esac; \
     done \
  && set +f \
  && npm install -g --no-fund --no-audit $agent_pkgs \
+ && if [ "$install_opencode" = 1 ]; then \
+      arch=$([ "$TARGETARCH" = amd64 ] && echo x64 || echo arm64) \
+   && tarball="opencode-linux-${arch}.tar.gz" \
+   && cd /tmp \
+   && curl -fsSLO "https://github.com/anomalyco/opencode/releases/download/${OPENCODE_VERSION}/${tarball}" \
+   && curl -fsSL "https://github.com/anomalyco/opencode/releases/download/${OPENCODE_VERSION}/SHA256SUMS" \
+        | grep "  ${tarball}\$" | sha256sum -c - \
+   && tar -xzf "${tarball}" -C /usr/local/bin opencode \
+   && chown root:root /usr/local/bin/opencode \
+   && chmod 0755 /usr/local/bin/opencode \
+   && rm -f "${tarball}"; \
+    fi \
  && playwright_cli=$(node -p "require('path').join(require('path').dirname(require.resolve('playwright/package.json', { paths: ['/usr/local/lib/node_modules/@playwright/mcp'] })), 'cli.js')") \
  && node "$playwright_cli" install --with-deps chromium \
  && chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH" \
  && rm -rf /var/lib/apt/lists/* \
  && npm cache clean --force
 # bunx is bun under another name; repository scripts call it (`bunx projen`).
-COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+COPY --link --from=bun /usr/local/bin/bun /usr/local/bin/bun
 RUN ln -s bun /usr/local/bin/bunx
 COPY --from=build --chown=node:node /app /app
 # Found first on sudo's secure_path, so `sudo apt-get` is this one.
@@ -181,21 +230,47 @@ COPY --chmod=0755 infra/worker/kado-claude-seal /usr/local/sbin/kado-claude-seal
 # in their shebangs and links, so the old path leads to the new one.
 RUN chmod 0700 /home/node \
  && install -d -o node -g agent -m 2770 /work \
- && install -d -o agent -g agent -m 2770 /home/agent /home/agent/.claude /home/agent/.codex \
+ && install -d -o agent -g agent -m 2770 \
+      /home/agent \
+      /home/agent/.claude \
+      /home/agent/.codex \
+      /home/agent/.config /home/agent/.config/opencode \
+      /home/agent/.local /home/agent/.local/share /home/agent/.local/share/opencode \
+      /home/agent/.local/state /home/agent/.local/state/opencode \
+      /home/agent/.cache /home/agent/.cache/opencode \
  && install -d -o browser -g browser -m 2770 /home/browser \
  && install -d -o node -g browser -m 2750 /var/tmp/kado-qa-secrets \
  && install -d -o node -g browser -m 2755 /var/tmp/kado-qa \
  && install -d -m 0755 /opt/kado /mnt/kado-state \
  && ln -s /opt/kado/tools /mnt/kado-state/tools
-# pnpm through corepack, so each repository gets the version its
-# packageManager field pins. The versions the served repositories use today
-# are fetched now; any other is fetched on first use.
-ARG PNPM_VERSIONS="12.14.0 12.13.0"
-RUN corepack enable pnpm
+# Standalone pnpm native binary (>= 12.10.0 security floor, 7-day soaked),
+# verified against published GitHub release asset SHA-256 digests. Placed in
+# /usr/local/lib/pnpm with its companion dist/ directory and symlinked at
+# /usr/local/bin/pnpm.
+ARG PNPM_VERSION=12.28.0
+ARG PNPM_SHA256_X64=1ff4db79e0b3d029189e7c1ae8e23e7de1ea0136f180e7e87fcbb283af1e0ee4
+ARG PNPM_SHA256_ARM64=ba1f5acb84b931e38fc5271251f8e0664081e2fa2ca4de36dd64063e155d4491
+RUN target_arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && case "$target_arch" in \
+      amd64) arch=x64; sha256="$PNPM_SHA256_X64" ;; \
+      arm64) arch=arm64; sha256="$PNPM_SHA256_ARM64" ;; \
+      *) echo "unsupported arch: ${target_arch}" >&2; exit 1 ;; \
+    esac \
+ && tarball="pnpm-linux-${arch}.tar.gz" \
+ && cd /tmp \
+ && curl -fsSLO "https://github.com/pnpm/pnpm/releases/download/v${PNPM_VERSION}/${tarball}" \
+ && echo "${sha256}  ${tarball}" | sha256sum -c - \
+ && install -d -m 0755 /usr/local/lib/pnpm \
+ && tar -xzf "${tarball}" -C /usr/local/lib/pnpm \
+ && chown -R root:root /usr/local/lib/pnpm \
+ && chmod -R u=rwX,go=rX /usr/local/lib/pnpm \
+ && chmod 0755 /usr/local/lib/pnpm/pnpm \
+ && ln -sf /usr/local/lib/pnpm/pnpm /usr/local/bin/pnpm \
+ && rm -f "${tarball}"
 
-# The pnpm versions are fetched for the agent, who runs them.
+# Verify the standalone pnpm binary runs cleanly as the non-root agent user.
 USER agent
-RUN for v in ${PNPM_VERSIONS}; do HOME=/home/agent COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm@$v --version || exit 1; done
+RUN pnpm --version
 
 # The agent's home as the image leaves it, which the worker copies back
 # before every run (resetAgentHome), so nothing a run plants there
@@ -224,7 +299,6 @@ ENV HOME=/home/node \
     KADO_BROWSER_OUTPUT_DIR=/var/tmp/kado-qa \
     CLAUDE_CONFIG_DIR=/home/agent/.claude \
     CODEX_HOME=/home/agent/.codex \
-    COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     MISE_YES=1 \
     KADO_DYNAMODB_LOCAL_JAR=/opt/dynamodb-local/DynamoDBLocal.jar \
     KADO_CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION} \

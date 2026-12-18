@@ -10,29 +10,31 @@ import {
   OrgConfig,
   OrgWorkflows,
   parseRoleFile,
-  POOL_IMAGE,
   QA_ROLE,
   reachesSize,
   REVIEWER_ROLE,
   RoleFileError,
   roleLabel,
   sizeNeeded,
-  sizeOfTier,
   SR_ENGINEER,
   type AgentProfile,
   type AssignmentKind,
   type ClaimRequest,
   type ContainerStatus,
   type LocalModelStatus,
-  type ModelSize,
-  type ModelTier,
+  ModelSize,
   type OrgModel,
   type PoolSettings,
   type RoleDefinition,
   type TaskSize,
+  sizeRank,
 } from "@kado/protocol";
 import { parse as parseYaml } from "yaml";
+import { z } from "zod";
+import { POOL_IMAGE } from "./pools/images";
 import { gflReader } from "./workflows/gfl";
+
+export { POOL_IMAGE, poolImageError } from "./pools/images";
 
 /** A worker counts as online for the head start if it asked for work this recently. */
 export const LOCAL_ONLINE_MS = 2 * 60_000;
@@ -65,6 +67,17 @@ export type RoleSource = (owner: string) => Promise<OrgFiles>;
 
 /** How the organization's models are named in what's wrong with them. */
 export const MODELS_LABEL = "models";
+
+/** Only the GFL text fields that need conversion before OrgWorkflows parses. */
+const GflVersion = z.looseObject({
+  gfl: z.string().optional(),
+  version: z.union([z.string(), z.number()]).optional(),
+});
+const GflEnvelope = z.looseObject({
+  workflows: z
+    .array(z.looseObject({ versions: z.array(GflVersion).optional() }))
+    .optional(),
+});
 
 /** An organization's roles: built-ins with its own over them. */
 export interface OrgRoles {
@@ -124,15 +137,20 @@ export const parseOrgWorkflows = (
   }
   // A version given as GFL text is read into the stored object first.
   const read = gflReader();
-  const versions = (
-    (raw as { workflows?: Array<{ name?: unknown; versions?: unknown }> })
-      ?.workflows ?? []
-  ).flatMap((w) => (Array.isArray(w?.versions) ? w.versions : []));
-  for (const v of versions as Array<Record<string, unknown>>) {
-    if (typeof v?.gfl !== "string") continue;
+  const envelope = GflEnvelope.safeParse(raw);
+  const source = envelope.success ? envelope.data : raw;
+  const versions = envelope.success
+    ? (envelope.data.workflows ?? []).flatMap((w) => w.versions ?? [])
+    : [];
+
+  for (const v of versions) {
+    if (v.gfl === undefined) continue;
+
+    const version = v.version;
+
     if (!read) {
       return {
-        error: `version "${String(v.version)}" is GFL text, which this build can't read; give the workflow as an object`,
+        error: `version "${String(version)}" is GFL text, which this build can't read; give the workflow as an object`,
       };
     }
     try {
@@ -140,11 +158,12 @@ export const parseOrgWorkflows = (
       delete v.gfl;
     } catch (error) {
       return {
-        error: `version "${String(v.version)}": ${error instanceof Error ? error.message : String(error)}`,
+        error: `version "${String(version)}": ${error instanceof Error ? error.message : String(error)}`,
       };
     }
   }
-  const parsed = OrgWorkflows.safeParse(raw);
+
+  const parsed = OrgWorkflows.safeParse(source);
   if (!parsed.success) {
     return {
       error: parsed.error.issues
@@ -162,7 +181,11 @@ export const roleError = (error: unknown): string =>
     : String(error);
 
 /** Built-ins, each replaced by a valid role of the same name, then the org's own. */
-export const mergeRoles = (input: OrgFiles): OrgRoles => {
+export const mergeRoles = (
+  input: OrgFiles,
+  /** The roles every organization starts with: Kado's, plus a product's own. */
+  base: ReadonlyArray<RoleDefinition> = BUILT_IN_ROLES,
+): OrgRoles => {
   const { roles: texts, config: configText } = input;
   const errors: Array<{ path: string; error: string }> = [];
   let config: OrgConfig | undefined;
@@ -185,8 +208,8 @@ export const mergeRoles = (input: OrgFiles): OrgRoles => {
   const named = new Map(own.map((r) => [r.name, r]));
   return {
     roles: [
-      ...BUILT_IN_ROLES.map((r) => named.get(r.name) ?? r),
-      ...own.filter((r) => !builtInRole(r.name)),
+      ...base.map((r) => named.get(r.name) ?? r),
+      ...own.filter((r) => !base.some((b) => b.name === r.name)),
     ],
     config: effectiveConfig(config),
     errors,
@@ -208,16 +231,26 @@ export class RoleCatalog {
     private readonly source: RoleSource,
     private readonly ttlMs = ROLES_TTL_MS,
     private readonly now: () => number = Date.now,
+    private readonly base: ReadonlyArray<RoleDefinition> = BUILT_IN_ROLES,
   ) {}
 
   public async rolesOf(owner: string): Promise<OrgRoles> {
     const name = owner.toLowerCase();
     const cached = this.cache.get(name);
     if (cached && this.now() - cached.at < this.ttlMs) return cached.roles;
-    const roles = this.source(owner).then(mergeRoles, (error: unknown) => ({
-      ...mergeRoles({ roles: [] }),
-      unreadable: error instanceof Error ? error.message : String(error),
-    }));
+    const roles = this.source(owner).then(
+      (files) => mergeRoles(files, this.base),
+      (error: unknown) => {
+        if (this.cache.get(name)?.roles === roles) {
+          this.cache.delete(name);
+        }
+
+        return {
+          ...mergeRoles({ roles: [] }, this.base),
+          unreadable: error instanceof Error ? error.message : String(error),
+        };
+      },
+    );
     this.cache.set(name, { at: this.now(), roles });
     return roles;
   }
@@ -248,7 +281,7 @@ export class RoleCatalog {
 /** The built-in role a piece of work is in when nobody picked one. */
 export const defaultRoleName = (work: {
   readonly kind?: AssignmentKind;
-  readonly tier?: ModelTier;
+  readonly tier?: ModelSize;
   readonly size?: TaskSize;
 }): string => {
   const kind = work.kind ?? "code";
@@ -257,14 +290,16 @@ export const defaultRoleName = (work: {
   if (kind !== "code") return SR_ENGINEER;
   // A tier says how big it is; runs added to a task (fixes, follow-ups)
   // carry the task's size instead.
-  const small = work.tier ? work.tier === "small" : work.size === "small";
+  const small = work.tier
+    ? sizeRank(work.tier) <= sizeRank("small")
+    : work.size === "small";
   return small ? JR_ENGINEER : SR_ENGINEER;
 };
 
 /** The role a piece of work is in, and what was decided for it when it was asked for. */
 export interface WorkRole {
   readonly kind?: AssignmentKind;
-  readonly tier?: ModelTier;
+  readonly tier?: ModelSize;
   readonly size?: TaskSize;
   readonly role?: RoleDefinition;
   /** The organization's models it may run on, in the order to try them. */
@@ -319,8 +354,9 @@ export interface RoleWorker {
   readonly levels?: ReadonlyArray<ModelSize>;
   readonly local?: boolean;
   readonly paused?: boolean;
-  readonly localModel?: LocalModelStatus;
-  readonly container?: ContainerStatus;
+  /** Null when the worker last said it has none. */
+  readonly localModel?: LocalModelStatus | null;
+  readonly container?: ContainerStatus | null;
   readonly polledAt?: string;
   readonly revokedAt?: string;
 }
@@ -349,17 +385,14 @@ export interface Capabilities {
 }
 
 /** Agents Kado's models run on; a worker naming none of them is an older or scripted one. */
-export const KNOWN_AGENTS: ReadonlyArray<string> = [
-  "claude",
-  "codex",
-  "opencode",
-];
+export const KNOWN_AGENTS = ["claude", "codex", "opencode"] as const;
 
-/** A member's sizes: what an operator gave it (older tier names mapped), small unless set. */
+/** A member's sizes: what an operator gave it, small unless set. */
 const memberSizes = (levels: ReadonlyArray<string> | undefined) => {
-  const sizes = (levels ?? []).map((l) =>
-    l === "standard" ? "medium" : (l as ModelSize),
-  );
+  const sizes = (levels ?? []).flatMap((level) => {
+    const parsed = ModelSize.safeParse(level);
+    return parsed.success ? [parsed.data] : [];
+  });
   return sizes.length ? sizes : (["small"] as Array<ModelSize>);
 };
 
@@ -397,14 +430,12 @@ export const capabilitiesOf = (
       : []
     : cloud && pool?.maxTier
       ? MODEL_SIZES.filter(
-          (s) =>
-            MODEL_SIZES.indexOf(s) <=
-            MODEL_SIZES.indexOf(sizeOfTier(pool.maxTier!)),
+          (s) => MODEL_SIZES.indexOf(s) <= MODEL_SIZES.indexOf(pool.maxTier!),
         )
       : MODEL_SIZES;
   const browser = profiles.some((p) => p.capabilities.includes("qa"));
   const anyAgent =
-    !member && !profiles.some((p) => KNOWN_AGENTS.includes(p.agent));
+    !member && !profiles.some((p) => KNOWN_AGENTS.some((a) => a === p.agent));
   return {
     cloud,
     member,
@@ -439,8 +470,9 @@ export const imageForRole = (
   orgImage?: string,
 ): string | undefined => {
   const own = orgImage ?? role.image;
+  const poolOwn = pool?.roleImages?.[role.name];
   const image =
-    pool?.roleImages?.[role.name] ??
+    (poolOwn !== undefined && POOL_IMAGE.test(poolOwn) ? poolOwn : undefined) ??
     (pool?.orgImages && own && POOL_IMAGE.test(own) ? own : undefined);
   return image && image !== pool?.image ? image : undefined;
 };
@@ -460,7 +492,7 @@ export const localImageForRole = (
 /** What a piece of work asks of the worker that takes it. */
 export interface RoleWork {
   readonly kind?: AssignmentKind;
-  readonly tier?: ModelTier;
+  readonly tier?: ModelSize;
   /** An agent asked for by name ("with codex"), over the role's. */
   readonly agentProfile?: string;
 }

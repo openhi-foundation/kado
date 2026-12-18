@@ -24,6 +24,7 @@ import {
   type LocalCoordinator,
 } from "@kado/coordinator";
 import { PROTOCOL_VERSION, type RateLookup } from "@kado/protocol";
+import type { JsonValue } from "@kado/protocol";
 import {
   CoordinatorClient,
   Worker,
@@ -46,15 +47,15 @@ export interface Stack {
   readonly dataDir: string;
   coordinator: LocalCoordinator;
   restartCoordinator(): Promise<void>;
-  admin<T = Record<string, unknown>>(
+  admin<T = Record<string, JsonValue>>(
     method: string,
     path: string,
-    body?: unknown,
+    body?: JsonValue,
   ): Promise<{ status: number; body: T }>;
   queueTask(
     deliveryId: string,
     script: FakeScript,
-    extra?: Record<string, unknown>,
+    extra?: Record<string, JsonValue>,
   ): Promise<{ taskId: string; assignmentId: string; duplicate: boolean }>;
   stop(): Promise<void>;
 }
@@ -116,7 +117,7 @@ export const startStack = async (
       await stack.coordinator.close();
       stack.coordinator = await launch(Number(new URL(url).port), adminToken);
     },
-    admin: async <T>(method: string, path: string, body?: unknown) => {
+    admin: async <T>(method: string, path: string, body?: JsonValue) => {
       const send = () =>
         fetch(new URL(path, stack.coordinator.url), {
           method,
@@ -210,7 +211,7 @@ export const enrollWorker = async (
      */
     notesCommand?: Array<string>;
     /** The worker's log lines. */
-    log?: (message: string, data?: Record<string, unknown>) => void;
+    log?: (message: string, data?: Record<string, JsonValue>) => void;
   },
 ): Promise<TestWorker> => {
   const home = await mkdtemp(join(tmpdir(), `kado-${args.name}-`));
@@ -282,4 +283,6 @@ export const crashAt =
   };
 
 export const sleep = (ms: number) =>
-  new Promise<void>((resolve) => setTimeout(resolve, ms));
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });

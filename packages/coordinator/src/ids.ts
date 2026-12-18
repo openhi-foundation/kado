@@ -4,6 +4,10 @@ import {
   randomBytes,
   timingSafeEqual,
 } from "node:crypto";
+import { z } from "zod";
+
+/** A `signState` token's payload: text fields and when it expires. */
+const StatePayload = z.object({ exp: z.number() }).catchall(z.string());
 
 export const newId = (prefix: string): string =>
   `${prefix}_${randomBytes(10).toString("hex")}`;
@@ -90,12 +94,12 @@ export const readState = (
   const expected = createHmac("sha256", key).update(body).digest("base64url");
   if (!safeEqual(mac, expected)) return undefined;
   try {
-    const parsed = JSON.parse(
-      Buffer.from(body, "base64url").toString("utf8"),
-    ) as Record<string, string | number>;
-    if (typeof parsed.exp !== "number" || parsed.exp < now) return undefined;
+    const parsed = StatePayload.parse(
+      JSON.parse(Buffer.from(body, "base64url").toString("utf8")),
+    );
+    if (parsed.exp < now) return undefined;
     const { exp: _exp, ...rest } = parsed;
-    return rest as Record<string, string>;
+    return rest;
   } catch {
     return undefined;
   }
