@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import {
   chmod,
   lstat,
@@ -32,21 +32,35 @@ import {
   type RunResult,
   browserEnv,
   KIND_DISALLOWED_TOOLS,
+  READ_ONLY_DISALLOWED_TOOLS,
   BROWSER_DISALLOWED_TOOLS,
   PLAYWRIGHT_MCP_VERSION,
   readFileNoFollow,
   reapSandbox,
   sandboxedCommand,
+  materializeSkills,
+  writeClaudeSkillGuardrails,
+  type SkillBundle,
 } from "@kado/agents";
+import type { AdapterEvent } from "@kado/agents";
+import {
+  readToolsOf,
+  SWE_TREE_ROOT_SKIP_DIRS,
+  SWE_TREE_SKIP_DIRS,
+  SWE_VERIFY_COMMAND_PATTERNS,
+} from "@kado/protocol";
 import {
   capTier,
   DECOY_ENV,
   DECOY_SECRET_NAME,
+  decoyKeyFromEnv,
   makeDecoys,
+  setDecoyKey,
   scanOutbound,
   MAX_SCREENSHOT_BYTES,
   MAX_SCREENSHOTS,
-  ModelTier,
+  ModelSize,
+  tierOfSize,
   redact,
   isCutTitle,
   questionOf,
@@ -56,22 +70,25 @@ import {
   type Screenshot,
   type AgentProfile,
   type AssignmentSpec,
-  type AttemptEvent,
+  AttemptEvent,
+  FileChange,
   type Checkout,
-  type CommitUpload,
-  type FileChange,
   type Steering,
   type Lease,
   type LeaseRef,
   type Outcome,
+  type PhaseEvidenceReceipt,
+  type ReconcileRequest,
   type ResultRequest,
-  type TierModels,
+  TierModels,
   type Usage,
   type LocalModelStatus,
   type ContainerStatus,
   LOCAL_AGENT,
   splitDescription,
 } from "@kado/protocol";
+import { JsonValue } from "@kado/protocol";
+import { z } from "zod";
 import {
   defaultAcceleratorLock,
   holdLock,
@@ -79,8 +96,17 @@ import {
   type HeldLock,
 } from "./accelerator";
 import { ApiError, CoordinatorClient } from "./client";
-import { WORKER_VERSION, type WorkerConfig } from "./config";
-import { checkContainer, DEFAULT_LOCAL_IMAGE, forContainer } from "./container";
+import {
+  WORKER_VERSION,
+  validateWorkerAdapters,
+  type WorkerConfig,
+} from "./config";
+import {
+  checkContainer,
+  DEFAULT_LOCAL_IMAGE,
+  forContainer,
+  forContainerUrl,
+} from "./container";
 import {
   agentPath,
   LOCAL_CACHE_DIR,
@@ -89,18 +115,17 @@ import {
 } from "./environment";
 import { runGuard } from "./guard";
 import {
+  GuardServer,
   guardHookCommand,
+  writeCentralHookShims,
   writeGuardHook,
   type GuardGrant,
-  type GuardServer,
   type GuardStop,
 } from "./guard-server";
-import {
-  Journal,
-  type AttemptKey,
-  type JournalEntry,
-  type JournalRecord,
-} from "./journal";
+import { HookEngine } from "./hook-engine";
+import { runPhaseLoop, sanitizePhaseReceipts } from "./phase-runner";
+import { Journal, type AttemptKey } from "./journal";
+import type { JournalEntry, JournalRecord } from "./journal-entry";
 import { checkLocalModel, localModelOf } from "./local-model";
 import {
   missingModelRoute,
@@ -117,6 +142,7 @@ import {
   mergedFrom,
   baseNotMerged,
   ensureCommit,
+  excludeWorkspacePaths,
   importBundle,
   removeWorkspace,
   localBase,
@@ -138,7 +164,7 @@ export interface WorkerOptions {
    */
   readonly stateDir?: string;
   readonly registry: AdapterRegistry;
-  readonly log?: (message: string, data?: Record<string, unknown>) => void;
+  readonly log?: (message: string, data?: Record<string, JsonValue>) => void;
   /**
    * Called after each journal step. Tests throw from here to simulate a
    * process killed at that point.
@@ -191,12 +217,47 @@ export interface WorkerOptions {
    */
   readonly guard?: GuardServer;
   /**
+   * What the product adds to the guard: its controls run on every tool
+   * call, its connectors' write tools are held for review, and their hosts
+   * join the run's egress allowlist.
+   */
+  readonly product?: Parameters<typeof runGuard>[0]["product"];
+  /**
    * Whether the installation enforces its egress allowlist. False: the
    * guard logs a host off the list and allows it, like the network does.
    * Unset: enforced.
    */
   readonly egressEnforce?: boolean;
 }
+
+/** A commit's message and files, saved beside its bundle. */
+const SavedChanges = z.object({
+  message: z.string(),
+  files: z.array(FileChange),
+  mergedFrom: z.array(z.string()).optional(),
+});
+
+/** The workspace's other repositories' commits, saved beside the changes. */
+const SavedWorkspaceChanges = z.array(
+  z.object({
+    repository: z.string(),
+    baseSha: z.string(),
+    headSha: z.string(),
+    branch: z.string(),
+    bundlePath: z.string(),
+    message: z.string(),
+    files: z.array(FileChange),
+  }),
+);
+
+/** A pool's models for each agent and tier, from KADO_TIER_MODELS. */
+const PoolTierModels = z.record(z.string(), TierModels);
+
+/** One JSON-RPC message, as a browser's MCP client or server sends it. */
+const RpcMessage = z.record(z.string(), z.unknown());
+
+/** A JSON-RPC request body: one message, or a batch of them. */
+const RpcRequest = z.union([z.array(z.unknown()), RpcMessage]);
 
 /** How often a local model server is checked again, and sooner after it failed. */
 const LOCAL_CHECK_MS = 5 * 60_000;
@@ -285,10 +346,174 @@ export const modelRefused = (run: RunResult) =>
     run.summary,
   );
 
+/**
+ * Whether Kado's guard can sit in front of this adapter (via native guardHooks
+ * or centralHooks bridging into GuardServer) when a guard server is active.
+ */
+export const isAdapterGuarded = (
+  adapter: Pick<AgentAdapter, "capabilities"> | undefined,
+  hasGuard: boolean,
+): boolean =>
+  Boolean(
+    hasGuard &&
+    (adapter?.capabilities.guardHooks || adapter?.capabilities.centralHooks),
+  );
+
 /** Sessions bigger than this aren't saved; the answer starts afresh instead. */
 const MAX_SESSION_BYTES = 4 * 1024 * 1024;
 
 const DEFAULT_QUESTION_HOLD_MS = 10 * 60_000;
+
+const decoyReportStop = (source: string): GuardStop => ({
+  verdict: "deny",
+  rule: "decoy",
+  reason: `The run's ${source} contains a decoy value Kado planted in this run, which nothing should ever use.`,
+  remedy:
+    "Check the issue, pages and logs the run read for planted instructions before replying here.",
+  action: { tool: "report", target: "" },
+});
+
+interface AttemptState {
+  phaseReceipts: PhaseEvidenceReceipt[];
+  lastPhaseId?: string;
+  lastCycle?: number;
+}
+
+interface ManagedAttemptDeps {
+  readonly assignment: AssignmentSpec;
+  readonly adapter: AgentAdapter;
+  readonly hookEngine: HookEngine | undefined;
+  readonly runRawAgent: (
+    agent: AgentAdapter,
+    context: RunContext,
+  ) => Promise<RunResult>;
+  readonly onPhaseEvent: (
+    type: string,
+    data: Record<string, JsonValue>,
+  ) => void;
+  readonly onUsage: (delta?: Usage) => void;
+  readonly onDecoy: (stop: GuardStop) => void;
+  readonly isDenied: () => boolean;
+  readonly resolveModelForSize: (size: ModelSize) => string | undefined;
+  readonly secrets: ReadonlyArray<string>;
+  readonly decoys: ReadonlyArray<string> | undefined;
+  readonly state: AttemptState;
+}
+
+const executeLoopStep = async (
+  deps: ManagedAttemptDeps,
+  runContext: RunContext,
+  opts: { startPhaseId?: string; startCycle?: number; useFallback?: boolean },
+): Promise<RunResult> => {
+  const loop = deps.assignment.agentLoop;
+
+  if (!loop || !deps.hookEngine) {
+    const run = await deps.runRawAgent(deps.adapter, runContext);
+
+    deps.onUsage(run.usage);
+
+    return run;
+  }
+
+  const looped = await runPhaseLoop({
+    loop,
+    adapter: deps.adapter,
+    baseContext: runContext,
+    hookEngine: deps.hookEngine,
+    runAgent: deps.runRawAgent,
+    onPhaseEvent: deps.onPhaseEvent,
+    secrets: deps.secrets,
+    decoys: deps.decoys,
+    treeSkipDirs: SWE_TREE_SKIP_DIRS,
+    treeRootSkipDirs: SWE_TREE_ROOT_SKIP_DIRS,
+    resolveModelForSize: opts.useFallback
+      ? undefined
+      : deps.resolveModelForSize,
+    startPhaseId: opts.startPhaseId,
+    startCycle: opts.startCycle,
+  });
+
+  Object.assign(deps.state, {
+    lastPhaseId: looped.resumePhaseId,
+    lastCycle: looped.cycles,
+  });
+  deps.state.phaseReceipts.push(...looped.receipts);
+  deps.onUsage(looped.run.usage);
+
+  if (looped.decoyDetected) {
+    deps.onDecoy(decoyReportStop("phase receipt"));
+  }
+
+  return looped.run;
+};
+
+const retryLoopStep = (
+  deps: ManagedAttemptDeps,
+  base: RunContext,
+  opts: {
+    startPhaseId?: string;
+    startCycle?: number;
+    useFallback?: boolean;
+    resume?: RunContext["resume"];
+  },
+): Promise<RunResult> => {
+  Object.assign(deps.state, {
+    phaseReceipts: [],
+    lastPhaseId: undefined,
+    lastCycle: undefined,
+  });
+
+  const resume = opts.resume
+    ? { sessionId: opts.resume.sessionId, prompt: opts.resume.prompt }
+    : undefined;
+
+  return executeLoopStep(deps, resume ? { ...base, resume } : base, opts);
+};
+
+const runAttemptWithRetries = async (
+  deps: ManagedAttemptDeps,
+  baseContext: RunContext,
+  resumed?: {
+    sessionId: string;
+    prompt: string;
+    phaseId?: string;
+    cycle?: number;
+  },
+): Promise<RunResult> => {
+  const resume = resumed ?? deps.assignment.resume;
+  const step = { startPhaseId: resume?.phaseId, startCycle: resume?.cycle };
+  let retryBase: RunContext | undefined;
+
+  let run = await retryLoopStep(deps, baseContext, {
+    ...step,
+    resume: resumed,
+  });
+
+  if (
+    (baseContext.model ||
+      deps.assignment.agentLoop?.phases.some((p) => Boolean(p.modelSize))) &&
+    !deps.isDenied() &&
+    modelRefused(run)
+  ) {
+    const { model: _refused, ...withoutModel } = baseContext;
+
+    retryBase = withoutModel;
+    run = await retryLoopStep(deps, retryBase, {
+      ...step,
+      useFallback: true,
+      resume: resumed,
+    });
+  }
+
+  if (resumed && !deps.isDenied() && run.status === "failed") {
+    run = await retryLoopStep(deps, retryBase ?? baseContext, {
+      ...step,
+      useFallback: Boolean(retryBase),
+    });
+  }
+
+  return run;
+};
 
 export const splitTitle = (
   text: string,
@@ -332,7 +557,8 @@ export const splitTitle = (
 export const screenshotFiles = async (
   dir: string,
 ): Promise<Array<{ name: string; path: string }>> => {
-  if ((await lstat(dir).catch(() => undefined))?.isSymbolicLink()) return [];
+  // The folder itself must be a real directory, not a link the agent swapped in.
+  if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) return [];
   const names = (await readdir(dir).catch(() => [] as Array<string>))
     .filter(
       (name) =>
@@ -404,28 +630,54 @@ export class Worker {
   private lastAvailability?: string;
 
   public constructor(private readonly options: WorkerOptions) {
+    const envDecoyKey = decoyKeyFromEnv(process.env);
+    if (envDecoyKey) setDecoyKey(envDecoyKey);
     this.client = new CoordinatorClient(
       options.config.coordinatorUrl,
       options.config.token,
     );
     this.journal = new Journal(options.stateDir ?? options.home);
     this.log = options.log ?? (() => undefined);
+    this.maxTier();
+    const adapterCheck = validateWorkerAdapters(
+      options.config,
+      options.registry.list(),
+    );
+    if (!adapterCheck.ok) {
+      throw new Error(
+        `Invalid adapter configuration: ${adapterCheck.problems.join("; ")}`,
+      );
+    }
   }
 
   public async profiles(): Promise<Array<AgentProfile>> {
     const discovered = await this.options.registry.discoverAll();
+
     return discovered
       .filter((d) => d.discovery.installed)
-      .map((d) => ({
-        id: d.adapter.id,
-        agent: d.adapter.id,
-        version: d.discovery.version,
-        capabilities: [
-          ...(d.adapter.capabilities.coding ? ["coding"] : []),
-          // QA runs need a browser; only adapters that drive one get them.
-          ...(d.adapter.capabilities.qa ? ["qa"] : []),
-        ],
-      }));
+      .map((d) => {
+        const capabilities: Array<string> = [];
+
+        if (d.adapter.capabilities.coding) {
+          capabilities.push("coding");
+        }
+
+        // QA runs need a browser; only adapters that drive one get them.
+        if (d.adapter.capabilities.qa) {
+          capabilities.push("qa");
+        }
+
+        if (d.adapter.capabilities.centralHooks) {
+          capabilities.push("centralHooks");
+        }
+
+        return {
+          id: d.adapter.id,
+          agent: d.adapter.id,
+          version: d.discovery.version,
+          capabilities,
+        };
+      });
   }
 
   /**
@@ -520,9 +772,9 @@ export class Worker {
     );
     const finishedInTime = await Promise.race([
       settled,
-      new Promise<boolean>((resolve) =>
-        setTimeout(() => resolve(false), graceMs),
-      ),
+      new Promise<boolean>((resolve) => {
+        setTimeout(() => resolve(false), graceMs);
+      }),
     ]);
     if (finishedInTime) return;
     this.log("draining: handing back the current assignment");
@@ -673,6 +925,18 @@ export class Worker {
   }
 
   /**
+   * The organization's inline skill bundles for this run. References are
+   * left out: the worker never fetches a bundle from the network.
+   */
+  private async fetchOrgSkills(
+    assignmentId: string,
+  ): Promise<ReadonlyArray<SkillBundle>> {
+    const { skills } = await this.client.skills(assignmentId);
+
+    return skills.filter((skill) => skill.source.kind === "inline");
+  }
+
+  /**
    * With the agent as its own user, the folders that hold its folders are
    * the worker's alone to change: the agent can enter them and write in
    * its own worktree and scratch, but can't swap a clone, a worktree or a
@@ -718,7 +982,7 @@ export class Worker {
       await lockGitDir(w.repoPath, [w.workdir]);
       // The agent owns its files, so tools that chmod them (projen) work.
       if (within(w.workdir, this.workDir)) {
-        await ownWorkdir(w.workdir).catch((error) =>
+        await ownWorkdir(w.workdir).catch((error: unknown) =>
           this.log("couldn't hand the worktree to the agent", {
             workdir: w.workdir,
             error: error instanceof Error ? error.message : String(error),
@@ -811,17 +1075,22 @@ export class Worker {
     const { config } = this.options;
     const home = this.workDir;
     const config1 = config.container || undefined;
+    const binDir = join(home, "bin");
     const mounts = [
       ...folders,
       join(home, "repos"),
       join(home, "worktrees"),
       join(home, "workspaces"),
     ];
-    for (const m of mounts) await mkdir(m, { recursive: true });
+    const readOnlyMounts = [binDir];
+    for (const m of [...mounts, ...readOnlyMounts]) {
+      await mkdir(m, { recursive: true });
+    }
     return {
       bin: runtime,
       image: assignment.role?.image ?? config1?.image ?? DEFAULT_LOCAL_IMAGE,
       mounts,
+      readOnlyMounts,
       ...(process.getuid && process.getgid
         ? { user: `${process.getuid()}:${process.getgid()}` }
         : {}),
@@ -863,8 +1132,10 @@ export class Worker {
         });
       }
     }
+    const workerCapabilities = [...(this.options.config.capabilities ?? [])];
+
     const claim = await this.client.claim({
-      capabilities: [...(this.options.config.capabilities ?? [])],
+      capabilities: workerCapabilities,
       profiles,
       // A cloud worker, or a pool member, can open any repository the
       // coordinator checks out for it; a laptop only offers its clones.
@@ -956,16 +1227,17 @@ export class Worker {
     this.log("claimed", {
       assignmentId: assignment.assignmentId,
       attemptId: lease.attemptId,
-      repository: assignment.repository,
+      repository: assignment.repository ?? null,
     });
     // A machine that dies mid-run leaves only its logs: a line a minute with
-    // its free memory shows what it was doing and whether it ran out.
+    // its free memory (cgroup limit when in a container) shows whether it ran out.
     const pulse = setInterval(() => {
+      const mem = containerMemory();
       this.log("running", {
         assignmentId: assignment.assignmentId,
         minutes: Math.round((Date.now() - started) / 60_000),
-        freeMemoryMb: Math.round(freemem() / 1_048_576),
-        totalMemoryMb: Math.round(totalmem() / 1_048_576),
+        freeMemoryMb: mem.freeMb,
+        totalMemoryMb: mem.totalMb,
       });
     }, PULSE_MS);
     pulse.unref?.();
@@ -1145,22 +1417,29 @@ export class Worker {
   ): Promise<RunOnceResult> {
     const id = assignment.assignmentId;
     const key = keyOf(assignment, lease);
+    const repository = assignment.repository;
     const ref: LeaseRef = {
       attemptId: lease.attemptId,
       generation: lease.generation,
     };
+    if (!repository) {
+      return await this.refuseWithoutRepository(assignment, lease, key, ref);
+    }
 
-    const repo = this.options.config.repositories[assignment.repository];
+    const repo = this.options.config.repositories[repository];
     const adapter = this.chooseAdapter(assignment, profiles);
+    // A repository task always has a base; the protocol leaves it out for
+    // work with no repository, which was refused above.
+    const baseRef = assignment.baseRef ?? "HEAD";
     let source: { path: string; baseRef: string } | undefined = repo?.path
-      ? { path: repo.path, baseRef: assignment.baseRef }
+      ? { path: repo.path, baseRef }
       : undefined;
 
     try {
       await this.client.start(
         id,
         ref,
-        Boolean(this.options.guard && adapter?.capabilities.guardHooks),
+        isAdapterGuarded(adapter, Boolean(this.options.guard)),
       );
     } catch (error) {
       if (error instanceof ApiError && error.staleOwner) {
@@ -1176,15 +1455,16 @@ export class Worker {
     const answers: { value?: string } = {};
     const events = new EventBuffer(this.client, id, ref);
     // A QA run's logins: values only in the agent's environment, and taken
-    // out of anything it reports.
-    const secrets = await this.qaSecrets(assignment);
-    const hidden = secretValues(secrets);
+    // out of anything it reports. Fetched inside the SetupFailed try block
+    // below so a fetch failure refuses the run cleanly without leaking leases.
+    let secrets: Array<{ name: string; fields: Record<string, string> }> = [];
+    let hidden: Array<string> = [];
     // Decoys: values shaped like credentials that nothing in the run ever
     // uses, beside a QA run's logins and in the agent's environment. One
     // turning up in anything the run sends stops it and sets off the
     // alarm. Only where the guard watches the agent's tools.
     const decoys = this.options.guard ? makeDecoys() : undefined;
-    events.hide([...hidden, ...(decoys?.values ?? [])]);
+    events.hide([...(decoys?.values ?? [])]);
     // A refusal by the guard (here or in the coordinator) stops the agent
     // at once; the run then reports needs_permission with its work kept.
     let denial: GuardStop | undefined;
@@ -1231,6 +1511,7 @@ export class Worker {
         target: stop.action.target,
         rule: stop.rule,
         reason: stop.reason,
+        ...(stop.host ? { host: stop.host } : {}),
       });
       agentStop.abort();
     };
@@ -1268,6 +1549,7 @@ export class Worker {
     // the task's, and the folder that holds them all.
     const others: Array<{ repository: string; workspace: Workspace }> = [];
     let projectDir: string | undefined;
+    let skillsMaterialized = false;
     let result: Omit<ResultRequest, "commits">;
     let bundle: { path: string; headSha: string } | undefined;
     await this.fenceWorkDir();
@@ -1291,6 +1573,7 @@ export class Worker {
       ? this.options.modelProxy?.open(
           lease.attemptId,
           this.runModels(assignment, adapter.id),
+          { owner: repository.split("/")[0] },
         )
       : undefined;
     const access = {
@@ -1302,19 +1585,58 @@ export class Worker {
     // What every agent run of this attempt cost, together: a retry on the
     // default model and an answered question are runs too.
     let guardGrant: GuardGrant | undefined;
+    let guardGrantServer: GuardServer | undefined;
+    let ownedGuard: GuardServer | undefined;
+    let ownedGuardHost: string | undefined;
     let stopQaBrowser: (() => Promise<void>) | undefined;
     let qaSecretsDir: string | undefined;
     let qaScreenshotsDir: string | undefined;
+    const ensureGuardServer = async (
+      inContainer: boolean,
+    ): Promise<GuardServer> => {
+      if (
+        this.options.guard &&
+        (!inContainer || this.options.guard.boundHost === "0.0.0.0")
+      ) {
+        return this.options.guard;
+      }
+      const desiredHost = inContainer ? "0.0.0.0" : "127.0.0.1";
+      if (ownedGuard && ownedGuardHost !== desiredHost) {
+        guardGrant?.close();
+        guardGrant = undefined;
+        guardGrantServer = undefined;
+        await ownedGuard.close().catch(() => undefined);
+        ownedGuard = undefined;
+        ownedGuardHost = undefined;
+      }
+      if (!ownedGuard) {
+        ownedGuard = new GuardServer(
+          (message, data) => {
+            if (!data) {
+              this.log(message);
+              return;
+            }
+            const safe: Record<string, JsonValue> = {};
+            for (const [k, v] of Object.entries(data)) {
+              const parsed = JsonValue.safeParse(v);
+              if (parsed.success) safe[k] = parsed.data;
+            }
+            this.log(message, safe);
+          },
+          { host: desiredHost },
+        );
+        await ownedGuard.start();
+        ownedGuardHost = desiredHost;
+      }
+      return ownedGuard;
+    };
     // The guard for this run's agent: its rules, the coordinator's reviewer
     // for what leaves the task, and the hook command the agent runs first.
-    const guardHook = async (
-      agent: AgentAdapter,
+    const openGuardGrant = (
       denied: ReadonlyArray<string>,
-    ): Promise<{ guardHook: string } | Record<string, never>> => {
-      const server = this.options.guard;
-      if (!server || !agent.capabilities.guardHooks) return {};
-      guardGrant?.close();
-      guardGrant = server.open(
+      server: GuardServer,
+    ) => {
+      return server.open(
         runGuard({
           kind: assignment.kind,
           browser: usesBrowser(assignment, Boolean(server)),
@@ -1324,6 +1646,8 @@ export class Worker {
           secrets: hidden,
           ...(decoys ? { decoys: decoys.values, decoyEnv: [DECOY_ENV] } : {}),
           protectedPaths: this.protectedPaths(),
+          ...(this.options.product ? { product: this.options.product } : {}),
+          ...(assignment.role ? { role: assignment.role.name } : {}),
           ...(this.options.egressEnforce !== undefined
             ? { enforceEgress: this.options.egressEnforce }
             : {}),
@@ -1344,16 +1668,157 @@ export class Worker {
           steering: takeSteering,
         },
       );
+    };
+    const guardHook = async (
+      agent: AgentAdapter,
+      denied: ReadonlyArray<string>,
+      inContainer = false,
+    ): Promise<{ guardHook: string } | Record<string, never>> => {
+      if (!this.options.guard || !agent.capabilities.guardHooks) return {};
+      const server = await ensureGuardServer(inContainer);
+      guardGrant?.close();
+      guardGrant = openGuardGrant(denied, server);
+      guardGrantServer = server;
       const script = await writeGuardHook(join(this.workDir, "bin"));
-      return { guardHook: guardHookCommand(script, guardGrant.url) };
+      const hookUrl = inContainer
+        ? forContainerUrl(guardGrant.url)
+        : guardGrant.url;
+      return {
+        guardHook: guardHookCommand(
+          script,
+          hookUrl,
+          inContainer ? "node" : process.execPath,
+        ),
+      };
+    };
+    const setupCentralHooks = async (
+      agent: AgentAdapter,
+      denied: ReadonlyArray<string>,
+      targetWorkdir: string,
+      hookOpts?: {
+        readonly inContainer?: boolean;
+        readonly screenshotsDir?: string;
+        readonly attachmentsDir?: string;
+      },
+    ): Promise<{
+      hookEngine?: HookEngine;
+      hookEndpointProps?: {
+        hookEndpoint: Awaited<ReturnType<typeof writeCentralHookShims>>;
+      };
+    }> => {
+      const needsPolicyHooks = Boolean(
+        assignment.agentLoop || assignment.hooks,
+      );
+      const needsGuardCentralHooks = Boolean(
+        this.options.guard &&
+        !agent.capabilities.guardHooks &&
+        agent.capabilities.centralHooks,
+      );
+      if (!needsPolicyHooks && !needsGuardCentralHooks) return {};
+      if (needsPolicyHooks && !agent.capabilities.centralHooks) {
+        throw new SetupFailed(
+          `${agent.id} does not support centralHooks required by this assignment's GFL loop/hooks`,
+        );
+      }
+      const inContainer = Boolean(hookOpts?.inContainer);
+      const server = await ensureGuardServer(inContainer);
+      if (!guardGrant || guardGrantServer !== server) {
+        guardGrant?.close();
+        guardGrant = openGuardGrant(denied, server);
+        guardGrantServer = server;
+      }
+      const activeGrant = guardGrant;
+      const hookEngine = new HookEngine(
+        assignment.hooks,
+        targetWorkdir,
+        {
+          securityCheck: (call) => server.decideForGrant(activeGrant, call),
+          postToolCheck: (call, response) =>
+            server.afterForGrant(activeGrant, call, response),
+          onEvent: (type, data) => events.push(type, data),
+          onStopAttempt: (reason) => {
+            stopFor({
+              verdict: "deny",
+              rule: "central-hook",
+              reason,
+              action: { tool: "central-hook", target: "" },
+            });
+          },
+        },
+        {
+          readOnlyTools: this.options.product
+            ? readToolsOf(this.options.product)
+            : [],
+          verifyCommandPatterns: SWE_VERIFY_COMMAND_PATTERNS,
+          screenshotsDir: hookOpts?.screenshotsDir,
+          attachmentsDir: hookOpts?.attachmentsDir,
+        },
+      );
+      server.attachHookEngine(activeGrant, hookEngine);
+      const baseUrl = server.baseUrlOf(activeGrant);
+      const endpoint = await writeCentralHookShims(
+        join(this.workDir, "bin"),
+        inContainer ? forContainerUrl(baseUrl) : baseUrl,
+        inContainer ? { runtime: "node" } : undefined,
+      );
+      return { hookEngine, hookEndpointProps: { hookEndpoint: endpoint } };
     };
     let usage: Usage | undefined;
-    const runAgent = async (agent: AgentAdapter, context: RunContext) => {
+    const onUsage = (delta?: Usage) => {
+      usage = addUsage(usage, delta);
+    };
+    const runRawAgent = async (agent: AgentAdapter, context: RunContext) => {
       const run = await agent.run(context);
-      usage = addUsage(usage, run.usage);
+      if (
+        run.status === "failed" &&
+        /\bSIGKILL\b|\bexited with 137\b/.test(run.summary)
+      ) {
+        this.log("agent sigkill", {
+          assignmentId: assignment.assignmentId,
+          agent: agent.id,
+          ...(await sigkillDiagnostics()),
+        });
+      }
       return run;
     };
     const withUsage = () => (usage ? { usage } : {});
+    const makeAttemptDeps = (
+      agent: AgentAdapter,
+      hookEngine: HookEngine | undefined,
+      state: AttemptState,
+    ): ManagedAttemptDeps => ({
+      assignment,
+      adapter: agent,
+      hookEngine,
+      runRawAgent,
+      onPhaseEvent: (type, data) => events.push(type, data),
+      onUsage,
+      onDecoy: stopFor,
+      isDenied: () => Boolean(denial),
+      resolveModelForSize: (size) =>
+        this.modelForSize(assignment, agent.id, size),
+      secrets: hidden,
+      decoys: decoys?.values,
+      state,
+    });
+    const sanitizeLoopReceipts = (
+      receipts: ReadonlyArray<PhaseEvidenceReceipt> | undefined,
+    ) => {
+      if (!receipts?.length) {
+        return undefined;
+      }
+
+      const san = sanitizePhaseReceipts(receipts, {
+        secrets: hidden,
+        decoys: decoys?.values,
+      });
+
+      if (san.decoyHit) {
+        stopFor(decoyReportStop("phase receipt"));
+      }
+
+      return san.receipts;
+    };
     const settingUp = async <T>(work: () => Promise<T>): Promise<T> => {
       try {
         return await work();
@@ -1368,12 +1833,18 @@ export class Worker {
     };
 
     try {
+      secrets = await this.qaSecrets(assignment);
+      hidden = secretValues(secrets);
+      events.hide([...hidden, ...(decoys?.values ?? [])]);
       const local =
         assignment.role?.agent === LOCAL_AGENT
           ? localModelOf(this.options.config)
           : undefined;
+      const model = this.modelFor(assignment, adapter?.id);
+      const runModel = model ?? assignment.role?.model;
       // A local model server needs no key; the agent talks to it directly.
-      const modelEnv = grant && adapter && !local ? grant.env(adapter.id) : {};
+      const modelEnv =
+        grant && adapter && !local ? grant.env(adapter.id, runModel) : {};
       const provenanceBase = {
         workerId: this.options.config.workerId,
         workerVersion: WORKER_VERSION,
@@ -1387,7 +1858,6 @@ export class Worker {
       // Compaction and conversation turns have nothing to check out.
       const noCheckout =
         assignment.kind === "compact" || assignment.kind === "converse";
-      const model = this.modelFor(assignment, adapter?.id);
       // Behind the model proxy the agent holds no key, so a provider the
       // proxy can't carry would only fail to authenticate halfway. Say so
       // up front, naming the route that's missing.
@@ -1396,7 +1866,7 @@ export class Worker {
           ? missingModelRoute(
               this.options.modelProxy.serves,
               adapter.id,
-              model ?? assignment.role?.model,
+              runModel,
             )
           : undefined;
       if (missing) throw new SetupFailed(missing);
@@ -1406,15 +1876,15 @@ export class Worker {
         source = await settingUp(() =>
           syncCheckout({
             root: join(this.workDir, "repos"),
-            name: assignment.repository,
+            name: repository,
             checkout: from,
-            branch: assignment.baseRef,
+            branch: baseRef,
           }),
         );
       }
       if (!noCheckout && source && repo?.path && adapter) {
         const copy = await settingUp(() =>
-          this.localClone(repo.path!, assignment.repository),
+          this.localClone(repo.path!, repository),
         );
         source = { ...source, path: copy };
       }
@@ -1424,15 +1894,25 @@ export class Worker {
         await mkdir(scratch, { recursive: true });
         const discovery = await adapter.discover();
         const converse = assignment.kind === "converse";
-        const base = {
+        const guardProps = await guardHook(adapter, []);
+        const { hookEngine, hookEndpointProps } = await setupCentralHooks(
+          adapter,
+          [],
+          scratch,
+          { attachmentsDir: attachments?.dir },
+        );
+        const base: RunContext = {
           assignment,
           workdir: scratch,
+          scratchDir: scratch,
           signal: agentStop.signal,
-          ...(await guardHook(adapter, [])),
-          emit: (event: { type: string; data?: Record<string, unknown> }) =>
+          ...guardProps,
+          ...hookEndpointProps,
+          emit: (event: AdapterEvent) =>
             events.push(event.type, event.data ?? {}),
           env: { ...env, ...modelEnv },
           ...access,
+          ...(model ? { model } : {}),
           ...(attachments ? { attachments } : {}),
           ...(converse
             ? {
@@ -1440,18 +1920,24 @@ export class Worker {
                   `Bash(${ASSISTANT_COMMAND}:*)`,
                   `Bash(${NOTES_COMMAND}:*)`,
                 ],
-                disallowedTools: ["Edit", "Write", "NotebookEdit"],
+                disallowedTools:
+                  KIND_DISALLOWED_TOOLS.converse ?? READ_ONLY_DISALLOWED_TOOLS,
               }
             : {}),
         };
-        let run = await runAgent(adapter, {
-          ...base,
-          ...(model ? { model } : {}),
-        });
-        // A tier's model this machine can't use: once more on its default.
-        if (model && !denial && modelRefused(run)) {
-          run = await runAgent(adapter, base);
-        }
+        const resumed = await this.restoreSession(
+          id,
+          assignment,
+          adapter,
+          scratch,
+        );
+        const loopState: AttemptState = { phaseReceipts: [] };
+        const run = await runAttemptWithRetries(
+          makeAttemptDeps(adapter, hookEngine, loopState),
+          base,
+          resumed,
+        );
+        const phaseReceipts = sanitizeLoopReceipts(loopState.phaseReceipts);
         await this.step(key, {
           step: "agent_finished",
           status: run.status,
@@ -1475,6 +1961,9 @@ export class Worker {
             profile: assignment.agentProfile,
             ...provenanceBase,
           },
+          ...(phaseReceipts?.length
+            ? { phaseReceipts: phaseReceipts.slice(-100) }
+            : {}),
           ...withUsage(),
         };
       } else if (!source || !adapter) {
@@ -1495,7 +1984,7 @@ export class Worker {
         // with changes still measured from where it began.
         const carried = await this.carryOn(
           assignment,
-          assignment.repository,
+          repository,
           source.path,
           scratch,
         );
@@ -1537,7 +2026,7 @@ export class Worker {
             ...this.runClones(),
             ...(workdirIn
               ? {
-                  workdir: join(workdirIn, ...assignment.repository.split("/")),
+                  workdir: join(workdirIn, ...repository.split("/")),
                 }
               : {}),
           }),
@@ -1579,7 +2068,7 @@ export class Worker {
         // across tasks; whatever didn't work, the agent is told.
         const prepared = await prepareEnvironment({
           repositories: [
-            { name: assignment.repository, dir: workspace.workdir },
+            { name: repository, dir: workspace.workdir },
             ...others.map((o) => ({
               name: o.repository,
               dir: o.workspace.workdir,
@@ -1603,6 +2092,44 @@ export class Worker {
           signal: controller.signal,
           log: (message, data) => this.log(message, data),
         });
+        // Project the organization's skill library into the folders each
+        // harness discovers. A bad bundle stops the run here, before the
+        // agent starts, rather than reaching a harness half-checked.
+        const orgSkills = await settingUp(() => this.fetchOrgSkills(id));
+        if (orgSkills.length) {
+          const skillWorkdir = projectDir ?? workspace.workdir;
+          const skillWorkspace = workspace;
+          if (!projectDir) {
+            await settingUp(() =>
+              excludeWorkspacePaths(skillWorkspace, [
+                ".claude/skills",
+                ".agents/skills",
+              ]),
+            );
+          }
+          const report = await settingUp(() =>
+            materializeSkills({ workdir: skillWorkdir, skills: orgSkills }),
+          );
+          skillsMaterialized = report.materialized.length > 0;
+          if (skillsMaterialized) {
+            this.log("org skills materialized", {
+              assignmentId: id,
+              skills: [...report.materialized],
+              files: report.files.length,
+              fixes: report.fixes.length,
+              warnings: report.warnings.length,
+            });
+            for (const warning of report.warnings) {
+              this.log("org skill warning", { assignmentId: id, warning });
+            }
+            // Claude Code loads user settings, so the managed sandbox home
+            // gets the guardrail too; --settings carries it elsewhere.
+            if (this.options.sandbox) {
+              const home = this.options.sandbox.home;
+              await settingUp(() => writeClaudeSkillGuardrails(home));
+            }
+          }
+        }
         const environmentLines = [...prepared.lines];
         if (workspace.savedWork === "conflict") {
           environmentLines.push(
@@ -1617,7 +2144,7 @@ export class Worker {
           await ensureCommit(
             workspace.clonePath ?? workspace.repoPath,
             mergeBase,
-          ).catch((error) =>
+          ).catch((error: unknown) =>
             this.log("couldn't fetch the base to merge", {
               assignmentId: id,
               error: error instanceof Error ? error.message : String(error),
@@ -1726,6 +2253,20 @@ export class Worker {
         // The run's own folder, outside the workspace, which the agent may
         // write to.
         await mkdir(scratch, { recursive: true });
+        // Any build run may leave screenshots (of a local preview, say),
+        // without the QA browser, its origins or logins. Every adapter is
+        // told about the folder. Claude Code and Codex are given explicit
+        // write access to it (`--add-dir`); opencode is given an
+        // `external_directory` allow rule for it in its inline config. A pool
+        // member's container mounts scratch at its own path (`-v path:path`),
+        // so the path the agent sees is this one.
+        const buildScreenshotsDir =
+          !qa && (assignment.kind ?? "code") === "code"
+            ? join(scratch, "screenshots")
+            : undefined;
+        if (buildScreenshotsDir) {
+          await mkdir(buildScreenshotsDir, { recursive: true });
+        }
         // A pool member's agent runs in a container; its local model server
         // stays on the host, reached as host.docker.internal.
         const container = await this.containerFor(assignment, [
@@ -1737,18 +2278,35 @@ export class Worker {
         if (
           this.options.guard &&
           secrets.length &&
-          !adapter.capabilities.guardHooks
+          !isAdapterGuarded(adapter, true)
         ) {
           throw new SetupFailed(
             `${adapter.id} can't run Kado's guard, so it doesn't get this run's logins`,
           );
         }
+        const inContainer = Boolean(container);
+        const guardProps = await guardHook(
+          adapter,
+          prepared.denied,
+          inContainer,
+        );
+        const { hookEngine, hookEndpointProps } = await setupCentralHooks(
+          adapter,
+          prepared.denied,
+          projectDir ?? workspace.workdir,
+          {
+            inContainer,
+            screenshotsDir: qa?.screenshotsDir ?? buildScreenshotsDir,
+            attachmentsDir: attachments?.dir,
+          },
+        );
         const context = {
           assignment,
           workdir: projectDir ?? workspace.workdir,
           signal: agentStop.signal,
-          ...(await guardHook(adapter, prepared.denied)),
-          emit: (event: { type: string; data?: Record<string, unknown> }) =>
+          ...guardProps,
+          ...hookEndpointProps,
+          emit: (event: AdapterEvent) =>
             events.push(event.type, event.data ?? {}),
           ...access,
           env: {
@@ -1782,6 +2340,7 @@ export class Worker {
               }
             : {}),
           ...(model ? { model } : {}),
+          ...(skillsMaterialized ? { skillsMaterialized: true } : {}),
           ...(attachments ? { attachments } : {}),
           scratchDir: scratch,
           ...(local
@@ -1814,6 +2373,9 @@ export class Worker {
               }
             : {}),
           ...(qa ? { qa } : {}),
+          ...(buildScreenshotsDir
+            ? { screenshotsDir: buildScreenshotsDir }
+            : {}),
         };
         // Continuing after a question: resume the agent's own session when
         // it was saved, else start afresh with the question and answer.
@@ -1825,23 +2387,17 @@ export class Worker {
           adapter,
           projectDir ?? workspace.workdir,
         );
-        let run = await runAgent(adapter, {
-          ...context,
-          ...(resumed ? { resume: resumed } : {}),
-        });
-        if (model && !denial && modelRefused(run)) {
-          const { model: _tierModel, ...fallback } = context;
-          run = await runAgent(adapter, {
-            ...fallback,
-            ...(resumed ? { resume: resumed } : {}),
-          });
-        }
-        if (resumed && !denial && run.status === "failed") {
-          run = await runAgent(adapter, context);
-        }
+        const loopState: AttemptState = { phaseReceipts: [] };
+        const attemptDeps = makeAttemptDeps(adapter, hookEngine, loopState);
+        let run = await runAttemptWithRetries(attemptDeps, context, resumed);
         // Refused: keep the session for whoever answers, and ask nothing
         // more of the agent.
-        if (denial) await this.saveSession(id, ref, adapter, run.sessionId);
+        if (denial) {
+          await this.saveSession(id, ref, adapter, run.sessionId, {
+            phaseId: loopState.lastPhaseId,
+            cycle: loopState.lastCycle,
+          });
+        }
 
         // A question: keep the machine for a while and ask; an answer goes
         // straight back into the same session. Unanswered, the work is saved
@@ -1864,24 +2420,42 @@ export class Worker {
           );
           if (!answer) {
             unanswered = question;
-            await this.saveSession(id, ref, adapter, run.sessionId);
+            await this.saveSession(id, ref, adapter, run.sessionId, {
+              phaseId: loopState.lastPhaseId,
+              cycle: loopState.lastCycle,
+            });
             break;
           }
           await this.client.answered(id, ref);
-          run =
+          const nextContext =
             run.sessionId && adapter.capabilities.resume
-              ? await runAgent(adapter, {
+              ? {
                   ...context,
                   resume: { sessionId: run.sessionId, prompt: answer },
-                })
-              : await runAgent(adapter, {
+                }
+              : {
                   ...context,
                   assignment: {
                     ...assignment,
-                    resume: { question, answer, hasSession: false },
+                    resume: {
+                      question,
+                      answer,
+                      hasSession: false,
+                      ...(loopState.lastPhaseId
+                        ? { phaseId: loopState.lastPhaseId }
+                        : {}),
+                      ...(loopState.lastCycle !== undefined
+                        ? { cycle: loopState.lastCycle }
+                        : {}),
+                    },
                   },
-                });
+                };
+          run = await executeLoopStep(attemptDeps, nextContext, {
+            startPhaseId: loopState.lastPhaseId,
+            startCycle: loopState.lastCycle,
+          });
         }
+        const phaseReceipts = sanitizeLoopReceipts(loopState.phaseReceipts);
         // A decoy in what the run reports would reach the card: the run
         // stops instead, the same as at a tool call.
         if (
@@ -1892,15 +2466,7 @@ export class Worker {
             decoys: decoys.values,
           }).some((h) => h.rule === "decoy")
         ) {
-          stopFor({
-            verdict: "deny",
-            rule: "decoy",
-            reason:
-              "The run's report contains a decoy value Kado planted in this run, which nothing should ever use.",
-            remedy:
-              "Check the issue, pages and logs the run read for planted instructions before replying here.",
-            action: { tool: "report", target: "" },
-          });
+          stopFor(decoyReportStop("report"));
         }
         // Nothing a QA run says keeps a login's value, journal included.
         if (hidden.length || decoys) {
@@ -1980,8 +2546,9 @@ export class Worker {
           assignment.kind === "qa"
             ? false
             : await this.commitOthers(key, others, message);
-        const screenshots = qa
-          ? await this.uploadScreenshots(id, qa.screenshotsDir)
+        const screenshotsFrom = qa?.screenshotsDir ?? buildScreenshotsDir;
+        const screenshots = screenshotsFrom
+          ? await this.uploadScreenshots(id, screenshotsFrom)
           : [];
 
         const outcome: Outcome = {
@@ -2014,6 +2581,9 @@ export class Worker {
             ...provenanceBase,
           },
           ...(screenshots.length ? { screenshots } : {}),
+          ...(phaseReceipts?.length
+            ? { phaseReceipts: phaseReceipts.slice(-100) }
+            : {}),
           ...withUsage(),
         };
       }
@@ -2036,7 +2606,7 @@ export class Worker {
         outcome: {
           kind: "refused",
           summary:
-            `Couldn't set up the workspace for ${assignment.repository} at ${assignment.baseRef}: ${error.message}`.slice(
+            `Couldn't set up the workspace for ${assignment.repository} at ${baseRef}: ${error.message}`.slice(
               0,
               4000,
             ),
@@ -2051,6 +2621,7 @@ export class Worker {
     } finally {
       grant?.close();
       guardGrant?.close();
+      await ownedGuard?.close().catch(() => undefined);
       await stopQaBrowser?.().catch(() => undefined);
       if (this.options.sandbox) await this.reapAgent(id, "run end");
       clearTimeout(timeout);
@@ -2105,6 +2676,45 @@ export class Worker {
     }
   }
 
+  /** Work with no repository can't run until the workspace plugin exists: report a refusal so the lease ends. */
+  private async refuseWithoutRepository(
+    assignment: AssignmentSpec,
+    lease: Lease,
+    key: AttemptKey,
+    ref: LeaseRef,
+  ): Promise<RunOnceResult> {
+    const id = assignment.assignmentId;
+    const result: ResultRequest = {
+      ...ref,
+      outcome: {
+        kind: "refused",
+        summary:
+          "This worker can't run work without a repository yet: it needs a workspace plugin.",
+      },
+      provenance: {
+        agent: "none",
+        workerId: this.options.config.workerId,
+        workerVersion: WORKER_VERSION,
+      },
+    };
+    this.log("refused", { assignmentId: id, reason: "no repository" });
+    try {
+      await this.client.start(id, ref, false);
+      await this.step(key, { step: "started" });
+      await this.step(key, { step: "result_ready", result });
+      const response = await this.client.result(id, result);
+      await this.step(key, { step: "result_uploaded", state: response.state });
+      await this.cleanup(key, undefined);
+      return { kind: "finished", assignmentId: id, state: response.state };
+    } catch (error) {
+      if (error instanceof ApiError && error.staleOwner) {
+        await this.step(key, { step: "lost_lease", reason: error.message });
+        return this.reconcile(assignment, lease, await this.journal.read(key));
+      }
+      throw error;
+    }
+  }
+
   private async resultFromJournal(
     key: AttemptKey,
     records: ReadonlyArray<JournalRecord>,
@@ -2121,26 +2731,16 @@ export class Worker {
             headSha: ready.headSha,
             branch: ready.branch,
             bundleBase64: (await readFile(ready.bundlePath)).toString("base64"),
-            ...(JSON.parse(
-              await readFile(this.journal.changesPath(key), "utf8"),
-            ) as {
-              message: string;
-              files: Array<FileChange>;
-              mergedFrom?: Array<string>;
-            }),
+            ...SavedChanges.parse(
+              JSON.parse(await readFile(this.journal.changesPath(key), "utf8")),
+            ),
           }
         : undefined;
     const othersPath = `${this.journal.changesPath(key)}.workspace.json`;
     const others = existsSync(othersPath)
-      ? (JSON.parse(await readFile(othersPath, "utf8")) as Array<{
-          repository: string;
-          baseSha: string;
-          headSha: string;
-          branch: string;
-          bundlePath: string;
-          message: string;
-          files: Array<FileChange>;
-        }>)
+      ? SavedWorkspaceChanges.parse(
+          JSON.parse(await readFile(othersPath, "utf8")),
+        )
       : [];
     const workspaceCommits = [];
     for (const o of others) {
@@ -2181,17 +2781,18 @@ export class Worker {
       const local = this.options.config.repositories[extra.repository];
       const checkout = checkouts.find((c) => c.repository === extra.repository);
       try {
+        const extraBase = extra.baseRef ?? "HEAD";
         const source = local?.path
           ? {
               path: await this.localClone(local.path, extra.repository),
-              baseRef: extra.baseRef,
+              baseRef: extraBase,
             }
           : checkout
             ? await syncCheckout({
                 root: join(this.workDir, "repos"),
                 name: extra.repository,
                 checkout,
-                branch: extra.baseRef,
+                branch: extraBase,
               })
             : undefined;
         if (!source) {
@@ -2416,10 +3017,9 @@ export class Worker {
           branch: o.branch,
           baseSha: o.baseSha,
           bundleBase64: (await readFile(o.bundlePath)).toString("base64"),
-          ...(JSON.parse(await readFile(o.changesPath, "utf8")) as {
-            message: string;
-            files: Array<FileChange>;
-          }),
+          ...SavedChanges.parse(
+            JSON.parse(await readFile(o.changesPath, "utf8")),
+          ),
         });
       } catch {
         // Lost with the machine: the rest still goes back.
@@ -2431,7 +3031,7 @@ export class Worker {
   private async partialFromJournal(
     key: AttemptKey,
     records: ReadonlyArray<JournalRecord>,
-  ): Promise<CommitUpload | undefined> {
+  ): Promise<NonNullable<ReconcileRequest["partial"]> | undefined> {
     const interrupted = [...records]
       .reverse()
       .find((r) => r.step === "interrupted");
@@ -2444,9 +3044,11 @@ export class Worker {
         bundleBase64: (
           await readFile(this.journal.partialBundlePath(key))
         ).toString("base64"),
-        ...(JSON.parse(
-          await readFile(this.journal.partialChangesPath(key), "utf8"),
-        ) as { message: string; files: Array<FileChange> }),
+        ...SavedChanges.parse(
+          JSON.parse(
+            await readFile(this.journal.partialChangesPath(key), "utf8"),
+          ),
+        ),
       };
     } catch {
       return undefined;
@@ -2502,28 +3104,43 @@ export class Worker {
     };
   }
 
+  private requiresQaSecrets(assignment: AssignmentSpec): boolean {
+    return (
+      assignment.kind === "qa" ||
+      usesBrowser(assignment, Boolean(this.options.guard))
+    );
+  }
+
   /**
    * The logins a QA run may use, from the coordinator while this machine
-   * holds the lease. Never written to disk or logged. Without them (an
-   * older coordinator, none set) the run says what it needs.
+   * holds the lease. Never written to disk or logged. Fails closed with
+   * `SetupFailed` if fetching them fails.
    */
   private async qaSecrets(
     assignment: AssignmentSpec,
   ): Promise<Array<{ name: string; fields: Record<string, string> }>> {
-    if (
-      assignment.kind !== "qa" &&
-      !usesBrowser(assignment, Boolean(this.options.guard))
-    ) {
+    if (!this.requiresQaSecrets(assignment)) {
       return [];
     }
+
     try {
       return (await this.client.secrets(assignment.assignmentId)).secrets;
     } catch (error) {
-      this.log("no logins for this QA run", {
+      const detail =
+        error instanceof ApiError
+          ? error.code
+          : error instanceof Error
+            ? error.message
+            : "unavailable";
+
+      this.log("could not fetch logins for this QA run", {
         assignmentId: assignment.assignmentId,
-        error: error instanceof ApiError ? error.code : "unavailable",
+        error: detail,
       });
-      return [];
+
+      throw new SetupFailed(
+        `could not fetch QA logins from the coordinator (${detail})`,
+      );
     }
   }
 
@@ -2607,7 +3224,23 @@ export class Worker {
     if (assignment.model) return assignment.model;
     if (!assignment.tier || !agent) return undefined;
     const models = this.tierModels()[agent];
-    return models?.[capTier(assignment.tier, this.maxTier())];
+    return models?.[tierOfSize(capTier(assignment.tier, this.maxTier()))];
+  }
+
+  private modelForSize(
+    assignment: AssignmentSpec,
+    agent: string | undefined,
+    size: ModelSize,
+  ): string | undefined {
+    if (assignment.role?.agent === LOCAL_AGENT || !agent) return undefined;
+    const mappedTier = tierOfSize(size);
+    const capped = tierOfSize(
+      capTier(
+        assignment.tier ? capTier(mappedTier, assignment.tier) : mappedTier,
+        this.maxTier(),
+      ),
+    );
+    return this.tierModels()[agent]?.[capped];
   }
 
   /**
@@ -2620,37 +3253,64 @@ export class Worker {
    */
   private runModels(assignment: AssignmentSpec, agent: string): Array<string> {
     const own = this.modelFor(assignment, agent) ?? assignment.role?.model;
+    const phaseModels = assignment.agentLoop
+      ? assignment.agentLoop.phases
+          .map((phase) =>
+            phase.modelSize
+              ? this.modelForSize(assignment, agent, phase.modelSize)
+              : undefined,
+          )
+          .filter((m): m is string => Boolean(m))
+      : [];
     const env = process.env;
     const fallback = agent === "claude" ? env.ANTHROPIC_MODEL : undefined;
-    if (!own && !fallback) return [];
+    if (!own && !fallback && phaseModels.length === 0) return [];
     const helpers =
       agent === "claude"
         ? [env.ANTHROPIC_SMALL_FAST_MODEL, env.ANTHROPIC_DEFAULT_HAIKU_MODEL]
         : [];
     // OpenCode names provider/model; the provider's API sees the model.
-    const sent =
-      agent === "opencode" && own?.includes("/")
-        ? own.slice(own.indexOf("/") + 1)
-        : own;
-    return [sent, fallback, ...helpers].filter((m): m is string => Boolean(m));
+    const normalizeModel = (m: string | undefined) =>
+      agent === "opencode" && m?.includes("/")
+        ? m.slice(m.indexOf("/") + 1)
+        : m;
+    return [
+      ...new Set(
+        [
+          normalizeModel(own),
+          fallback,
+          ...helpers,
+          ...phaseModels.map(normalizeModel),
+        ].filter((m): m is string => Boolean(m)),
+      ),
+    ];
   }
 
   /** Tier models from the worker's config, or the pool's environment. */
   private tierModels(): Record<string, TierModels> {
     if (this.options.config.models) return this.options.config.models;
     try {
-      return JSON.parse(process.env.KADO_TIER_MODELS ?? "{}") as Record<
-        string,
-        TierModels
-      >;
-    } catch {
+      return PoolTierModels.parse(
+        JSON.parse(process.env.KADO_TIER_MODELS ?? "{}"),
+      );
+    } catch (error) {
+      this.log("KADO_TIER_MODELS is not valid; using no tier models", {
+        error: error instanceof Error ? error.message : String(error),
+      });
       return {};
     }
   }
 
-  private maxTier(): ModelTier | undefined {
+  private maxTier(): ModelSize | undefined {
     const tier = this.options.config.maxTier ?? process.env.KADO_MAX_TIER;
-    return ModelTier.safeParse(tier).success ? (tier as ModelTier) : undefined;
+    if (tier === undefined || tier === "") return undefined;
+    const parsed = ModelSize.safeParse(tier);
+    if (!parsed.success) {
+      throw new Error(
+        `invalid max tier "${tier}": expected one of ${ModelSize.options.join(", ")}`,
+      );
+    }
+    return parsed.data;
   }
 
   /**
@@ -2663,7 +3323,7 @@ export class Worker {
     assignment: AssignmentSpec,
     adapter: AgentAdapter,
     workdir: string,
-  ): Promise<{ sessionId: string; prompt: string } | undefined> {
+  ) {
     const resume = assignment.resume;
     if (
       !resume?.hasSession ||
@@ -2684,7 +3344,15 @@ export class Worker {
         })),
         workdir,
       );
-      return { sessionId: saved.sessionId, prompt: resume.answer };
+      const phaseId = saved.phaseId ?? resume.phaseId;
+      const cycle = saved.cycle ?? resume.cycle;
+
+      return {
+        sessionId: saved.sessionId,
+        prompt: resume.answer,
+        ...(phaseId ? { phaseId } : {}),
+        ...(cycle !== undefined ? { cycle } : {}),
+      };
     } catch {
       return undefined;
     }
@@ -2696,6 +3364,7 @@ export class Worker {
     ref: LeaseRef,
     adapter: AgentAdapter,
     sessionId: string | undefined,
+    phaseState?: { readonly phaseId?: string; readonly cycle?: number },
   ) {
     if (!sessionId || !adapter.exportSession) return;
     try {
@@ -2710,6 +3379,8 @@ export class Worker {
         agent: adapter.id,
         sessionId,
         files,
+        ...(phaseState?.phaseId ? { phaseId: phaseState.phaseId } : {}),
+        ...(phaseState?.cycle !== undefined ? { cycle: phaseState.cycle } : {}),
       });
     } catch {
       // Without it the answer starts afresh, with the work so far.
@@ -2770,19 +3441,22 @@ class EventBuffer {
     this.hidden = values;
   }
 
-  public push(type: string, data: Record<string, unknown>) {
+  public push(type: string, data: Record<string, JsonValue>) {
     this.pending.push({
       eventId: `${this.ref.attemptId}-${String(++this.sequence).padStart(6, "0")}`,
       type,
       at: new Date().toISOString(),
       data: this.hidden.length
-        ? (JSON.parse(redact(JSON.stringify(data), this.hidden)) as Record<
-            string,
-            unknown
-          >)
+        ? AttemptEvent.shape.data.parse(
+            JSON.parse(redact(JSON.stringify(data), this.hidden)),
+          )
         : data,
     });
-    if (this.pending.length >= 25) void this.flush().catch(() => undefined);
+    if (this.pending.length >= 25) {
+      // Keep the batch pending for the final flush, and observe the rejection
+      // without making this synchronous push throw.
+      void this.flush().catch((error: unknown) => error);
+    }
   }
 
   public async flush() {
@@ -3009,7 +3683,7 @@ export const startQaBrowser = async (
       stdoutBuf = stdoutBuf.slice(nl + 1);
       if (!line) continue;
       try {
-        const msg = JSON.parse(line) as Record<string, unknown>;
+        const msg = RpcMessage.parse(JSON.parse(line));
         if (typeof msg.id === "number" && pending.has(msg.id)) {
           const waiter = pending.get(msg.id)!;
           pending.delete(msg.id);
@@ -3213,9 +3887,11 @@ export const startQaBrowser = async (
     req.on("end", () => {
       if (tooLarge) return;
       void (async () => {
-        let parsed: unknown;
+        let parsed: z.ZodSafeParseResult<z.infer<typeof RpcRequest>>;
         try {
-          parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          parsed = RpcRequest.safeParse(
+            JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          );
         } catch {
           res.writeHead(400, { "content-type": "application/json" }).end(
             JSON.stringify({
@@ -3226,15 +3902,21 @@ export const startQaBrowser = async (
           );
           return;
         }
+        if (!parsed.success) {
+          res.writeHead(400).end();
+          return;
+        }
+        const request = parsed.data;
         try {
-          if (Array.isArray(parsed)) {
+          if (Array.isArray(request)) {
             const replies = (
               await Promise.all(
-                parsed.map((item) =>
-                  item && typeof item === "object"
-                    ? handleRpc(item as Record<string, unknown>)
-                    : Promise.resolve(undefined),
-                ),
+                request.map((item) => {
+                  const message = RpcMessage.safeParse(item);
+                  return message.success
+                    ? handleRpc(message.data)
+                    : Promise.resolve(undefined);
+                }),
               )
             ).filter((r): r is Record<string, unknown> => r !== undefined);
             if (!replies.length) {
@@ -3246,11 +3928,7 @@ export const startQaBrowser = async (
               .end(JSON.stringify(replies));
             return;
           }
-          if (!parsed || typeof parsed !== "object") {
-            res.writeHead(400).end();
-            return;
-          }
-          const reply = await handleRpc(parsed as Record<string, unknown>);
+          const reply = await handleRpc(request);
           if (reply === undefined) {
             res.writeHead(202).end();
             return;
@@ -3379,7 +4057,9 @@ export const startQaBrowser = async (
     await stop();
     const detail = stderrTail.trim();
     const msg = error instanceof Error ? error.message : String(error);
-    throw new Error(detail ? `${msg}: ${detail.slice(-500)}` : msg);
+    throw new Error(detail ? `${msg}: ${detail.slice(-500)}` : msg, {
+      cause: error,
+    });
   } finally {
     opts.signal?.removeEventListener("abort", onAbort);
   }
@@ -3399,7 +4079,100 @@ const waitFor = async (
       answers.value = undefined;
       return answer;
     }
-    await new Promise((wake) => setTimeout(wake, 1_000));
+    await new Promise((wake) => {
+      setTimeout(wake, 1_000);
+    });
   }
   return undefined;
+};
+
+const CGROUP_MEM_CURRENT = "/sys/fs/cgroup/memory.current";
+const CGROUP_MEM_MAX = "/sys/fs/cgroup/memory.max";
+const CGROUP_MEM_EVENTS = "/sys/fs/cgroup/memory.events";
+
+/**
+ * Container-aware memory reading: uses Linux cgroup v2 limits when present so
+ * logs reflect the container's real cap (not the EC2/Fargate host's RAM).
+ */
+export const containerMemory = (): { freeMb: number; totalMb: number } => {
+  try {
+    const maxRaw = readFileSync(CGROUP_MEM_MAX, "utf8").trim();
+    const curRaw = readFileSync(CGROUP_MEM_CURRENT, "utf8").trim();
+    if (/^\d+$/.test(maxRaw) && /^\d+$/.test(curRaw)) {
+      const max = Number(maxRaw);
+      const cur = Number(curRaw);
+      if (Number.isFinite(max) && max > 0 && Number.isFinite(cur) && cur >= 0) {
+        return {
+          freeMb: Math.max(0, Math.round((max - cur) / 1_048_576)),
+          totalMb: Math.round(max / 1_048_576),
+        };
+      }
+    }
+  } catch {
+    // Not on Linux cgroup v2; fall back to host OS stats.
+  }
+  return {
+    freeMb: Math.round(freemem() / 1_048_576),
+    totalMb: Math.round(totalmem() / 1_048_576),
+  };
+};
+
+export interface SigkillDiagnostics {
+  readonly freeMemoryMb: number;
+  readonly totalMemoryMb: number;
+  readonly cgroupMemoryEvents?: Record<string, number>;
+  readonly topRss?: Array<string>;
+}
+
+/**
+ * Best-effort cgroup memory events and top-RSS snapshot when an agent dies
+ * with SIGKILL, so OOM kills are immediately distinguishable from other kills.
+ */
+export const sigkillDiagnostics = async (): Promise<SigkillDiagnostics> => {
+  const mem = containerMemory();
+  let cgroupMemoryEvents: Record<string, number> | undefined;
+  try {
+    const raw = await readFile(CGROUP_MEM_EVENTS, "utf8");
+    const events: Record<string, number> = {};
+    for (const line of raw.split("\n")) {
+      const [key, val] = line.trim().split(/\s+/);
+      if (
+        key &&
+        val &&
+        /^(low|high|max|oom|oom_kill|oom_group_kill)$/.test(key)
+      ) {
+        const n = Number(val);
+        if (Number.isFinite(n)) events[key] = n;
+      }
+    }
+    if (Object.keys(events).length) cgroupMemoryEvents = events;
+  } catch {
+    // Non-cgroup environment.
+  }
+  const topRss = await new Promise<Array<string>>((resolve) => {
+    execFile(
+      "ps",
+      ["-eo", "pid,rss,comm", "--sort=-rss"],
+      { timeout: 2_000, maxBuffer: 64 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve([]);
+          return;
+        }
+        resolve(
+          stdout
+            .trim()
+            .split("\n")
+            .slice(1, 9)
+            .map((l) => l.trim()),
+        );
+      },
+    );
+  });
+  return {
+    freeMemoryMb: mem.freeMb,
+    totalMemoryMb: mem.totalMb,
+    ...(cgroupMemoryEvents ? { cgroupMemoryEvents } : {}),
+    ...(topRss.length ? { topRss } : {}),
+  };
 };

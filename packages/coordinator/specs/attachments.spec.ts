@@ -165,7 +165,9 @@ describe("images", () => {
 });
 
 describe("an organization's issue types", () => {
-  const facts = (types: () => Promise<unknown>) =>
+  const facts = (
+    types: () => Promise<Array<{ name: string; is_enabled?: boolean }>>,
+  ) =>
     new AssistantGitHub(
       {
         installationFor: async () => 1,

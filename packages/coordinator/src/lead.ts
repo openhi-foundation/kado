@@ -1,4 +1,5 @@
 import { LEAD_INSTRUCTIONS } from "@kado/protocol";
+import { z } from "zod";
 import type { ChatModel } from "./assistant/model";
 import type { OrgMemoryProvider } from "./memory-provider";
 import { usageOf } from "./models/pricing";
@@ -185,7 +186,8 @@ export const skippedNote = (why: LeadSkip): string => {
     timeout: "the model timed out",
     invalid_reply: "the model's reply wasn't in a form I could read",
     error: "the model returned an error",
-    decoy: "a planted-instruction alarm stopped it, which a person has to look at",
+    decoy:
+      "a planted-instruction alarm stopped it, which a person has to look at",
     repeat: "the same stop came again, so my first answer didn't work",
   };
   return `I couldn't read this PR: ${cause[why]}. Please check it in full.`;
@@ -203,7 +205,11 @@ export const skipOfError = (error: unknown): LeadSkip => {
 
 const SHOWN_CHARS = 60_000;
 const clip = (text: string | undefined, max = SHOWN_CHARS): string =>
-  !text ? "" : text.length > max ? `${text.slice(0, max)}\n[cut]` : text;
+  !text
+    ? ""
+    : text.length > max
+      ? `${text.slice(0, max)}\n[Truncated: showing first ${max} of ${text.length} characters — partial input]`
+      : text;
 
 const textOf = (message: { content: ReadonlyArray<object> }): string =>
   message.content
@@ -247,6 +253,8 @@ const objectSpans = (raw: string): Array<string> => {
   return spans;
 };
 
+const ReplyObject = z.record(z.string(), z.unknown());
+
 /** The reply's JSON object, wherever prose around it puts it: the longest that parses. */
 const jsonOf = (raw: string): Record<string, unknown> | undefined => {
   let best: Record<string, unknown> | undefined;
@@ -254,9 +262,9 @@ const jsonOf = (raw: string): Record<string, unknown> | undefined => {
   for (const span of objectSpans(raw)) {
     if (span.length <= bestLength) continue;
     try {
-      const parsed: unknown = JSON.parse(span);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        best = parsed as Record<string, unknown>;
+      const parsed = ReplyObject.safeParse(JSON.parse(span));
+      if (parsed.success) {
+        best = parsed.data;
         bestLength = span.length;
       }
     } catch {
@@ -326,7 +334,54 @@ export interface LeadDeps {
     readonly body: string;
   }) => Promise<string | undefined>;
   readonly log?: (line: Record<string, unknown>) => void;
+  /** Waits between model retries; tests pass a no-op. */
+  readonly sleep?: (ms: number) => Promise<void>;
 }
+
+/** Waits before each retry of a failed model call, so at most two retries. */
+const MODEL_RETRY_BACKOFF_MS = [500, 2000] as const;
+
+const TRANSIENT_NAMES = new Set([
+  "ThrottlingException",
+  "TooManyRequestsException",
+  "ModelTimeoutException",
+  "ModelNotReadyException",
+  "ServiceUnavailableException",
+  "InternalServerException",
+  "TimeoutError",
+  "RequestTimeout",
+]);
+const TRANSIENT_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "EPIPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+]);
+
+/** Throttling, timeouts, 5xx and network errors; access and validation errors are not. */
+const isTransient = (error: unknown): boolean => {
+  if (typeof error !== "object" || error === null) return false;
+  const e = error as {
+    name?: string;
+    code?: string;
+    $metadata?: { httpStatusCode?: number };
+    $retryable?: unknown;
+  };
+  const status = e.$metadata?.httpStatusCode;
+  return (
+    TRANSIENT_NAMES.has(e.name ?? "") ||
+    TRANSIENT_CODES.has(e.code ?? "") ||
+    status === 429 ||
+    (status !== undefined && status >= 500 && status !== 501) ||
+    Boolean(e.$retryable)
+  );
+};
+
+const REPAIR_SUFFIX = `
+
+Your previous reply could not be parsed. Reply again with the JSON object only, in exactly the format above: no prose, no code fence.`;
 
 const STOP_FORMAT = `Reply with JSON only:
 {"decision": "answer" | "escalate",
@@ -398,6 +453,37 @@ export class Lead {
         );
     }
     return jsonOf(textOf(reply.message));
+  }
+
+  /** Ask, retrying a transient model error with backoff before giving up. */
+  private async askWithRetry(
+    owner: string,
+    model: ChatModel,
+    format: string,
+    content: string,
+  ): Promise<Record<string, unknown> | undefined> {
+    const sleep =
+      this.deps.sleep ??
+      ((ms) =>
+        new Promise((r) => {
+          setTimeout(r, ms);
+        }));
+    for (let retry = 0; ; retry++) {
+      try {
+        return await this.ask(owner, model, format, content);
+      } catch (error) {
+        if (retry >= MODEL_RETRY_BACKOFF_MS.length || !isTransient(error)) {
+          throw error;
+        }
+        this.log({
+          msg: "kado.lead_retry",
+          owner,
+          retry: retry + 1,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        await sleep(MODEL_RETRY_BACKOFF_MS[retry]);
+      }
+    }
   }
 
   private async memoryOf(owner: string, repository: string): Promise<string> {
@@ -612,33 +698,46 @@ export class Lead {
           note: skippedNote(ready.skip),
         };
       }
-      const json = await this.ask(
+      const content = [
+        `## ${pull.repository}#${pull.number}: ${pull.title}`,
+        "",
+        "## The card",
+        clip(pull.card, 12_000) || "(none)",
+        "",
+        "## The PR description",
+        clip(pull.description, 8000) || "(empty)",
+        "",
+        "## Reviews and comments, oldest first",
+        clip(pull.threads, 20_000) || "(none)",
+        "",
+        "## Checks",
+        clip(pull.checks, 6000) || "(none)",
+        "",
+        "## What the organization has decided and its conventions",
+        (await this.memoryOf(pull.owner, pull.repository)) || "(nothing)",
+        "",
+        pull.diff && pull.diff.length > SHOWN_CHARS
+          ? "## The diff (PARTIAL — truncated, do NOT approve unseen code as complete)"
+          : "## The diff",
+        clip(pull.diff, SHOWN_CHARS) || "(empty)",
+      ].join("\n");
+      let json = await this.askWithRetry(
         pull.owner,
         ready.model,
         PULL_FORMAT,
-        [
-          `## ${pull.repository}#${pull.number}: ${pull.title}`,
-          "",
-          "## The card",
-          clip(pull.card, 12_000) || "(none)",
-          "",
-          "## The PR description",
-          clip(pull.description, 8000) || "(empty)",
-          "",
-          "## Reviews and comments, oldest first",
-          clip(pull.threads, 20_000) || "(none)",
-          "",
-          "## Checks",
-          clip(pull.checks, 6000) || "(none)",
-          "",
-          "## What the organization has decided and its conventions",
-          (await this.memoryOf(pull.owner, pull.repository)) || "(nothing)",
-          "",
-          "## The diff",
-          clip(pull.diff, 60_000) || "(empty)",
-        ].join("\n"),
+        content,
       );
-      if (!json) {
+      // One strict JSON-only repair attempt before the fallback comment, when
+      // there is no JSON or it lacks the checklist object.
+      if (!hasChecklist(json)) {
+        json = await this.askWithRetry(
+          pull.owner,
+          ready.model,
+          PULL_FORMAT,
+          content + REPAIR_SUFFIX,
+        );
+      }
+      if (!hasChecklist(json)) {
         const reason = "the reply had no JSON object I could parse";
         this.log({
           msg: "kado.lead_failed",
@@ -671,6 +770,14 @@ export class Lead {
     }
   }
 }
+
+/** Whether a parsed reply has the checklist object a verdict needs. */
+const hasChecklist = (
+  json: Record<string, unknown> | undefined,
+): json is Record<string, unknown> =>
+  typeof json?.checklist === "object" &&
+  json.checklist !== null &&
+  !Array.isArray(json.checklist);
 
 /** The Lead's reading of a PR as a verdict; ready only when every item is met. */
 export const verdictOf = (

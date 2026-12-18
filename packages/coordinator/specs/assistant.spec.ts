@@ -1,8 +1,11 @@
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BoardSettings, type TokenRates } from "@kado/protocol";
+import { BoardSettings } from "@kado/protocol";
+import type { JsonValue, TokenRates } from "@kado/protocol";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { z } from "zod";
+import { ChannelNote } from "../src/substrate/types/slack";
 import {
   AssistantGitHub,
   asObject,
@@ -27,17 +30,20 @@ import {
   systemPrompt,
   trim,
   withoutKado,
-  type AssistantContext,
-  type ChatMessage,
-  type ChatModel,
-  type DynamoDbLocal,
-  type CreateTaskInput,
-  type FoundImage,
-  type GitHubApp,
-  type GitHubFollowUps,
-  type QaStarter,
-  type GitHubBoards,
-  type RepositoryAccess,
+  orgOfOne,
+  GitHubApp,
+  GitHubFollowUps,
+  QaStarter,
+  GitHubBoards,
+  RepositoryAccess,
+} from "../src";
+import type {
+  AssistantContext,
+  ChatMessage,
+  ChatModel,
+  DynamoDbLocal,
+  CreateTaskInput,
+  FoundImage,
 } from "../src";
 
 let dynamo: DynamoDbLocal;
@@ -67,13 +73,191 @@ afterAll(async () => {
   await dynamo?.stop();
 });
 
-const setup = async ({
-  kadoLogin = "kado-bot",
-  ...extra
-}: Pick<
-  Parameters<typeof assistantTools>[0],
-  "startIssue" | "threadImages" | "qa" | "followUps"
-> & { kadoLogin?: string } = {}) => {
+const readIssue = (repository: string, path: string) => {
+  // Issues have ids for sub-issue links; #7's parent is #5.
+  const issue = /^\/issues\/(\d+)$/.exec(path);
+  if (issue) {
+    return { id: 1000 + Number(issue[1]) };
+  }
+  if (path === "/issues/7/parent") {
+    return {
+      number: 5,
+      repository_url: `https://api.github.com/repos/${repository}`,
+    };
+  }
+  if (path.startsWith("/milestones?")) {
+    return [
+      { number: 3, title: "Beta" },
+      { number: 4, title: "Launch" },
+    ];
+  }
+  return undefined;
+};
+
+const pullBranch = (repository: string, path: string) => {
+  // PR #40 merged into main, from a branch of its own; #41 is open,
+  // from the default branch itself.
+  if (/\/pulls\/4[01]$/.test(path)) {
+    return {
+      state: path.endsWith("40") ? "closed" : "open",
+      merged: path.endsWith("40"),
+      merge_commit_sha: "m40",
+      head: {
+        sha: "h40",
+        ref: path.endsWith("40") ? "kado/fix" : "main",
+        repo: { full_name: repository },
+      },
+      base: { ref: "main" },
+      html_url: `https://github.com/${repository}${path}`,
+    };
+  }
+  return undefined;
+};
+
+const readPull = (repository: string, path: string) => {
+  // #7 is an issue, so GitHub has no PR by that number.
+  if (path === "/pulls/7") {
+    throw new Error("404");
+  }
+  // PR #50 is an open draft into main.
+  if (path === "/pulls/50") {
+    return {
+      state: "open",
+      draft: true,
+      node_id: "PR_50",
+      head: { sha: "h50", ref: "kado/x", repo: null },
+      base: { ref: "main" },
+      html_url: `https://github.com/${repository}/pull/50`,
+    };
+  }
+  if (path.startsWith("/pulls?state=open&base=")) {
+    return [];
+  }
+  return pullBranch(repository, path) ?? pullStatus(repository, path);
+};
+
+const pullStatus = (repository: string, path: string) => {
+  // PR #30 is ready to merge; #31 waits on a required review.
+  if (/\/pulls\/3[01]$/.test(path)) {
+    return {
+      state: "open",
+      mergeable_state: path.endsWith("30") ? "clean" : "blocked",
+      head: { sha: "abc" },
+      base: { ref: "main" },
+      html_url: `https://github.com/${repository}${path}`,
+    };
+  }
+  // PR #21 is the team's own branch; #22 comes from a fork.
+  if (/\/pulls\/2[12]$/.test(path)) {
+    return {
+      state: "open",
+      head: {
+        ref: "develop",
+        repo: {
+          full_name: path.endsWith("21") ? repository : "fork/app",
+        },
+      },
+    };
+  }
+  return undefined;
+};
+
+const ciResponse = (path: string) => {
+  if (path.startsWith("/actions/runs?head_sha=")) {
+    return {
+      workflow_runs: [
+        { id: 9, name: "ci", conclusion: "failure" },
+        { id: 8, name: "lint", conclusion: "success" },
+      ],
+    };
+  }
+  if (path.startsWith("/commits/abc/check-runs")) {
+    return {
+      check_runs: [
+        {
+          id: 501,
+          name: "test",
+          conclusion: "failure",
+          html_url: "https://ci/501",
+          app: { slug: "github-actions" },
+        },
+        { id: 502, name: "lint", conclusion: "success" },
+      ],
+    };
+  }
+  if (path === "/commits/abc/status") {
+    return {
+      statuses: [
+        {
+          context: "AWS Amplify",
+          state: "failure",
+          description: "Build failed",
+          target_url: "https://amplify",
+        },
+      ],
+    };
+  }
+  return undefined;
+};
+
+const deploymentResponse = (path: string) => {
+  if (path.startsWith("/deployments?")) {
+    return [
+      { id: 2, sha: "d2", environment: "production", created_at: "t2" },
+      { id: 1, sha: "d1", environment: "production", created_at: "t1" },
+    ];
+  }
+  if (path.startsWith("/deployments/2/statuses")) {
+    return [{ state: "success", environment_url: "https://app.example" }];
+  }
+  if (path === "/compare/m40...d2") {
+    return { status: "ahead" };
+  }
+  return undefined;
+};
+
+const releaseResponse = (method: string, path: string, repository: string) => {
+  if (path === "/releases/latest") {
+    return { tag_name: "v1.2.3" };
+  }
+  if (path === "/releases/generate-notes") {
+    return { name: "v1.2.4", body: "## What's Changed" };
+  }
+  if (method === "POST" && path === "/releases") {
+    return { html_url: "https://github.com/acme/app/releases/v1.2.4" };
+  }
+  return { html_url: `https://github.com/${repository}${path}` };
+};
+
+const githubResponse = (repository: string, method: string, path: string) => {
+  if (method === "GET") {
+    const read = readIssue(repository, path) ?? readPull(repository, path);
+    if (read) {
+      return read;
+    }
+  }
+  return serviceResponse(repository, method, path);
+};
+
+const serviceResponse = (repository: string, method: string, path: string) => {
+  if (method === "PUT" && path.endsWith("/merge")) {
+    return { sha: "m1" };
+  }
+  return (
+    ciResponse(path) ??
+    deploymentResponse(path) ??
+    releaseResponse(method, path, repository)
+  );
+};
+
+const defaultRepositorySettings = {
+  default_branch: "main",
+  allow_merge_commit: false,
+  allow_squash_merge: true,
+  unrelated_setting: "preserved",
+};
+
+const assistantFixture = async (kadoLogin = "kado-bot") => {
   const tableName = `kado-assistant-${++tableCount}`;
   await createTable(dynamo.endpoint, tableName);
   const coordinator = new Coordinator({
@@ -87,15 +271,62 @@ const setup = async ({
     ),
     rates: async (model) => RATES[model],
   });
+  const app = new GitHubApp({
+    appId: "1",
+    appSlug: "assistant",
+    accountLogin: kadoLogin,
+    privateKey: "unused",
+    webhookSecret: "unused",
+  });
+
+  const access = new RepositoryAccess(app);
+  const boards = new GitHubBoards(app, coordinator);
+  const github = new AssistantGitHub(
+    app,
+    coordinator,
+    boards,
+    access,
+    () => "2026-10-27",
+  );
+  return { app, access, boards, coordinator, github };
+};
+
+const setup = async (
+  options: Pick<
+    Parameters<typeof assistantTools>[0],
+    "startIssue" | "threadImages"
+  > & {
+    qa?: Pick<QaStarter, "task">;
+    followUps?: Pick<GitHubFollowUps, "onFeedback">;
+    kadoLogin?: string;
+    repositorySettings?: JsonValue;
+  } = {},
+) => {
+  const {
+    kadoLogin,
+    repositorySettings = defaultRepositorySettings,
+    qa,
+    followUps,
+    ...extra
+  } = options;
+  const { app, boards, coordinator, github } =
+    await assistantFixture(kadoLogin);
   const done: Array<string> = [];
+  const boardsSet: Array<string> = [];
+  const settingsSet: Array<BoardSettings> = [];
+  Object.assign(boards, {
+    set: async (board: string, settings: BoardSettings) => {
+      boardsSet.push(board);
+      settingsSet.push(settings);
+      return { indexed: 3 };
+    },
+  });
   // GitHub as the assistant sees it, faked one level up from the App.
-  const github = {
-    todayIs: "2026-10-27",
+  Object.assign(github, {
     listBoards: async (org: string) => [
       { board: `${org}/1`, title: "Acme board", url: "", followed: false },
       { board: `${org}/2`, title: "Design", url: "", followed: false },
     ],
-    resolveBoard: AssistantGitHub.prototype.resolveBoard,
     visibleOwner: (owners: ReadonlyArray<string>, owner: string) => {
       if (!owners.includes(owner.toLowerCase())) {
         throw new Refused(
@@ -208,7 +439,6 @@ const setup = async ({
         html_url: `https://github.com/acme/app/issues/${number}`,
       };
     },
-    kadoLogin,
     installationFor: async () => 1,
     images: async () => [],
     ownerGraphql: async (
@@ -225,144 +455,17 @@ const setup = async ({
         ? "2026-10-30T00:00:00.000Z Running tests\n2026-10-30T00:00:01.000Z Error: expected 2 to be 3"
         : "",
     issueRequest: async (
-      owner: string,
-      repo: string,
-      method: string,
-      path: string,
-      body?: unknown,
+      ...[owner, repo, method, path, body]: Parameters<
+        AssistantGitHub["issueRequest"]
+      >
     ) => {
       done.push(
         `${method} ${owner}/${repo}${path} ${JSON.stringify(body ?? null)}`,
       );
-      // Issues have ids for sub-issue links; #7's parent is #5.
-      const issue = /^\/issues\/(\d+)$/.exec(path);
-      if (method === "GET" && issue) return { id: 1000 + Number(issue[1]) };
-      if (method === "GET" && path === "/issues/7/parent") {
-        return {
-          number: 5,
-          repository_url: `https://api.github.com/repos/${owner}/${repo}`,
-        };
-      }
-      if (method === "GET" && path.startsWith("/milestones?")) {
-        return [
-          { number: 3, title: "Beta" },
-          { number: 4, title: "Launch" },
-        ];
-      }
-      // #7 is an issue, so GitHub has no PR by that number.
-      if (method === "GET" && path === "/pulls/7") throw new Error("404");
-      // PR #50 is an open draft into main.
-      if (method === "GET" && path === "/pulls/50") {
-        return {
-          state: "open",
-          draft: true,
-          node_id: "PR_50",
-          head: { sha: "h50", ref: "kado/x", repo: null },
-          base: { ref: "main" },
-          html_url: `https://github.com/${owner}/${repo}/pull/50`,
-        };
-      }
-      // PR #40 merged into main, from a branch of its own; #41 is open,
-      // from the default branch itself.
-      if (method === "GET" && /\/pulls\/4[01]$/.test(path)) {
-        return {
-          state: path.endsWith("40") ? "closed" : "open",
-          merged: path.endsWith("40"),
-          merge_commit_sha: "m40",
-          head: {
-            sha: "h40",
-            ref: path.endsWith("40") ? "kado/fix" : "main",
-            repo: { full_name: `${owner}/${repo}` },
-          },
-          base: { ref: "main" },
-          html_url: `https://github.com/${owner}/${repo}${path}`,
-        };
-      }
-      if (method === "GET" && path.startsWith("/pulls?state=open&base=")) {
-        return [];
-      }
-      if (path.startsWith("/actions/runs?head_sha=")) {
-        return {
-          workflow_runs: [
-            { id: 9, name: "ci", conclusion: "failure" },
-            { id: 8, name: "lint", conclusion: "success" },
-          ],
-        };
-      }
-      if (path.startsWith("/commits/abc/check-runs")) {
-        return {
-          check_runs: [
-            {
-              id: 501,
-              name: "test",
-              conclusion: "failure",
-              html_url: "https://ci/501",
-              app: { slug: "github-actions" },
-            },
-            { id: 502, name: "lint", conclusion: "success" },
-          ],
-        };
-      }
-      if (path === "/commits/abc/status") {
-        return {
-          statuses: [
-            {
-              context: "AWS Amplify",
-              state: "failure",
-              description: "Build failed",
-              target_url: "https://amplify",
-            },
-          ],
-        };
-      }
-      if (path.startsWith("/deployments?")) {
-        return [
-          { id: 2, sha: "d2", environment: "production", created_at: "t2" },
-          { id: 1, sha: "d1", environment: "production", created_at: "t1" },
-        ];
-      }
-      if (path.startsWith("/deployments/2/statuses")) {
-        return [{ state: "success", environment_url: "https://app.example" }];
-      }
-      if (path === "/compare/m40...d2") return { status: "ahead" };
-      if (path === "/releases/latest") return { tag_name: "v1.2.3" };
-      if (path === "/releases/generate-notes") {
-        return { name: "v1.2.4", body: "## What's Changed" };
-      }
-      if (method === "POST" && path === "/releases") {
-        return { html_url: "https://github.com/acme/app/releases/v1.2.4" };
-      }
-      // PR #30 is ready to merge; #31 waits on a required review.
-      if (method === "GET" && /\/pulls\/3[01]$/.test(path)) {
-        return {
-          state: "open",
-          mergeable_state: path.endsWith("30") ? "clean" : "blocked",
-          head: { sha: "abc" },
-          base: { ref: "main" },
-          html_url: `https://github.com/${owner}/${repo}${path}`,
-        };
-      }
       if (method === "GET" && path === "") {
-        return {
-          default_branch: "main",
-          allow_merge_commit: false,
-          allow_squash_merge: true,
-        };
+        return repositorySettings;
       }
-      if (method === "PUT" && path.endsWith("/merge")) return { sha: "m1" };
-      // PR #21 is the team's own branch; #22 comes from a fork.
-      if (method === "GET" && /\/pulls\/2[12]$/.test(path)) {
-        return {
-          state: "open",
-          head: {
-            ref: "develop",
-            repo: {
-              full_name: path.endsWith("21") ? `${owner}/${repo}` : "fork/app",
-            },
-          },
-        };
-      }
-      return { html_url: `https://github.com/${owner}/${repo}${path}` };
+      return githubResponse(`${owner}/${repo}`, method, path);
     },
     boardQuery: async () => async () => ({}),
     addToBoard: async () => {
@@ -370,41 +473,24 @@ const setup = async ({
       return "ITEM";
     },
     setColumn: async (
-      _q: unknown,
-      _p: unknown,
-      _i: string,
-      _f: string,
-      column: string,
+      ...[, , , , column]: Parameters<AssistantGitHub["setColumn"]>
     ) => {
       done.push(`column ${column}`);
     },
     setSprint: async (
-      _q: unknown,
-      _p: unknown,
-      _i: string,
-      _f: string,
-      sprint: string,
+      ...[, , , , sprint]: Parameters<AssistantGitHub["setSprint"]>
     ) => {
       done.push(`sprint ${sprint}`);
       return "Sprint 9";
     },
-  } as unknown as AssistantGitHub;
-  const boardsSet: Array<string> = [];
-  const settingsSet: Array<BoardSettings> = [];
-  const boards = {
-    set: async (board: string, settings: BoardSettings) => {
-      boardsSet.push(board);
-      settingsSet.push(settings);
-      return { indexed: 3 };
-    },
-  } as unknown as GitHubBoards;
+  });
   const proposals = new Proposals(coordinator, github, boards);
   const posted: Array<{ text: string; blocks?: ReadonlyArray<unknown> }> = [];
   const context = (
     login?: string,
     surface?: AssistantContext["surface"],
   ): AssistantContext => ({
-    ...(surface ? { surface } : {}),
+    ...(surface && { surface }),
     team: "T1",
     channel: "C1",
     threadTs: "100.1",
@@ -415,30 +501,43 @@ const setup = async ({
     workspaceName: "OpenHI",
     post: async (text, blocks) => void posted.push({ text, blocks }),
   });
-  const tools = assistantTools({ github, proposals, coordinator, ...extra });
+  const tools = assistantTools({
+    github,
+    proposals,
+    coordinator,
+    ...extra,
+    qa: qa && Object.assign(new QaStarter(app, coordinator), qa),
+    followUps: followUps
+      ? Object.assign(new GitHubFollowUps(app, coordinator), followUps)
+      : undefined,
+  });
   /** Run a tool the way an agent's `kado-assistant` call does. */
   const use = async (
     name: string,
     input: Record<string, unknown>,
-    login = "alice",
-    surface?: AssistantContext["surface"],
+    ...[login = "alice", surface]: Parameters<typeof context>
   ) => {
     const tool = tools.find((t) => t.spec.name === name)!;
     try {
       return await tool.run(input, context(login, surface));
     } catch (error) {
-      if (error instanceof Refused) return { refused: error.message };
+      if (error instanceof Refused) {
+        return { refused: error.message };
+      }
       throw error;
     }
   };
   const button = (n = -1) => {
-    const blocks = posted.at(n)!.blocks as Array<{
-      elements?: Array<{ action_id: string; value: string }>;
-    }>;
-    return blocks[1].elements!.find((e) => e.action_id === "kado_do")!.value;
+    const actions = asObject(posted.at(n)!.blocks![1]);
+    const action = z
+      .array(z.record(z.string(), z.unknown()))
+      .parse(actions.elements)
+      .find((e) => e.action_id === "kado_do");
+    return z.string().parse(action?.value);
   };
   return {
     coordinator,
+    github,
     proposals,
     posted,
     context,
@@ -453,27 +552,14 @@ const setup = async ({
 
 describe("the assistant's tools", () => {
   it("let a check-in read the workspace's repositories, but not a person without access", async () => {
-    const github = {
-      visibleOwner: () => undefined,
+    const s = await setup();
+    Object.assign(s.github, {
       canRead: async () => false,
       readFile: async (_repository: string, path: string) =>
         path === "CODEOWNERS" ? "* @drake" : undefined,
-    } as unknown as AssistantGitHub;
-    const read = assistantTools({
-      github,
-      proposals: {} as Proposals,
-      coordinator: {} as Coordinator,
-    }).find((t) => t.spec.name === "read_file")!;
-    const base = {
-      team: "T1",
-      channel: "C1",
-      threadTs: "100.1",
-      user: "U1",
-      userName: "alice",
-      owners: ["acme"],
-      workspaceName: "OpenHI",
-      post: async () => undefined,
-    } as AssistantContext;
+    });
+    const read = s.tools.find((t) => t.spec.name === "read_file")!;
+    const base = s.context();
     const input = { repository: "acme/web", path: "CODEOWNERS" };
     expect(await read.run(input, { ...base, checkin: "acme/1" })).toEqual({
       text: "* @drake",
@@ -494,10 +580,11 @@ describe("the assistant's tools", () => {
 
   it("read the board, propose settings, and only Do it applies them", async () => {
     const s = await setup();
-    const fields = (await s.use("board_fields", { board: "acme/1" })) as {
-      columns: Array<{ options: Array<string> }>;
-    };
-    expect(fields.columns[0].options).toContain("Doing");
+    const fields = asObject(await s.use("board_fields", { board: "acme/1" }));
+    const [column] = z
+      .array(z.record(z.string(), z.unknown()))
+      .parse(fields.columns);
+    expect(z.array(z.string()).parse(column.options)).toContain("Doing");
     await s.use("propose_board_settings", {
       board: "acme/1",
       settings: {
@@ -676,13 +763,17 @@ describe("the assistant's tools", () => {
       login: "alice",
       owners: ["acme"],
     });
-    const listed = (await s.use("list_roles", { org: "acme" })) as {
-      roles: Array<{ name: string; source: string }>;
-      models: Array<{ name: string }>;
-      modelsSet: boolean;
-    };
-    expect(listed.roles.find((r) => r.name === "designer")?.source).toBe("org");
-    expect(listed.models.map((m) => m.name)).toEqual(["qwen", "ergo"]);
+    const listed = asObject(await s.use("list_roles", { org: "acme" }));
+    const roles = z
+      .array(z.record(z.string(), z.unknown()))
+      .parse(listed.roles);
+    expect(roles.find((r) => r.name === "designer")?.source).toBe("org");
+    expect(
+      z
+        .array(z.unknown())
+        .parse(listed.models)
+        .map((m) => asObject(m).name),
+    ).toEqual(["qwen", "ergo"]);
     expect(listed.modelsSet).toBe(true);
 
     await s.use("propose_role_settings", {
@@ -777,13 +868,17 @@ describe("the assistant's tools", () => {
 describe("what Kado remembers", () => {
   it("saves channel notes, puts them in later turns' instructions, and forgets on request", async () => {
     const s = await setup();
-    const saved = (await s.use("remember", {
-      text: "GFV1 is tailspin/gadgets; GFV2 is gizmo/gizmos.",
-    })) as { saved: { id: string; by: string } };
-    expect(saved.saved.by).toBe("alice");
+    const saved = ChannelNote.parse(
+      asObject(
+        await s.use("remember", {
+          text: "GFV1 is tailspin/gadgets; GFV2 is gizmo/gizmos.",
+        }),
+      ).saved,
+    );
+    expect(saved.by).toBe("alice");
     const prompt = await systemPrompt(s.coordinator)(s.context());
     expect(prompt).toContain(
-      `- ${saved.saved.id}: GFV1 is tailspin/gadgets; GFV2 is gizmo/gizmos. (alice)`,
+      `- ${saved.id}: GFV1 is tailspin/gadgets; GFV2 is gizmo/gizmos. (alice)`,
     );
     expect(prompt).toContain(
       "Never say you saved, changed, remembered or did something unless a tool did it",
@@ -796,8 +891,8 @@ describe("what Kado remembers", () => {
     expect(await s.use("forget", { id: "cn_nothere" })).toMatchObject({
       forgotten: false,
     });
-    expect(await s.use("forget", { id: saved.saved.id })).toEqual({
-      forgotten: saved.saved.id,
+    expect(await s.use("forget", { id: saved.id })).toEqual({
+      forgotten: saved.id,
     });
     expect(await systemPrompt(s.coordinator)(s.context())).not.toContain(
       "GFV1",
@@ -853,14 +948,16 @@ describe("doing what someone asks", () => {
 
   it("opens a linked issue straight away, and never closes one", async () => {
     const s = await setup();
-    const opened = (await s.use("create_issue", {
-      repository: "acme/app",
-      title: "Fix the Gadgets side",
-      body: "The core half of #7.",
-      assignees: ["kay"],
-      related: ["acme/app#7"],
-    })) as { done: string };
-    expect(opened.done).toContain("acme/app#42");
+    const opened = asObject(
+      await s.use("create_issue", {
+        repository: "acme/app",
+        title: "Fix the Gadgets side",
+        body: "The core half of #7.",
+        assignees: ["kay"],
+        related: ["acme/app#7"],
+      }),
+    );
+    expect(z.string().parse(opened.done)).toContain("acme/app#42");
     expect(s.done).toContain("create acme/app Fix the Gadgets side");
     expect(s.done).toContain(
       'POST acme/app/issues/7/comments {"body":"Follow-up opened in acme/app#42."}',
@@ -934,23 +1031,17 @@ describe("doing what someone asks", () => {
     const tool = s.tools.find((t) => t.spec.name === "create_issue")!;
     // The context `kado chat` builds, not one written by hand.
     const chat = new CliChat({
-      chats: { getChat: async () => undefined, putChat: async () => {} },
+      chats: s.coordinator,
       orgs: {
         list: async () => [],
-        resolve: async (ref: string) =>
-          ({
-            id: ref,
-            name: ref,
-            seeded: true,
-            githubOrgs: ["acme"],
-            admins: [],
-            migrated: true,
-            pk: `ORG#${ref}`,
-            fallback: [],
-          }) as never,
+        resolve: async (ref: string) => ({
+          ...orgOfOne(ref),
+          seeded: true,
+          githubOrgs: ["acme"],
+        }),
       },
       role: async () => "member",
-      answer: async ({ context }: { context: unknown }) => {
+      answer: async ({ context }) => {
         await tool.run(
           {
             repository: "acme/app",
@@ -958,12 +1049,12 @@ describe("doing what someone asks", () => {
             body: "x",
             assignees: ["@Ohi-Kado"],
           },
-          context as AssistantContext,
+          context,
         );
         return { kind: "answered", text: "ok" };
       },
-      proposals: { apply: async () => ({}) as never },
-    } as never);
+      proposals: s.proposals,
+    });
     await chat.chat("alice", { org: "acme", message: "file it" });
     expect(started).toEqual([
       { repository: "acme/app", number: 42, requestedBy: "alice" },
@@ -1015,12 +1106,14 @@ describe("doing what someone asks", () => {
 
   it("comments on an open issue for the same problem instead of filing another", async () => {
     const s = await setup();
-    const opened = (await s.use("create_issue", {
-      repository: "acme/app",
-      title: "The worker lock spec fails",
-      body: "worker-lock.spec.ts repeats a name@version",
-    })) as { done: string };
-    expect(opened.done).toContain("acme/app#30");
+    const opened = asObject(
+      await s.use("create_issue", {
+        repository: "acme/app",
+        title: "The worker lock spec fails",
+        body: "worker-lock.spec.ts repeats a name@version",
+      }),
+    );
+    expect(z.string().parse(opened.done)).toContain("acme/app#30");
     expect(s.done.some((d) => d.startsWith("create "))).toBe(false);
     expect(s.done.at(-1)).toContain("POST acme/app/issues/30/comments");
   });
@@ -1138,6 +1231,48 @@ describe("doing what someone asks", () => {
     expect(s.done.filter((d) => d.startsWith("PUT"))).toHaveLength(1);
   });
 
+  it("validates repository settings before destructive actions and implicit releases", async () => {
+    const malformedSettings: JsonValue[] = [
+      {},
+      { default_branch: "" },
+      { default_branch: "  " },
+      { default_branch: "main " },
+      { default_branch: "release..candidate" },
+      { default_branch: 12 },
+    ];
+    for (const malformed of malformedSettings) {
+      const s = await setup({ repositorySettings: malformed });
+      expect(
+        await s.use("close_pr", { pull: "acme/app#40", delete_branch: true }),
+      ).toEqual({ refused: "GitHub returned invalid repository settings" });
+      expect(await s.use("merge", { pull: "acme/app#30" })).toEqual({
+        refused: "GitHub returned invalid repository settings",
+      });
+      expect(await s.use("draft_release", { repository: "acme/app" })).toEqual({
+        refused: "GitHub returned invalid repository settings",
+      });
+      expect(
+        s.done.filter((entry) => /^(PATCH|DELETE|PUT|POST) /.test(entry)),
+      ).toEqual([]);
+    }
+
+    const invalidMergeFlag = await setup({
+      repositorySettings: {
+        default_branch: "main",
+        allow_merge_commit: "false",
+        unrelated_setting: true,
+      },
+    });
+    expect(
+      await invalidMergeFlag.use("merge", { pull: "acme/app#30" }),
+    ).toEqual({ refused: "GitHub returned invalid repository settings" });
+    expect(
+      invalidMergeFlag.done.filter((entry) =>
+        /^(PATCH|DELETE|PUT|POST) /.test(entry),
+      ),
+    ).toEqual([]);
+  });
+
   it("keeps PRs moving: updates a branch, reruns failures, closes and deletes branches", async () => {
     const s = await setup();
     expect(await s.use("update_branch", { pull: "acme/app#30" })).toMatchObject(
@@ -1160,11 +1295,12 @@ describe("doing what someone asks", () => {
     expect(s.done).toContain("DELETE acme/app/git/refs/heads/kado%2Ffix null");
     expect(
       await s.use("close_pr", { pull: "acme/app#41", delete_branch: true }),
-    ).toMatchObject({ refused: expect.stringContaining("default branch") });
-    // Refused before anything changed: #41 was never closed.
-    expect(s.done.some((d) => d.startsWith("PATCH acme/app/pulls/41"))).toBe(
-      false,
-    );
+    ).toEqual({
+      refused: "main is the default branch; I won't delete it",
+    });
+    // The valid default branch matches #41's head, so it is never deleted or closed.
+    expect(s.done).not.toContain("DELETE acme/app/git/refs/heads/main null");
+    expect(s.done).not.toContain('PATCH acme/app/pulls/41 {"state":"closed"}');
   });
 
   it("closes, reopens and marks duplicates only through update_issue", async () => {
@@ -1300,6 +1436,34 @@ describe("doing what someone asks", () => {
     ).toContain('"draft":true');
   });
 
+  it("uses an explicit release target without fetching repository settings", async () => {
+    const s = await setup({ repositorySettings: {} });
+    expect(
+      await s.use("draft_release", {
+        repository: "acme/app",
+        target: "release/1",
+      }),
+    ).toMatchObject({ drafted: "v1.2.4" });
+    expect(s.done).not.toContain("GET acme/app null");
+    expect(
+      s.done.some((entry) => entry.includes('"target_commitish":"release/1"')),
+    ).toBe(true);
+  });
+
+  it("never substitutes the default branch for a malformed publish target", async () => {
+    const s = await setup();
+    for (const target of [{}, false, "", null]) {
+      expect(
+        await s.use("draft_release", {
+          repository: "acme/app",
+          target,
+          publish: true,
+        }),
+      ).toEqual({ refused: "Specify a branch or commit to release" });
+    }
+    expect(s.done.some((entry) => entry.startsWith("POST "))).toBe(false);
+  });
+
   it("handles the work a thread is about: status, answers and cancel", async () => {
     const s = await setup();
     expect(await s.use("work_status", {})).toEqual({
@@ -1320,12 +1484,7 @@ describe("doing what someone asks", () => {
       instructions: "Fix it.",
       repository: "acme/app",
     });
-    const tool = (name: string) =>
-      assistantTools({
-        github: {} as AssistantGitHub,
-        proposals: s.proposals,
-        coordinator: s.coordinator,
-      }).find((t) => t.spec.name === name)!;
+    const tool = (name: string) => s.tools.find((t) => t.spec.name === name)!;
     const about = { ...s.context("alice"), taskId };
     expect(await tool("work_status").run({}, about)).toMatchObject({
       task: "Fix it",
@@ -1396,11 +1555,7 @@ describe("mentioning people in Slack", () => {
     expect(
       await s.use("link_person", { login: "kay", slack: "Kay" }),
     ).toMatchObject({ refused: expect.stringContaining("like <@U123>") });
-    const tool = assistantTools({
-      github: {} as AssistantGitHub,
-      proposals: s.proposals,
-      coordinator: s.coordinator,
-    }).find((t) => t.spec.name === "link_person")!;
+    const tool = s.tools.find((t) => t.spec.name === "link_person")!;
     await expect(
       tool.run(
         { login: "kay", slack: "<@U7>" },
@@ -1469,14 +1624,14 @@ describe("mentioning people in Slack", () => {
   });
 });
 
-describe("the router", () => {
-  const answering = (text: string): ChatModel => ({
-    converse: async () => ({
-      message: { role: "assistant", content: [{ text }] },
-      stopReason: "end_turn",
-    }),
-  });
+const answering = (text: string): ChatModel => ({
+  converse: async () => ({
+    message: { role: "assistant", content: [{ text }] },
+    stopReason: "end_turn",
+  }),
+});
 
+describe("the router", () => {
   it("reads the model's intent and tier, and caps the tier", async () => {
     expect(
       await route(
@@ -1492,9 +1647,9 @@ describe("the router", () => {
     ).toEqual({ intent: "talk", tier: "small", machine: false });
     expect(
       await route(answering('{"intent":"work","tier":"large"}'), "big change", {
-        cap: "standard",
+        cap: "medium",
       }),
-    ).toEqual({ intent: "work", tier: "standard", machine: false });
+    ).toEqual({ intent: "work", tier: "medium", machine: false });
   });
 
   it("says whether a turn needs a machine: never for Kado's own tools", async () => {
@@ -1516,7 +1671,7 @@ describe("the router", () => {
     });
     const router = routerFor({
       Fridge: '{"intent":"talk","tier":"small","machine":false}',
-      "test fail": '{"intent":"talk","tier":"standard","machine":true}',
+      "test fail": '{"intent":"talk","tier":"medium","machine":true}',
     });
     const card = await route(router, "create a card in the Fridge for X");
     expect(card).toMatchObject({ intent: "talk", machine: false });
@@ -1532,7 +1687,7 @@ describe("the router", () => {
     expect(
       await route(
         routerFor({
-          fix: '{"intent":"work","tier":"standard","machine":true}',
+          fix: '{"intent":"work","tier":"medium","machine":true}',
         }),
         "fix the login bug in acme/app",
       ),
@@ -1635,7 +1790,7 @@ describe("the router", () => {
     expect(await route(model, "thanks")).toMatchObject({ intent: "talk" });
   });
 
-  it("talks at the standard tier when the router can't be reached", async () => {
+  it("talks at the medium size when the router can't be reached", async () => {
     const broken: ChatModel = {
       converse: async () => {
         throw new Error("down");
@@ -1643,12 +1798,12 @@ describe("the router", () => {
     };
     expect(await route(broken, "anything")).toEqual({
       intent: "talk",
-      tier: "standard",
+      tier: "medium",
       machine: false,
     });
     expect(await route(undefined, "anything")).toEqual({
       intent: "talk",
-      tier: "standard",
+      tier: "medium",
       machine: false,
     });
   });
@@ -1659,36 +1814,34 @@ describe("the router", () => {
       body: Record<string, unknown>;
       auth?: string;
     }> = [];
-    const original = globalThis.fetch;
-    globalThis.fetch = (async (url: string, init: RequestInit) => {
-      seen.push({
-        url,
-        body: JSON.parse(String(init.body)) as Record<string, unknown>,
-        auth: (init.headers as Record<string, string>).authorization,
-      });
-      return new Response(
-        JSON.stringify({
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        seen.push({
+          url: request.url,
+          body: z.record(z.string(), z.unknown()).parse(await request.json()),
+          auth: request.headers.get("authorization") ?? undefined,
+        });
+        return Response.json({
           choices: [
             { message: { content: '{"intent":"talk","tier":"small"}' } },
           ],
-        }),
-      );
-    }) as typeof fetch;
+        });
+      },
+    });
+    const baseUrl = new URL("/v1/", server.url).href;
     try {
-      const model = new OpenAIChatModel(
-        "qwen3",
-        undefined,
-        "http://localhost:11434/v1/",
-      );
+      const model = new OpenAIChatModel("qwen3", undefined, baseUrl);
       expect(await route(model, "hello")).toEqual({
         intent: "talk",
         tier: "small",
         machine: false,
       });
     } finally {
-      globalThis.fetch = original;
+      await server.stop(true);
     }
-    expect(seen[0].url).toBe("http://localhost:11434/v1/chat/completions");
+    expect(seen[0].url).toBe(`${baseUrl}chat/completions`);
     expect(seen[0].auth).toBeUndefined();
     expect(seen[0].body).toMatchObject({ model: "qwen3" });
   });
@@ -1709,19 +1862,15 @@ describe("pieces", () => {
 
   it("searches only the workspace's organizations", async () => {
     const searched: Array<string> = [];
-    const app = {
+    const { app, github, access } = await assistantFixture();
+    access.permission = async () => "read";
+    Object.assign(app, {
       installationFor: async () => 1,
       request: async (_i: number, _m: string, path: string) => {
         searched.push(decodeURIComponent(path));
         return { items: [] };
       },
-    } as unknown as GitHubApp;
-    const github = new AssistantGitHub(
-      app,
-      {} as Coordinator,
-      {} as GitHubBoards,
-      { permission: async () => "read" } as unknown as RepositoryAccess,
-    );
+    });
     await github.searchIssues(
       "login bug org:secret repo:secret/x",
       ["acme"],
@@ -1735,7 +1884,9 @@ describe("pieces", () => {
 
   it("searches only a code run's own repositories when given its scope", async () => {
     const searched: Array<string> = [];
-    const app = {
+    const { app, github, access } = await assistantFixture();
+    access.permission = async () => "read";
+    Object.assign(app, {
       installationFor: async () => 1,
       request: async (_i: number, _m: string, path: string) => {
         searched.push(decodeURIComponent(path));
@@ -1761,13 +1912,7 @@ describe("pieces", () => {
           ],
         };
       },
-    } as unknown as GitHubApp;
-    const github = new AssistantGitHub(
-      app,
-      {} as Coordinator,
-      {} as GitHubBoards,
-      { permission: async () => "read" } as unknown as RepositoryAccess,
-    );
+    });
     const found = await github.searchIssues("bug", ["acme", "other"], "alice", [
       "acme/app",
       "acme/docs",
@@ -1811,9 +1956,7 @@ describe("pieces", () => {
 /** A model that plays its replies in order, and keeps what it was sent. */
 const scripted = (
   replies: Array<
-    | { text: string }
-    | { tool: string; input: Record<string, unknown> }
-    | (() => { tool: string; input: Record<string, unknown> })
+    { text: string } | { tool: string; input: Record<string, unknown> }
   >,
   modelId = "us.anthropic.claude-sonnet-5-5",
 ) => {
@@ -1823,8 +1966,7 @@ const scripted = (
     modelId,
     converse: async (request) => {
       sent.push(request.messages);
-      const next = replies[Math.min(n++, replies.length - 1)];
-      const step = typeof next === "function" ? next() : next;
+      const step = replies[Math.min(n++, replies.length - 1)];
       return "text" in step
         ? {
             message: { role: "assistant", content: [{ text: step.text }] },
@@ -1889,7 +2031,7 @@ describe("turns answered in the coordinator", () => {
       kind: "answered",
       text: "Opened acme/app#42, *Fix X*.",
     });
-    expect(tiers).toEqual(["standard"]);
+    expect(tiers).toEqual(["medium"]);
     expect(s.done).toContain("create acme/app Fix X");
     // One user message to start, then the tool's result went back.
     expect(sent[0]).toHaveLength(1);
@@ -1957,7 +2099,10 @@ describe("turns answered in the coordinator", () => {
 
   it("keeps the tools' guards: nobody signed in, or no write access, is refused", async () => {
     const s = await setup();
-    for (const login of [undefined, "kay"]) {
+    for (const { login, refusal } of [
+      { login: undefined, refusal: "only a signed-in person" },
+      { login: "kay", refusal: "kay needs write access to acme/app" },
+    ]) {
       const { model, sent } = scripted([
         {
           tool: "create_issue",
@@ -1973,11 +2118,7 @@ describe("turns answered in the coordinator", () => {
         context: s.context(login),
       });
       expect(outcome).toMatchObject({ kind: "answered" });
-      expect(lastResult(sent[1])).toContain(
-        login
-          ? "kay needs write access to acme/app"
-          : "only a signed-in person",
-      );
+      expect(lastResult(sent[1])).toContain(refusal);
     }
     expect(s.done).toEqual([]);
   });
@@ -2072,40 +2213,35 @@ describe("turns answered in the coordinator", () => {
   });
 });
 
-describe("QA steps, feedback to any of the work's PRs, and status", () => {
-  /** QA as the tools start it, keeping what each run was asked for. */
-  const qaStarter = (asked: Array<unknown>) =>
-    ({
-      task: async (args: {
-        owner: string;
-        repo: string;
-        number: number;
-        deliveryId: string;
-        plan?: CreateTaskInput["qaPlan"];
-      }): Promise<CreateTaskInput> => {
-        asked.push(args);
-        return {
-          kind: "qa",
-          requiredCapabilities: ["qa"],
-          source: {
-            kind: "github",
-            deliveryId: args.deliveryId,
-            link: `https://github.com/${args.owner}/${args.repo}/pull/${args.number}`,
-            context: {
-              owner: args.owner,
-              repo: args.repo,
-              qa: 1,
-              qaNodeId: `PR_${args.number}`,
-            },
-          },
-          title: `QA ${args.owner}/${args.repo}#${args.number}`,
-          instructions: "QA it.",
-          repository: `${args.owner}/${args.repo}`,
-          ...(args.plan ? { qaPlan: args.plan } : {}),
-        };
+/** QA as the tools start it, keeping what each run was asked for. */
+const qaStarter = (asked: Array<unknown>) => ({
+  task: async (
+    args: Parameters<QaStarter["task"]>[0],
+  ): Promise<CreateTaskInput> => {
+    asked.push(args);
+    return {
+      kind: "qa",
+      requiredCapabilities: ["qa"],
+      source: {
+        kind: "github",
+        deliveryId: args.deliveryId,
+        link: `https://github.com/${args.owner}/${args.repo}/pull/${args.number}`,
+        context: {
+          owner: args.owner,
+          repo: args.repo,
+          qa: 1,
+          qaNodeId: `PR_${args.number}`,
+        },
       },
-    }) as unknown as QaStarter;
+      title: `QA ${args.owner}/${args.repo}#${args.number}`,
+      instructions: "QA it.",
+      repository: `${args.owner}/${args.repo}`,
+      ...(args.plan && { qaPlan: args.plan }),
+    };
+  },
+});
 
+describe("QA steps, feedback to any of the work's PRs, and status", () => {
   it("runs QA with the person's steps and notes, and the thread finds the run", async () => {
     const asked: Array<unknown> = [];
     const s = await setup({ qa: qaStarter(asked) });
@@ -2126,16 +2262,15 @@ describe("QA steps, feedback to any of the work's PRs, and status", () => {
     // The thread wasn't about other work: it's about this run now, and
     // the run is found from its PR too.
     const task = await s.coordinator.taskForConversation("slack:T1:C1:100.1");
-    expect(task?.title).toBe("QA acme/app#12");
+    const { title, taskId, assignmentIds } = task!;
+    expect(title).toBe("QA acme/app#12");
     expect(
       (await s.coordinator.taskForConversation("qa:slack:T1:C1:100.1"))?.taskId,
-    ).toBe(task?.taskId);
+    ).toBe(taskId);
     expect(
       (await s.coordinator.taskForConversation("qa:github:PR_12"))?.taskId,
-    ).toBe(task?.taskId);
-    const assignment = await s.coordinator.getAssignment(
-      task!.assignmentIds[0],
-    );
+    ).toBe(taskId);
+    const assignment = await s.coordinator.getAssignment(assignmentIds[0]);
     expect(assignment?.qaPlan?.steps).toHaveLength(2);
     expect(await s.use("work_status", {})).toMatchObject({
       qa: { task: "QA acme/app#12", state: "queued", steps: 2 },
@@ -2192,7 +2327,7 @@ describe("QA steps, feedback to any of the work's PRs, and status", () => {
         queued.push(`${repository}#${number}`);
         return true;
       },
-    } as unknown as GitHubFollowUps;
+    };
     const s = await setup({ followUps });
     const { taskId } = await s.coordinator.createTask({
       source: {
@@ -2225,7 +2360,9 @@ describe("QA steps, feedback to any of the work's PRs, and status", () => {
       feedback
         .run({ feedback: "Rename it.", ...input }, about)
         .catch((error: unknown) => {
-          if (error instanceof Refused) return { refused: error.message };
+          if (error instanceof Refused) {
+            return { refused: error.message };
+          }
           throw error;
         });
     expect(await send({})).toMatchObject({ queued: "acme/app#50" });
@@ -2272,7 +2409,9 @@ describe("QA steps, feedback to any of the work's PRs, and status", () => {
       model: {
         ...model,
         converse: async (request) => {
-          if (!tools.length) tools = request.tools;
+          if (!tools.length) {
+            tools = request.tools;
+          }
           return model.converse(request);
         },
       },
@@ -2320,7 +2459,7 @@ describe("QA steps, feedback to any of the work's PRs, and status", () => {
       limits: { ...TURN_LIMITS, rounds: 2 },
     });
     expect(outcome).toMatchObject({ kind: "answered", stopped: "rounds" });
-    const text = outcome.kind === "answered" ? outcome.text : "";
+    const text = z.string().parse(asObject(outcome).text);
     expect(text).toContain("this is done:");
     expect(text).toContain(
       "• create issue: https://github.com/acme/app/issues/42",

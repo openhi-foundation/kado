@@ -1,0 +1,13 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+
+PackageIdentifier: OpenHI.Kado
+PackageVersion: "@VERSION@"
+InstallerType: portable
+Commands:
+  - kado
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://dist.openhi.org/kado/releases/@VERSION@/@WINDOWS_X64_FILE@
+    InstallerSha256: "@WINDOWS_X64_SHA256@"
+ManifestType: installer
+ManifestVersion: 1.10.0

@@ -1,3 +1,4 @@
+export { assertOwnerOnlyMode } from "@kado/worker";
 export * from "./doctor";
 export * from "./installation";
 export * from "./cloud";
@@ -11,3 +12,9 @@ export * from "./version";
 export * from "./egress-sidecar";
 export * from "./claude-login";
 export * from "./chat";
+export * from "./guide";
+export * from "./help";
+export * from "./host-settings";
+export * from "./prompts";
+export * from "./ui";
+export * from "./worker-setup";

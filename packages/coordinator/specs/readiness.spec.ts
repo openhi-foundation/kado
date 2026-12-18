@@ -1,14 +1,22 @@
 import { describe, expect, it } from "bun:test";
+import { z } from "zod";
 import {
+  asObject,
   asksToMerge,
   checkinTools,
   dependenciesOf,
   mergeReadiness,
   Refused,
-  type AssistantContext,
-  type AssistantGitHub,
-  type Coordinator,
+  createDocumentClient,
+  LOCAL_AWS_CONFIG,
+  FileArtifactStore,
+  AssistantGitHub,
+  GitHubApp,
+  GitHubBoards,
+  RepositoryAccess,
+  Coordinator,
 } from "../src";
+import type { AssistantContext } from "../src";
 
 interface Fake {
   draft?: boolean;
@@ -24,107 +32,156 @@ interface Fake {
   attempt?: number;
 }
 
+const pullDetails = (key: string, num: string, p: Fake) => {
+  return {
+    state: p.state ?? "open",
+    merged: p.merged,
+    draft: p.draft,
+    node_id: `PR_${key}_${num}`,
+    body: p.body,
+    html_url: `https://github.com/${key}/pull/${num}`,
+    mergeable_state: p.mergeable_state ?? "clean",
+    user: { login: "kado" },
+    base: { ref: "main" },
+    head: { sha: `sha${num}` },
+    requested_reviewers: [],
+  };
+};
+
+const workflowFailures = (q?: Fake) => {
+  return {
+    workflow_runs: (q?.checks ?? [])
+      .filter((c) => c.conclusion === "failure")
+      .map((c, i) => ({
+        id: i + 1,
+        name: c.name,
+        conclusion: c.conclusion,
+        run_attempt: q?.attempt ?? 1,
+      })),
+  };
+};
+
 const world = (pulls: Record<string, Fake>, kados: string[] = []) => {
   const calls: Array<string> = [];
-  const github = {
-    visibleOwner: () => undefined,
-    requireRole: async () => undefined,
-    ownerGraphql: async (
-      owner: string,
-      q: string,
-      v: Record<string, unknown>,
-    ) => {
-      if (q.includes("markPullRequestReadyForReview")) {
-        calls.push(`ready ${String(v.id)}`);
-        return {};
-      }
-      const p = pulls[`${owner}/${String(v.repo)}#${String(v.number)}`];
-      return {
-        repository: {
-          pullRequest: {
-            reviewDecision: p.decision ?? null,
-            reviewThreads: {
-              nodes: Array.from({ length: p.threads ?? 0 }, () => ({
-                isResolved: false,
-              })),
+  const coordinator = Object.assign(
+    new Coordinator({
+      client: createDocumentClient({
+        ...LOCAL_AWS_CONFIG,
+        endpoint: "http://127.0.0.1:1",
+      }),
+      tableName: "readiness",
+      artifacts: new FileArtifactStore("readiness"),
+    }),
+    {
+      getPullRequest: async (repository: string, number: number) =>
+        kados.includes(`${repository}#${number}`)
+          ? { repository, number }
+          : undefined,
+      checkins: {
+        noteAction: async () => undefined,
+      },
+    },
+  );
+  const app = new GitHubApp({
+    appId: "1",
+    appSlug: "readiness",
+    accountLogin: "kado",
+    privateKey: "unused",
+    webhookSecret: "unused",
+  });
+  const readPull = (key: string, path: string) => {
+    const [, , num, resource] = path.split("?")[0].split("/");
+    const p = pulls[`${key}#${num}`];
+    if (resource === "reviews") {
+      return p?.reviews ?? [];
+    }
+    if (p) {
+      return pullDetails(key, num, p);
+    }
+    throw new Error(`unexpected GET /repos/${key}${path}`);
+  };
+  const pullForSha = (key: string, path: string, pattern: RegExp) =>
+    pulls[`${key}#${pattern.exec(path)?.[1]}`];
+  const behindBy = (key: string, path: string) =>
+    pullForSha(key, path, /\.\.\.sha(\d+)/)?.behind ?? 0;
+  const readChecks = (key: string, path: string) => {
+    const sha = /\/commits\/sha(\d+)\/check-runs/.exec(path);
+    if (sha) {
+      return { check_runs: pulls[`${key}#${sha[1]}`]?.checks ?? [] };
+    }
+    if (path.startsWith("/actions/runs")) {
+      return workflowFailures(pullForSha(key, path, /head_sha=sha(\d+)/));
+    }
+    throw new Error(`unexpected GET /repos/${key}${path}`);
+  };
+  const github = Object.assign(
+    new AssistantGitHub(
+      app,
+      coordinator,
+      new GitHubBoards(app, coordinator),
+      new RepositoryAccess(app),
+    ),
+    {
+      visibleOwner: () => undefined,
+      requireRole: async () => undefined,
+      ownerGraphql: async (
+        owner: string,
+        q: string,
+        v: Record<string, unknown>,
+      ) => {
+        if (q.includes("markPullRequestReadyForReview")) {
+          calls.push(`ready ${String(v.id)}`);
+          const marked = Object.entries(pulls).find(
+            ([ref]) => `PR_${ref.replace("#", "_")}` === v.id,
+          );
+          if (marked) {
+            marked[1].draft = false;
+          }
+          return {};
+        }
+        const p = pulls[`${owner}/${String(v.repo)}#${String(v.number)}`];
+        return {
+          repository: {
+            pullRequest: {
+              reviewDecision: p.decision ?? null,
+              reviewThreads: {
+                nodes: Array.from({ length: p.threads ?? 0 }, () => ({
+                  isResolved: false,
+                })),
+              },
             },
           },
-        },
-      };
-    },
-    issueRequest: async (
-      owner: string,
-      repo: string,
-      method: string,
-      path: string,
-    ) => {
-      const full = `/repos/${owner}/${repo}${path}`;
-      const key = `${owner}/${repo}`;
-      const num = /\/pulls\/(\d+)/.exec(path)?.[1];
-      const p = num ? pulls[`${key}#${num}`] : undefined;
-      if (method !== "GET") {
-        calls.push(`${method} ${full}`);
-        return {};
-      }
-      if (/\/pulls\/\d+$/.test(path) && p) {
-        return {
-          state: p.state ?? "open",
-          merged: p.merged,
-          draft: p.draft,
-          node_id: `PR_${key}_${num}`,
-          body: p.body,
-          html_url: `https://github.com/${key}/pull/${num}`,
-          mergeable_state: p.mergeable_state ?? "clean",
-          user: { login: "kado" },
-          base: { ref: "main" },
-          head: { sha: `sha${num}` },
-          requested_reviewers: [],
         };
-      }
-      if (/\/pulls\/\d+\/reviews/.test(path)) return p?.reviews ?? [];
-      const sha = /\/commits\/sha(\d+)\/check-runs/.exec(path)?.[1];
-      if (sha) {
-        const q = Object.entries(pulls).find(
-          ([k]) => k.startsWith(key) && k.endsWith(`#${sha}`),
-        )?.[1];
-        return { check_runs: q?.checks ?? [] };
-      }
-      if (path.startsWith("/actions/runs")) {
-        const sha2 = /head_sha=sha(\d+)/.exec(path)?.[1];
-        const q = Object.entries(pulls).find(([k]) =>
-          k.endsWith(`#${sha2}`),
-        )?.[1];
-        return {
-          workflow_runs: (q?.checks ?? [])
-            .filter((c) => c.conclusion === "failure")
-            .map((c, i) => ({
-              id: i + 1,
-              name: c.name,
-              conclusion: c.conclusion,
-              run_attempt: q?.attempt ?? 1,
-            })),
-        };
-      }
-      if (path.includes("/compare/")) {
-        const n = /\.\.\.sha(\d+)/.exec(path)?.[1];
-        return { behind_by: pulls[`${key}#${n}`]?.behind ?? 0 };
-      }
-      throw new Error(`unexpected ${method} ${full}`);
+      },
+      issueRequest: async (
+        ...[owner, repo, method, path]: Parameters<
+          AssistantGitHub["issueRequest"]
+        >
+      ) => {
+        const full = `/repos/${owner}/${repo}${path}`;
+        const key = `${owner}/${repo}`;
+        if (method !== "GET") {
+          calls.push(`${method} ${full}`);
+          return {};
+        }
+        if (/^\/pulls\/\d+(?:\/reviews.*)?$/.test(path)) {
+          return readPull(key, path);
+        }
+        if (path.includes("/compare/")) {
+          return {
+            behind_by: behindBy(key, path),
+          };
+        }
+        return readChecks(key, path);
+      },
     },
-  } as unknown as AssistantGitHub;
-  const coordinator = {
-    getPullRequest: async (repository: string, number: number) =>
-      kados.includes(`${repository}#${number}`)
-        ? { repository, number }
-        : undefined,
-    noteCheckinAction: async () => undefined,
-  } as unknown as Coordinator;
+  );
   return { github, coordinator, calls };
 };
 
 const green = [{ name: "build", status: "completed", conclusion: "success" }];
 const approved = [{ user: { login: "karen" }, state: "APPROVED" }];
-const context = {
+const context: AssistantContext = {
   team: "T",
   channel: "C",
   threadTs: "t",
@@ -133,7 +190,7 @@ const context = {
   owners: ["tailspin", "mercuryco"],
   checkin: "mercuryco/1",
   post: async () => undefined,
-} as unknown as AssistantContext;
+};
 
 describe("merge readiness", () => {
   it("is ready when nothing is in the way", async () => {
@@ -162,7 +219,7 @@ describe("merge readiness", () => {
     });
     const r = await mergeReadiness(github, "acme/app#1", ["acme"]);
     expect(r.ready).toBe(false);
-    expect(r.blockers.map((b) => b.kind).sort()).toEqual([
+    expect(r.blockers.map((b) => b.kind).toSorted()).toEqual([
       "behind",
       "changes_requested",
       "checks_failing",
@@ -181,7 +238,7 @@ describe("merge readiness", () => {
       },
     });
     const r = await mergeReadiness(github, "acme/app#1", ["acme"]);
-    expect(r.blockers.map((b) => b.kind).sort()).toEqual([
+    expect(r.blockers.map((b) => b.kind).toSorted()).toEqual([
       "conflicting",
       "review_missing",
     ]);
@@ -225,7 +282,7 @@ describe("merge readiness", () => {
       dependenciesOf(
         "Depends on #4 and requires https://github.com/o/r/pull/5",
         "a/b",
-      ).sort(),
+      ).toSorted(),
     ).toEqual(["a/b#4", "o/r#5"]);
   });
 
@@ -253,18 +310,18 @@ describe("merge readiness", () => {
   });
 });
 
-describe("clear_blockers", () => {
-  const run = (
-    w: ReturnType<typeof world>,
-    name: string,
-    input: Record<string, unknown>,
-  ) =>
-    checkinTools({ github: w.github, coordinator: w.coordinator })
-      .find((t) => t.spec.name === name)!
-      .run(input, context);
+const run = (
+  w: ReturnType<typeof world>,
+  name: string,
+  input: Record<string, unknown>,
+) =>
+  checkinTools({ github: w.github, coordinator: w.coordinator })
+    .find((t) => t.spec.name === name)!
+    .run(input, context);
 
+describe("clear_blockers", () => {
   it("marks Kado's approved, green draft ready in the other repo, then names its merge", async () => {
-    const pulls: Record<string, Fake> = {
+    const pulls = {
       "mercuryco/mercury#36": {
         body: "Depends on tailspin/gadgets#38",
         checks: green,
@@ -276,30 +333,19 @@ describe("clear_blockers", () => {
       },
     };
     const w = world(pulls, ["tailspin/gadgets#38"]);
-    const original = w.github.ownerGraphql.bind(w.github);
-    (w.github as unknown as { ownerGraphql: unknown }).ownerGraphql = async (
-      o: string,
-      q: string,
-      v: Record<string, unknown>,
-    ) => {
-      const out = await original(o, q, v);
-      if (q.includes("markPullRequestReadyForReview")) {
-        pulls["tailspin/gadgets#38"].draft = false;
-      }
-      return out;
-    };
-    const out = (await run(w, "clear_blockers", {
-      pull: "mercuryco/mercury#36",
-    })) as {
-      ready: boolean;
-      done: string[];
-      blockers: Array<{ detail: string }>;
-    };
+    const out = asObject(
+      await run(w, "clear_blockers", {
+        pull: "mercuryco/mercury#36",
+      }),
+    );
     expect(w.calls).toEqual(["ready PR_tailspin/gadgets_38"]);
     expect(out.done).toEqual(["marked tailspin/gadgets#38 ready for review"]);
     // Its own blockers are cleared; it's #38's merge that's left.
     expect(out.ready).toBe(false);
-    expect(out.blockers[0].detail).toContain("it is ready to merge");
+    const [blocker] = z
+      .array(z.record(z.string(), z.unknown()))
+      .parse(out.blockers);
+    expect(z.string().parse(blocker.detail)).toContain("it is ready to merge");
   });
 
   it("leaves a draft that nobody approved, and PRs that aren't Kado's", async () => {
@@ -410,7 +456,9 @@ describe("checkin_changes", () => {
     const tools = checkinTools({
       github: w.github,
       coordinator: w.coordinator,
-      direct: {} as never,
+      direct: async () => {
+        throw new Error("unexpected DM");
+      },
     });
     const dm = tools.find((t) => t.spec.name === "urgent_dm")!;
     await expect(

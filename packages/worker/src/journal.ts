@@ -1,76 +1,6 @@
 import { appendFile, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import type {
-  AssignmentSpec,
-  Lease,
-  ReconcileResponse,
-  ResultRequest,
-  Usage,
-} from "@kado/protocol";
-
-/**
- * One line per step of an attempt, written before the step's effect is relied
- * on. After a crash or sleep, the journal says how far the attempt got.
- */
-export type JournalEntry =
-  | { step: "claimed"; assignment: AssignmentSpec; lease: Lease }
-  | { step: "started" }
-  | {
-      step: "workspace_ready";
-      repoPath: string;
-      workdir: string;
-      branch: string;
-      baseSha: string;
-    }
-  | {
-      /** The workspace's other repositories, and the folder holding them. */
-      step: "workspace_others_ready";
-      projectDir: string;
-      others: Array<{
-        repository: string;
-        repoPath: string;
-        workdir: string;
-        branch: string;
-        baseSha: string;
-      }>;
-    }
-  | {
-      step: "agent_finished";
-      status: string;
-      summary: string;
-      /** What the agent's runs cost so far, for a handback to report. */
-      usage?: Usage;
-    }
-  | {
-      step: "result_ready";
-      result: Omit<ResultRequest, "commits">;
-      bundlePath?: string;
-      headSha?: string;
-      branch?: string;
-      baseSha?: string;
-    }
-  | { step: "result_uploaded"; state: string }
-  | { step: "lost_lease"; reason: string }
-  | {
-      step: "interrupted";
-      reason: string;
-      /** Why: the machine shutting down, or the run's time limit. */
-      handback?: "shutdown" | "time_limit";
-      /** Work in progress saved before handing back, when there was any. */
-      partial?: { headSha: string; branch: string; baseSha: string };
-      /** The same for each of the workspace's other repositories. */
-      partialOthers?: Array<{
-        repository: string;
-        headSha: string;
-        branch: string;
-        baseSha: string;
-        bundlePath: string;
-        changesPath: string;
-      }>;
-    }
-  | { step: "reconciled"; decision: ReconcileResponse["decision"] };
-
-export type JournalRecord = JournalEntry & { at: string };
+import { JournalRecord, type JournalEntry } from "./journal-entry";
 
 /**
  * Every attempt has its own journal, so a retry of the same assignment never
@@ -127,9 +57,10 @@ export class Journal {
         .filter((line) => line.trim().length > 0)
         .flatMap((line) => {
           try {
-            return [JSON.parse(line) as JournalRecord];
+            return [JournalRecord.parse(JSON.parse(line))];
           } catch {
-            // A torn final line from a crash mid-write.
+            // A torn final line from a crash mid-write, or one that isn't
+            // a journal entry: left out, like a line never written.
             return [];
           }
         });

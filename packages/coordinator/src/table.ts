@@ -1,6 +1,7 @@
 import type { CreateTableCommandInput } from "@aws-sdk/client-dynamodb";
 import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { QueryCommand } from "@aws-sdk/lib-dynamodb";
+import { z } from "zod";
 
 /**
  * One table holds every coordinator record. The CDK data stack defines the
@@ -21,22 +22,86 @@ export const TABLE_KEYS = {
 /** How long a run's progress events are kept. */
 export const EVENT_RETENTION_DAYS = 30;
 
+/** An item's own key, when it still has one. */
+export const TableKey = z.object({ pk: z.string(), sk: z.string() });
+
+/**
+ * Reads a table item as its record. The schema drops the table's own keys
+ * (pk, sk, type, index keys); an item that doesn't fit fails here, named by
+ * its key when it still has one, rather than travelling on as the wrong shape.
+ */
+export const storedRecord =
+  <T>(schema: z.ZodType<T>, what: string) =>
+  (item: Record<string, unknown>): T => {
+    const read = schema.safeParse(item);
+
+    if (read.success) return read.data;
+
+    const key = TableKey.safeParse(item);
+    const at = key.success ? ` ${key.data.pk} ${key.data.sk}` : "";
+    throw new Error(
+      `stored ${what}${at} doesn't fit its record: ${z.prettifyError(read.error)}`,
+    );
+  };
+
+/**
+ * Best-effort variant of `storedRecord` for scans, lists, sweeps, and queues:
+ * logs a warning and returns `undefined` instead of aborting the whole batch on
+ * one legacy or malformed row.
+ */
+export const tryStoredRecord =
+  <T>(schema: z.ZodType<T>, what: string) =>
+  (item: Record<string, unknown>): T | undefined => {
+    const read = schema.safeParse(item);
+    if (read.success) return read.data;
+
+    const key = TableKey.safeParse(item);
+    const at = key.success ? ` ${key.data.pk} ${key.data.sk}` : "";
+    console.warn(
+      `skipping stored ${what}${at}: ${z.prettifyError(read.error)}`,
+    );
+    return undefined;
+  };
+
+/** Parses every valid item in a query/scan page, warning and skipping bad rows. */
+export const storedRecords =
+  <T>(schema: z.ZodType<T>, what: string) =>
+  (items: ReadonlyArray<Record<string, unknown>>): Array<T> => {
+    const tryOne = tryStoredRecord(schema, what);
+    const out: Array<T> = [];
+    for (const item of items) {
+      const parsed = tryOne(item);
+      if (parsed !== undefined) out.push(parsed);
+    }
+    return out;
+  };
+
 /** Every record of one type, read through the type index. */
-export const itemsOfType = async (
+export interface ItemsOfTypeOptions {
+  readonly projection?: string;
+  readonly filter?: string;
+  readonly names?: Record<string, string>;
+  readonly values?: Record<string, unknown>;
+}
+
+export type QueryAllInput = Omit<
+  ConstructorParameters<typeof QueryCommand>[0],
+  "TableName" | "ExclusiveStartKey"
+>;
+
+/** Every item a query finds, page after page. */
+export const queryAllPages = async (
   client: DynamoDBDocumentClient,
   tableName: string,
-  type: string,
+  input: QueryAllInput,
 ): Promise<Array<Record<string, unknown>>> => {
   const items: Array<Record<string, unknown>> = [];
   let start: Record<string, unknown> | undefined;
   do {
     const page = await client.send(
       new QueryCommand({
+        ...input,
         TableName: tableName,
-        IndexName: TABLE_KEYS.typeIndex,
-        KeyConditionExpression: "#type = :type",
-        ExpressionAttributeNames: { "#type": TABLE_KEYS.typeAttribute },
-        ExpressionAttributeValues: { ":type": type },
         ExclusiveStartKey: start,
       }),
     );
@@ -45,6 +110,35 @@ export const itemsOfType = async (
   } while (start);
   return items;
 };
+
+export const itemsOfType = async (
+  client: DynamoDBDocumentClient,
+  tableName: string,
+  type: string,
+  options?: ItemsOfTypeOptions,
+): Promise<Array<Record<string, unknown>>> =>
+  queryAllPages(client, tableName, {
+    IndexName: TABLE_KEYS.typeIndex,
+    KeyConditionExpression: "#type = :type",
+    ExpressionAttributeNames: {
+      ...options?.names,
+      "#type": TABLE_KEYS.typeAttribute,
+    },
+    ExpressionAttributeValues: {
+      ...options?.values,
+      ":type": type,
+    },
+    ...(options?.projection
+      ? { ProjectionExpression: options.projection }
+      : {}),
+    ...(options?.filter ? { FilterExpression: options.filter } : {}),
+  });
+
+/** A PR record's sparse-index keys while it's open; none once it's done. */
+export const openPullIndex = (repository: string, number: number) => ({
+  gsi1pk: INDEX.openPulls,
+  gsi1sk: `${repository.toLowerCase()}#${number}`,
+});
 
 /**
  * Partition values for the sparse index. An assignment sits in QUEUE while it
@@ -63,6 +157,8 @@ export const INDEX = {
   held: "HELD",
   /** Workflow runs still going or with effects left to do. */
   workflows: "WFOPEN",
+  /** PRs Kado opened that aren't done, so reconciling never reads the rest. */
+  openPulls: "PROPEN",
 } as const;
 
 /**
@@ -106,6 +202,8 @@ export const key = {
     pk: `LOCALRUNS#${repository.toLowerCase()}`,
     sk: "LOCALRUNS",
   }),
+  /** An organization's or Kado org's workflow registry, in its partition. */
+  orgWorkflows: (pk: string) => ({ pk, sk: "WORKFLOWS" }),
   /** A PR Kado opened, so CI events on it lead back to the task. */
   pullRequest: (repository: string, number: number) => ({
     pk: `PR#${repository.toLowerCase()}#${number}`,
@@ -135,6 +233,11 @@ export const key = {
   workflowRun: (card: string, runKey: string) => ({
     pk: `WFCARD#${card}`,
     sk: `RUN#${runKey}`,
+  }),
+  /** The last good Bedrock rates read from the Price List API for a region. */
+  bedrockRates: (region: string) => ({
+    pk: `RATES#${region}`,
+    sk: "BEDROCK",
   }),
   lock: (name: string) => ({ pk: `LOCK#${name}`, sk: "LOCK" }),
   owner: (login: string) => ({
@@ -250,6 +353,11 @@ export const key = {
     pk: `CHECKINDM#${assignmentId}`,
     sk: login.toLowerCase(),
   }),
+  /** An item a check-in run reported in its summary, so it isn't DM'd too. */
+  checkinSurfaced: (assignmentId: string, item: string) => ({
+    pk: `CHECKINSURFACED#${assignmentId}`,
+    sk: item.toLowerCase(),
+  }),
   /** How many nudges one check-in run has sent. */
   checkinRun: (assignmentId: string) => ({
     pk: `CHECKINRUN#${assignmentId}`,
@@ -308,6 +416,16 @@ export const key = {
   kadoSpend: (month: string, id: string) => ({
     pk: `SPEND#${month}`,
     sk: kadoOrgPk(id),
+  }),
+  /** An outside engine's connection to one Kado org; its id is in its token. */
+  engine: (id: string) => ({ pk: `ENGINE#${id}`, sk: "CONN" }),
+  /**
+   * A card an engine handed over. Its id is made from the engine, run and step, so
+   * a second delivery of the same step finds the first card.
+   */
+  engineCard: (org: string, card: string) => ({
+    pk: `ENGINECARD#${org.toLowerCase()}`,
+    sk: `CARD#${card}`,
   }),
   /** Any record in a partition a scope names, such as a Kado org's role. */
   scoped: (pk: string, sk: string) => ({ pk, sk }),

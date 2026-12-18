@@ -84,7 +84,9 @@ describe("startDynamoDbLocal", () => {
 
   it("names all three options when none works", async () => {
     const { host } = fakeHost();
-    const error = (await startDynamoDbLocal(host).catch((e) => e)) as Error;
+    const error = (await startDynamoDbLocal(host).catch(
+      (e: unknown) => e,
+    )) as Error;
     expect(error).toBeInstanceOf(Error);
     expect(error.message).toContain("KADO_DYNAMODB_LOCAL_ENDPOINT");
     expect(error.message).toContain(DEFAULT_DYNAMODB_LOCAL_JAR);

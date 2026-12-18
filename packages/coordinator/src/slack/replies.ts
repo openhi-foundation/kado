@@ -2,6 +2,7 @@ import { checkinThread } from "../assistant/host";
 import type { AssignmentRecord, Coordinator, TaskRecord } from "../coordinator";
 import type { TaskReplies } from "../replies";
 import type { PostedScreenshot } from "../screenshots";
+import { orgOf } from "../substrate/utils/strings";
 import {
   ADD_LOGIN_ACTION,
   CANCEL_ACTION,
@@ -317,6 +318,24 @@ export class SlackReplies implements TaskReplies {
     });
   }
 
+  /** Post a top-level message in a channel; false when the workspace isn't installed. */
+  public async notifyChannel(
+    team: string,
+    channel: string,
+    text: string,
+  ): Promise<boolean> {
+    const install = await this.installs.get(team);
+    if (!install) {
+      return false;
+    }
+
+    await this.api.call("chat.postMessage", install.botToken, {
+      channel,
+      text,
+    });
+    return true;
+  }
+
   /** A DM to one person: open the conversation, then post in it. */
   public async direct(
     team: string,
@@ -371,10 +390,6 @@ export const workingLine = (seed: string) => {
 };
 
 /**
- * Conversation turns still waiting for a machine after 20 seconds get one
- * line saying so, from the scheduled backstop. Returns how many.
- */
-/**
  * What a turn waiting for a machine says: a machine is starting, or every
  * one its pool may run is busy, and with what.
  */
@@ -384,7 +399,7 @@ export const waitingLine = async (
   all: ReadonlyArray<AssignmentRecord>,
 ): Promise<string> => {
   const pool = assignment.poolId
-    ? await coordinator.getPool(assignment.poolId)
+    ? await coordinator.pools.get(assignment.poolId)
     : undefined;
   const busy = all.filter(
     (a) =>
@@ -393,9 +408,9 @@ export const waitingLine = async (
   );
   if (pool && busy.length >= pool.slots) {
     // Pools can be shared: name only this organization's own work.
-    const owner = assignment.repository.split("/")[0].toLowerCase();
+    const owner = orgOf(assignment.repository);
     const on = busy
-      .filter((a) => a.repository.split("/")[0].toLowerCase() === owner)
+      .filter((a) => orgOf(a.repository) === owner)
       .map((a) => a.title)
       .filter(Boolean)
       .slice(0, 2)
@@ -405,6 +420,10 @@ export const waitingLine = async (
   return "_Starting a machine for this; give me a minute…_";
 };
 
+/**
+ * Conversation turns still waiting for a machine after 20 seconds get one
+ * line saying so, from the scheduled backstop. Returns how many.
+ */
 export const nudgeSlowTurns = async (
   coordinator: Coordinator,
   replies: SlackReplies,

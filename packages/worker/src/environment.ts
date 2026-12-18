@@ -9,6 +9,19 @@ import {
   sandboxedCommand,
   type AgentSandbox,
 } from "@kado/agents";
+import type { JsonValue } from "@kado/protocol";
+import { z } from "zod";
+
+/** The part of a repository's `.claude/settings.json` Kado reads. */
+const ClaudeRepoSettings = z.object({
+  permissions: z.object({ deny: z.unknown().optional() }).optional(),
+});
+
+/** `mise env --json`: variables by name. */
+const MiseEnv = z.record(z.string(), z.unknown());
+
+/** The part of a devcontainer.json Kado reads. */
+const DevContainer = z.object({ postCreateCommand: z.unknown().optional() });
 
 /**
  * Files a repository uses to say which tool versions it needs. mise reads
@@ -182,8 +195,7 @@ export const deniedCommands = async (dir: string): Promise<Array<string>> => {
   if (!raw) return [];
   let deny: unknown;
   try {
-    deny = (JSON.parse(raw) as { permissions?: { deny?: unknown } }).permissions
-      ?.deny;
+    deny = ClaudeRepoSettings.parse(JSON.parse(raw)).permissions?.deny;
   } catch {
     return [];
   }
@@ -224,7 +236,7 @@ export const prepareEnvironment = async (args: {
   /** Run repositories' own setup; cloud workers do, laptops opt in. */
   readonly runSetup: boolean;
   readonly signal: AbortSignal;
-  readonly log: (message: string, data?: Record<string, unknown>) => void;
+  readonly log: (message: string, data?: Record<string, JsonValue>) => void;
   /**
    * Run the tools and setup as this user, with the agent's environment:
    * a repository's setup is its own code, as untrusted as the agent.
@@ -372,7 +384,7 @@ const miseEnv = async (
   });
   if (out.code !== 0) return {};
   try {
-    const vars = JSON.parse(out.output) as Record<string, unknown>;
+    const vars = MiseEnv.parse(JSON.parse(out.output));
     return Object.fromEntries(
       Object.entries(vars).filter(
         (entry): entry is [string, string] =>
@@ -405,10 +417,10 @@ export const setupOf = async (
     ".devcontainer.json",
   ]) {
     if (!existsSync(join(dir, path))) continue;
-    let config: { postCreateCommand?: unknown };
+    let config: z.infer<typeof DevContainer>;
     try {
-      config = JSON.parse(
-        stripJsonComments(await readFile(join(dir, path), "utf8")),
+      config = DevContainer.parse(
+        JSON.parse(stripJsonComments(await readFile(join(dir, path), "utf8"))),
       );
     } catch {
       return undefined;
@@ -445,7 +457,7 @@ const stripJsonComments = (text: string) =>
   text
     .replace(
       /("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
-      (_m, s) => s ?? "",
+      (_m: string, s: string | undefined) => s ?? "",
     )
     .replace(/,(\s*[}\]])/g, "$1");
 

@@ -1,6 +1,7 @@
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { PROTOCOL_VERSION, type LeaseRef } from "@kado/protocol";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
@@ -10,6 +11,8 @@ import {
   createTable,
   digestOf,
   FileArtifactStore,
+  key,
+  kadoOrgPk,
   LOCAL_AWS_CONFIG,
   MemoryDeliveryTarget,
   notesOf,
@@ -68,7 +71,21 @@ const setup = async () => {
     });
     return coordinator.authenticateWorker(token);
   };
-  return { coordinator, memory, advance, enrollWorker };
+  const row = async (owner: string, id: string) =>
+    (
+      await client.send(
+        new GetCommand({ TableName: tableName, Key: key.note(owner, id) }),
+      )
+    ).Item as Record<string, any>;
+  return {
+    coordinator,
+    memory,
+    advance,
+    enrollWorker,
+    client,
+    tableName,
+    row,
+  };
 };
 
 const everyone: MemberCheck = async () => true;
@@ -387,6 +404,90 @@ describe("organization notes", () => {
   });
 });
 
+describe("statements' OHIR resources", () => {
+  it("carry the new status after a proposal is accepted", async () => {
+    const { memory, row } = await setup();
+    await memory.propose(
+      "acme",
+      undefined,
+      { kind: "goal", subject: "reliability", text: "No failed deploys" },
+      "asg/att#0",
+    );
+    const [proposed] = await memory.list("acme");
+    expect((await row("acme", proposed.id)).resources.statement).toMatchObject({
+      lifecycleStatus: "proposed",
+    });
+    await memory.accept("acme", proposed.id);
+    const stored = await row("acme", proposed.id);
+    expect(stored.status).toBe("active");
+    expect(stored.resources.statement.lifecycleStatus).toBe("active");
+    expect(stored.resources.statement.description.text).toBe(
+      "No failed deploys",
+    );
+  });
+
+  it("read the row's status when the stored resources are stale", async () => {
+    const { memory, client, tableName, row } = await setup();
+    await memory.propose(
+      "acme",
+      undefined,
+      { kind: "goal", subject: "reliability", text: "No failed deploys" },
+      "asg/att#0",
+    );
+    const [proposed] = await memory.list("acme");
+    await memory.accept("acme", proposed.id);
+    const stored = await row("acme", proposed.id);
+    stored.resources.statement.lifecycleStatus = "proposed";
+    await client.send(new PutCommand({ TableName: tableName, Item: stored }));
+    const [note] = await memory.list("acme");
+    expect(note.status).toBe("active");
+  });
+
+  it("carry the new owner after kado org migrate", async () => {
+    const { memory, coordinator, client, tableName } = await setup();
+    await memory.add("acme", {
+      kind: "goal",
+      subject: "reliability",
+      text: "No failed deploys",
+    });
+    const [note] = await memory.list("acme");
+    await coordinator.putSlackWorkspace("T1", {
+      name: "Mercury",
+      owners: ["acme"],
+    });
+    await client.send(
+      new PutCommand({
+        TableName: tableName,
+        Item: {
+          pk: "ORGLINK#acme",
+          sk: "ORGLINK",
+          type: "org_link",
+          org: "acme",
+          team: "T1",
+          linkedBy: "dana",
+          linkedAt: "2026-10-01T00:00:00.000Z",
+        },
+      }),
+    );
+    await coordinator.migrateKadoOrgs(true);
+    const { Item } = await client.send(
+      new GetCommand({
+        TableName: tableName,
+        Key: { pk: kadoOrgPk("mercury"), sk: `NOTE#${note.id}` },
+      }),
+    );
+    expect(Item?.owner).toBe("mercury");
+    expect(Item?.resources.organization.identifier[0].value).toBe("mercury");
+    expect(Item?.resources.organization.name).toBe("mercury");
+    expect(Item?.resources.statement.subject.reference).toBe(
+      "Organization/gh-mercury",
+    );
+    expect(Item?.resources.provenance.agent[0].who.reference).toBe(
+      "Organization/gh-mercury",
+    );
+  });
+});
+
 describe("compaction", () => {
   const fill = async (memory: OrgMemory, advance: (ms: number) => void) => {
     for (let i = 0; i < RECENT_NOTES + 2; i++) {
@@ -524,6 +625,24 @@ describe("the notes lookup", () => {
       notes: [expect.objectContaining({ line: "@sam: owns the API" })],
     });
     expect((await ask(`${token}x`)).status).toBe(401);
+
+    const withRepo = (repo: string) =>
+      router.handle({
+        method: "GET",
+        path: "/v1/notes",
+        headers: { authorization: `Bearer ${token}` },
+        query: { repo },
+      });
+    const same = await withRepo("app");
+    expect(same.status).toBe(200);
+    expect((same.body as { notes: unknown[] }).notes).toHaveLength(1);
+    expect((await withRepo("acme/app")).status).toBe(200);
+    const otherOrg = await withRepo("otherorg/app");
+    expect(otherOrg.status).toBe(403);
+    expect(JSON.stringify(otherOrg.body)).not.toContain("owns the API");
+    const other = await withRepo("elsewhere");
+    expect(other.status).toBe(403);
+    expect(JSON.stringify(other.body)).not.toContain("owns the API");
 
     const lease = leaseOf(claim);
     await coordinator.start(worker, claim.assignment!.assignmentId, lease);

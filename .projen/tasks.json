@@ -45,7 +45,15 @@
         },
         {
           "exec": "bun run build",
+          "cwd": "packages/product"
+        },
+        {
+          "exec": "bun run build",
           "cwd": "packages/coordinator"
+        },
+        {
+          "exec": "bun run build",
+          "cwd": "packages/aws"
         },
         {
           "exec": "bun run build",
@@ -54,6 +62,14 @@
         {
           "exec": "bun run build",
           "cwd": "packages/cli"
+        },
+        {
+          "exec": "bun run build",
+          "cwd": "packages/product-coordinator"
+        },
+        {
+          "exec": "bun run build",
+          "cwd": "tests/fixture-product"
         },
         {
           "exec": "bun run build",
@@ -140,6 +156,24 @@
         }
       ]
     },
+    "fmt": {
+      "name": "fmt",
+      "description": "Format the TypeScript sources with bun fmt",
+      "steps": [
+        {
+          "exec": "bun fmt --no-script 'packages/protocol/src/**/*.ts' 'packages/protocol/specs/**/*.ts' 'packages/agents/src/**/*.ts' 'packages/agents/specs/**/*.ts' 'packages/product/src/**/*.ts' 'packages/product/specs/**/*.ts' 'packages/coordinator/src/**/*.ts' 'packages/coordinator/specs/**/*.ts' 'packages/aws/src/**/*.ts' 'packages/aws/specs/**/*.ts' 'packages/worker/src/**/*.ts' 'packages/worker/specs/**/*.ts' 'packages/cli/src/**/*.ts' 'packages/cli/specs/**/*.ts' 'packages/product-coordinator/src/**/*.ts' 'packages/product-coordinator/specs/**/*.ts' 'tests/fixture-product/src/**/*.ts' 'tests/fixture-product/specs/**/*.ts' 'tests/scenarios/src/**/*.ts' 'tests/scenarios/specs/**/*.ts' 'infra/cdk/src/**/*.ts' 'infra/cdk/specs/**/*.ts'"
+        }
+      ]
+    },
+    "fmt:check": {
+      "name": "fmt:check",
+      "description": "Fail if a TypeScript source needs formatting",
+      "steps": [
+        {
+          "exec": "bun fmt --check --no-script 'packages/protocol/src/**/*.ts' 'packages/protocol/specs/**/*.ts' 'packages/agents/src/**/*.ts' 'packages/agents/specs/**/*.ts' 'packages/product/src/**/*.ts' 'packages/product/specs/**/*.ts' 'packages/coordinator/src/**/*.ts' 'packages/coordinator/specs/**/*.ts' 'packages/aws/src/**/*.ts' 'packages/aws/specs/**/*.ts' 'packages/worker/src/**/*.ts' 'packages/worker/specs/**/*.ts' 'packages/cli/src/**/*.ts' 'packages/cli/specs/**/*.ts' 'packages/product-coordinator/src/**/*.ts' 'packages/product-coordinator/specs/**/*.ts' 'tests/fixture-product/src/**/*.ts' 'tests/fixture-product/specs/**/*.ts' 'tests/scenarios/src/**/*.ts' 'tests/scenarios/specs/**/*.ts' 'infra/cdk/src/**/*.ts' 'infra/cdk/specs/**/*.ts'"
+        }
+      ]
+    },
     "install": {
       "name": "install",
       "description": "Install project dependencies and update lockfile (non-frozen)",
@@ -155,6 +189,15 @@
       "steps": [
         {
           "exec": "bun install --frozen-lockfile"
+        }
+      ]
+    },
+    "lint": {
+      "name": "lint",
+      "description": "Lint every package with bun lint (run after compiling)",
+      "steps": [
+        {
+          "exec": "bun lint --no-script --disable-nested-config"
         }
       ]
     },

@@ -57,16 +57,12 @@ describe("classifyOutcome", () => {
       state: "succeeded",
       reason: "no changes needed",
     });
-    expect(
-      classifyOutcome({ kind: "validation_failed", summary: "" }).state,
-    ).toBe("failed");
   });
 
   it.each([
     ["agent_failed", "failed"],
     ["needs_permission", "failed"],
     ["refused", "failed"],
-    ["validation_failed", "failed"],
     ["canceled", "canceled"],
   ] as const)("maps %s to %s", (kind, state) => {
     expect(classifyOutcome({ kind, summary: "" }).state).toBe(state);
@@ -182,6 +178,16 @@ describe("messages", () => {
       repository: "acme/app",
     });
     expect(spec.kind).toBeUndefined();
+  });
+
+  it("accepts an assignment with no repository, such as knowledge work", () => {
+    const spec = AssignmentSpec.parse({
+      assignmentId: "asg_1",
+      taskId: "tsk_1",
+      title: "Summarize the notes",
+      instructions: "Write the summary",
+    });
+    expect(spec.repository).toBeUndefined();
   });
 
   it("carries a QA plan that older workers, which don't know it, simply drop", () => {

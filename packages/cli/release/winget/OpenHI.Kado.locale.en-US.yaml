@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+
+PackageIdentifier: OpenHI.Kado
+PackageVersion: "@VERSION@"
+PackageLocale: en-US
+Publisher: OpenHI
+PublisherUrl: https://openhi.org/
+PublisherSupportUrl: https://github.com/openhi-foundation/kado/issues
+PackageName: Kado
+PackageUrl: https://github.com/openhi-foundation/kado
+License: MIT
+LicenseUrl: https://github.com/openhi-foundation/kado/blob/main/LICENSE
+ShortDescription: Command-line client for Kado chat, tasks and local workers.
+Moniker: kado
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

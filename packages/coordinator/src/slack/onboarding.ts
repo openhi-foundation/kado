@@ -310,7 +310,7 @@ export class SlackOnboarding {
     await this.coordinator.linkOrg(org, team, login);
     this.github.serveLinked([org]);
     const workspace = await this.coordinator.getSlackWorkspace(team);
-    const pool = await this.coordinator.poolForOwner(org);
+    const pool = await this.coordinator.pools.forOwner(org);
     await this.admin?.notify(
       `*${workspace?.name ?? team}* linked *${org}* (by ${login}). ${
         pool

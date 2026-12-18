@@ -1,4 +1,6 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { hmacSha256 } from "./hmac";
+
+const utf8 = new TextEncoder();
 
 /**
  * Decoys: values shaped like real credentials that Kado plants in a run
@@ -54,18 +56,13 @@ const randomChars = (length: number, alphabet: string): string => {
 /** The environment variable that holds the installation's decoy key. */
 export const DECOY_KEY_ENV = "KADO_DECOY_KEY";
 
-/** Names the secret a deployed coordinator loads the decoy key from. */
-export const DECOY_KEY_SECRET_ENV = "KADO_DECOY_KEY_SECRET_ARN";
-
 let configuredKey: string | undefined;
-let processKey: string | undefined;
-let warned = false;
 
 /** The fewest bytes a decoy key may have. */
 export const MIN_DECOY_KEY_BYTES = 32;
 
 const checkedKey = (key: string, where: string): string => {
-  if (Buffer.byteLength(key) < MIN_DECOY_KEY_BYTES) {
+  if (utf8.encode(key).length < MIN_DECOY_KEY_BYTES) {
     throw new Error(`${where} must be at least ${MIN_DECOY_KEY_BYTES} bytes`);
   }
   return key;
@@ -82,38 +79,35 @@ export const setDecoyKey = (key: string | undefined): void => {
 };
 
 /**
- * The key checks are signed with: the one set, else KADO_DECOY_KEY, else a
- * random one for this process, which recognizes only decoys it made itself
- * (warned about once by name, outside tests). Where KADO_DECOY_KEY_SECRET_ARN
- * is set and no key was loaded, it throws instead. It is never logged, exported
- * or put in a prompt.
+ * The key checks are signed with: the one set via setDecoyKey. Fails
+ * closed when none is set (never generates ephemeral per-process keys). It
+ * is never logged, exported, or put in a prompt.
  */
 const decoyKey = (): string => {
   if (configuredKey) return configuredKey;
-  const fromEnv = process.env[DECOY_KEY_ENV];
-  if (fromEnv) return checkedKey(fromEnv, DECOY_KEY_ENV);
-  // A deployed coordinator names its key's secret; without the key loaded,
-  // falling back to a random one would silently miss every worker's decoys.
-  if (process.env[DECOY_KEY_SECRET_ENV]) {
-    throw new Error(
-      `${DECOY_KEY_SECRET_ENV} is set but the decoy key was not loaded from it`,
-    );
-  }
-  if (!warned && process.env.NODE_ENV !== "test") {
-    warned = true;
-    console.warn(
-      `${DECOY_KEY_ENV} is not set: this process recognizes only the decoys it made itself`,
-    );
-  }
-  processKey ??= randomChars(48, ALPHANUMERIC);
-  return processKey;
+  throw new Error(
+    `no decoy key is configured: set one (at least ${MIN_DECOY_KEY_BYTES} bytes) with setDecoyKey(), for instance from ${DECOY_KEY_ENV} via decoyKeyFromEnv()`,
+  );
+};
+
+/**
+ * The decoy key an environment holds in KADO_DECOY_KEY, if any. Throws for
+ * a key under MIN_DECOY_KEY_BYTES. The caller passes its own environment
+ * and hands the result to setDecoyKey().
+ */
+export const decoyKeyFromEnv = (
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined => {
+  const key = env[DECOY_KEY_ENV];
+  return key ? checkedKey(key, DECOY_KEY_ENV) : undefined;
 };
 
 /** The check characters for a decoy's body: HMAC-SHA256 under the installation's key. */
 const checkOf = (kind: string, body: string, length: number): string => {
-  const digest = createHmac("sha256", decoyKey())
-    .update(`kado-decoy:${kind}:${body}`)
-    .digest();
+  const digest = hmacSha256(
+    utf8.encode(decoyKey()),
+    utf8.encode(`kado-decoy:${kind}:${body}`),
+  );
   if (length > digest.length) {
     throw new Error(`a decoy check can't be over ${digest.length} characters`);
   }
@@ -148,11 +142,18 @@ const SHAPES: ReadonlyArray<DecoyShape> = [
 ];
 
 const checks = (shape: DecoyShape, value: string) => {
-  const given = Buffer.from(value.slice(-shape.check));
-  const expected = Buffer.from(
-    checkOf(shape.kind, value.slice(0, -shape.check), shape.check),
+  const given = value.slice(-shape.check);
+  const expected = checkOf(
+    shape.kind,
+    value.slice(0, -shape.check),
+    shape.check,
   );
-  return given.length === expected.length && timingSafeEqual(given, expected);
+  if (given.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < given.length; i++) {
+    diff |= given.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
 };
 
 const make = (kind: string, body: string, check: number) =>

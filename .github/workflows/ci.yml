@@ -8,6 +8,33 @@ on:
       - main
   workflow_dispatch: {}
 jobs:
+  windows:
+    name: Windows CLI and worker setup
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        id: check_out
+        uses: actions/checkout@v7
+      - name: Set up bun
+        id: set_up_bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install
+        id: install
+        run: bun install --frozen-lockfile
+      - name: Build two Windows releases for the upgrade test
+        id: build_two_windows_releases_for_the_upgrade_test
+        run: scripts/release-cli.sh 0.0.1 windows-x64 && scripts/release-cli.sh 0.0.2 windows-x64
+        shell: bash
+      - name: Test credentials, workers and updates
+        id: test_credentials_workers_and_updates
+        run: bun test --timeout 30000 packages/cli/specs/private-file.spec.ts packages/cli/specs/windows-worker.spec.ts packages/cli/specs/windows-update.spec.ts
+      - name: Install and upgrade
+        id: install_and_upgrade
+        run: ./scripts/smoke-cli.ps1 0.0.2 0.0.1
   build:
     name: Build and test
     runs-on: ubuntu-latest
@@ -21,21 +48,93 @@ jobs:
         id: set_up_bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.0
+          bun-version: 1.4.5
       - name: Set up Node
         id: set_up_node
         uses: actions/setup-node@v7
         with:
           node-version: "24"
+      - name: Cache bun packages
+        id: cache_bun_packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-cache-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-cache-${{ runner.os }}-
       - name: Install
         id: install
         run: bun install --frozen-lockfile
       - name: Generated files are current
         id: generated_files_are_current
         run: bun run .projenrc.ts && git diff --exit-code
+      - name: Cache DynamoDB Local
+        id: cache_dynamodb_local
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/kado-dynamodb-local
+          key: dynamodb-local-55b425a9a42cfc728436eaf0e4ae64d688b64d177c99c4f4c4d7e3dbb3ac6c09
+      - name: Set up DynamoDB Local
+        id: set_up_dynamodb_local
+        run: |-
+          dir="$HOME/.cache/kado-dynamodb-local"
+          if [ ! -f "$dir/DynamoDBLocal.jar" ]; then
+            mkdir -p "$dir"
+            curl -fsSLo "$RUNNER_TEMP/dynamodb-local.tar.gz" "https://d1ni2b6xgvw0s0.cloudfront.net/dynamodb_local_latest.tar.gz"
+            echo "55b425a9a42cfc728436eaf0e4ae64d688b64d177c99c4f4c4d7e3dbb3ac6c09  $RUNNER_TEMP/dynamodb-local.tar.gz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/dynamodb-local.tar.gz" -C "$dir"
+            rm -f "$RUNNER_TEMP/dynamodb-local.tar.gz"
+          fi
+          echo "KADO_DYNAMODB_LOCAL_JAR=$dir/DynamoDBLocal.jar" >> "$GITHUB_ENV"
+          if [ -n "${JAVA_HOME_17_X64:-}" ] && [ -x "$JAVA_HOME_17_X64/bin/java" ]; then
+            echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          fi
       - name: Build and test everything
         id: build_and_test_everything
         run: bun run build:all
+      - name: Formatting
+        id: formatting
+        run: bun run fmt:check
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        id: check_out
+        uses: actions/checkout@v7
+      - name: Set up bun
+        id: set_up_bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: canary
+      - name: Cache bun packages
+        id: cache_bun_packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-cache-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-cache-${{ runner.os }}-
+      - name: Install
+        id: install
+        run: bun install --frozen-lockfile
+      - name: Compile
+        id: compile
+        run: |-
+          (cd packages/protocol && bun run compile) && \
+          (cd packages/agents && bun run compile) && \
+          (cd packages/product && bun run compile) && \
+          (cd packages/coordinator && bun run compile) && \
+          (cd packages/aws && bun run compile) && \
+          (cd packages/worker && bun run compile) && \
+          (cd packages/cli && bun run compile) && \
+          (cd packages/product-coordinator && bun run compile) && \
+          (cd tests/fixture-product && bun run compile) && \
+          (cd tests/scenarios && bun run compile) && \
+          (cd infra/cdk && bun run compile)
+      - name: Lint
+        id: lint
+        run: bun run lint
   boundary:
     name: Credential boundary
     runs-on: ubuntu-latest
@@ -60,7 +159,8 @@ jobs:
             set -e
             npm ls -g --depth=0 | tee /tmp/ls
             grep -q "@openai/codex@" /tmp/ls
-            grep -q "opencode-ai@" /tmp/ls
+            ! grep -q "opencode-ai@" /tmp/ls || exit 1
+            command -v opencode && opencode --version
             grep -q "@playwright/mcp@" /tmp/ls
             ! grep -q "claude-code" /tmp/ls || exit 1
             ! command -v claude'
@@ -103,3 +203,6 @@ jobs:
           fi
           cat /tmp/out
           grep -Eq "^#[0-9]+ [0-9.]+ AGENTS is empty" /tmp/out
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}

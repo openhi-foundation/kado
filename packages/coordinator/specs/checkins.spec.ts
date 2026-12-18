@@ -2,34 +2,40 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BoardSettings, OrgSettings, PoolSettings } from "@kado/protocol";
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import {
   checkinInstructions,
   mergedPullsOf,
   AssistantGitHub,
-  checkinSlot,
   conversationOf,
   SlackDeliveryTarget,
   SlackReplies,
-  startCheckins,
   checkinTools,
   Coordinator,
   createDocumentClient,
   createTable,
   FileArtifactStore,
-  isWorkingTime,
-  unansweredNudges,
   LOCAL_AWS_CONFIG,
   Refused,
   startDynamoDbLocal,
+  GitHubApp,
+  GitHubBoards,
+  RepositoryAccess,
+  SlackApi,
+} from "../src";
+import { unansweredNudges } from "../src/checkins/changes";
+import {
+  checkinSlot,
+  isWorkingTime,
   workingDaysSince,
-  type AssistantContext,
-  type BoardItem,
-  type DynamoDbLocal,
-  type GitHubApp,
-  type GitHubBoards,
-  type RepositoryAccess,
-  type SlackApi,
+} from "../src/checkins/hours";
+import { startCheckins } from "../src/checkins/schedule";
+
+import type {
+  AssistantContext,
+  BoardItem,
+  DynamoDbLocal,
+  Permission,
 } from "../src";
 
 let dynamo: DynamoDbLocal;
@@ -88,6 +94,74 @@ describe("working hours", () => {
   });
 });
 
+const servers: Array<Disposable> = [];
+afterEach(() => {
+  for (const server of servers.splice(0)) {
+    server[Symbol.dispose]();
+  }
+});
+
+const checkinGitHub = (coordinator: Coordinator) => {
+  const posted: Array<{ path: string; body: unknown }> = [];
+  const pull = { state: "clean", behind: 0 };
+  const read = (path: string) => {
+    if (/\/pulls\/\d+$/.test(path)) {
+      return Response.json({
+        mergeable_state: pull.state,
+        base: { ref: "main" },
+        head: { sha: "h" },
+      });
+    }
+    if (path.includes("/compare/")) {
+      return Response.json({ behind_by: pull.behind });
+    }
+    const issue = /\/repos\/acme\/(\w+)\/issues\/(\d+)$/.exec(path);
+    if (issue) {
+      return Response.json({
+        node_id: `I_${issue[1]}_${issue[2]}`,
+        state: "open",
+      });
+    }
+    throw new Error(`unexpected GET ${path}`);
+  };
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (request.method === "POST") {
+        posted.push({ path, body: await request.json() });
+        return Response.json({});
+      }
+      if (request.method === "GET") {
+        return read(path);
+      }
+      throw new Error(`unexpected ${request.method} ${path}`);
+    },
+  });
+  servers.push(server);
+  const app = new GitHubApp({
+    appId: "1",
+    privateKey: "unused",
+    webhookSecret: "unused",
+    accountLogin: "kado",
+    appSlug: "kado",
+    apiUrl: server.url.origin,
+  });
+  app.installationFor = async () => 1;
+  app.installationToken = async () => "fixture";
+  const roles: Record<string, Permission> = { kay: "write", sam: "read" };
+  const access = new RepositoryAccess(app);
+  access.permission = async (_owner, _repo, login) => roles[login] ?? "none";
+  const github = new AssistantGitHub(
+    app,
+    coordinator,
+    new GitHubBoards(app, coordinator),
+    access,
+  );
+  return { github, pull, posted };
+};
+
 const setup = async () => {
   const tableName = `kado-checkins-${++tableCount}`;
   await createTable(dynamo.endpoint, tableName);
@@ -105,48 +179,7 @@ const setup = async () => {
     // Records the nudge at the same time the tools see.
     now: () => new Date(clock),
   });
-  const posted: Array<{ path: string; body: unknown }> = [];
-  // Where a PR stands against its base.
-  const pull = { state: "clean", behind: 0 };
-  const app = {
-    installationFor: async () => 1,
-    request: async (
-      _id: number,
-      method: string,
-      path: string,
-      body?: unknown,
-    ) => {
-      const issue = /\/repos\/acme\/(\w+)\/issues\/(\d+)$/.exec(path);
-      if (method === "GET" && /\/pulls\/\d+$/.test(path)) {
-        return {
-          mergeable_state: pull.state,
-          base: { ref: "main" },
-          head: { sha: "h" },
-        };
-      }
-      if (method === "GET" && path.includes("/compare/")) {
-        return { behind_by: pull.behind };
-      }
-      if (method === "GET" && issue) {
-        return { node_id: `I_${issue[1]}_${issue[2]}`, state: "open" };
-      }
-      if (method === "POST") {
-        posted.push({ path, body });
-        return {};
-      }
-      throw new Error(`unexpected ${method} ${path}`);
-    },
-  } as unknown as GitHubApp;
-  const roles: Record<string, string> = { kay: "write", sam: "read" };
-  const github = new AssistantGitHub(
-    app,
-    coordinator,
-    {} as GitHubBoards,
-    {
-      permission: async (_o: string, _r: string, login: string) =>
-        roles[login] ?? "none",
-    } as unknown as RepositoryAccess,
-  );
+  const { github, pull, posted } = checkinGitHub(coordinator);
   await coordinator.putBoard("acme/1", BoardSettings.parse({}), {
     projectId: "P",
     fieldId: "F",
@@ -161,7 +194,9 @@ const setup = async () => {
     coordinator,
     now: () => new Date(clock),
     direct: async (_team, user, text) => {
-      if (slack.fail) throw new Error("no_dm");
+      if (slack.fail) {
+        throw new Error("no_dm");
+      }
       dms.push({ user, text });
       return "D1";
     },
@@ -177,11 +212,19 @@ const setup = async () => {
     checkin: "acme/1",
     post: async () => undefined,
   };
-  const use = async (name: string, input: Record<string, unknown>) => {
+  const useIn = async (
+    ctx: Partial<AssistantContext>,
+    name: string,
+    input: Record<string, unknown>,
+  ) => {
     try {
-      return await tools.find((t) => t.spec.name === name)!.run(input, context);
+      return await tools
+        .find((t) => t.spec.name === name)!
+        .run(input, { ...context, ...ctx });
     } catch (error) {
-      if (error instanceof Refused) return { refused: error.message };
+      if (error instanceof Refused) {
+        return { refused: error.message };
+      }
       throw error;
     }
   };
@@ -192,25 +235,31 @@ const setup = async () => {
     github,
     posted,
     dms,
-    use,
-    useIn: async (
-      ctx: Partial<AssistantContext>,
-      name: string,
-      input: Record<string, unknown>,
-    ) => {
-      try {
-        return await tools
-          .find((t) => t.spec.name === name)!
-          .run(input, { ...context, ...ctx });
-      } catch (error) {
-        if (error instanceof Refused) return { refused: error.message };
-        throw error;
-      }
-    },
+    useIn,
+    use: (name: string, input: Record<string, unknown>) =>
+      useIn({}, name, input),
     tick: (ms: number) => (clock += ms),
     set: (iso: string) => (clock = Date.parse(iso)),
   };
 };
+
+const card = (
+  issue: string,
+  overrides: Partial<BoardItem> = {},
+): BoardItem => ({
+  itemId: `it_${issue}`,
+  issue,
+  title: issue,
+  kind: "Issue",
+  state: "OPEN",
+  repository: "acme/app",
+  columns: { Status: "Review" },
+  labels: [],
+  assignees: [],
+  updatedAt: "2026-10-27T00:00:00Z",
+  archived: false,
+  ...overrides,
+});
 
 const nudge = (item = "acme/app#3") => ({
   item,
@@ -314,33 +363,126 @@ describe("urgent DMs", () => {
   it("count a reply, in the channel or a DM, as an answer to nudges", async () => {
     const s = await setup();
     await s.coordinator.putSlackMention("T1", "kay", "UKAI", "U0");
-    await s.coordinator.noteCheckinAction("acme/app#3", "nudge", "@kay hi");
-    await s.coordinator.noteCheckinAction("acme/app#3", "nudge", "@kay hi");
+    await s.coordinator.checkins.noteAction("acme/app#3", "nudge", "@kay hi");
+    await s.coordinator.checkins.noteAction("acme/app#3", "nudge", "@kay hi");
     expect(
       await s.use("urgent_dm", urgent("acme/app#3", "nudged_twice_no_reply")),
     ).toMatchObject({ dm: "kay" });
     // The DM is an ask; kay's reply in it answers every nudge so far.
-    await s.coordinator.noteCheckinReply("T1", "UKAI", {
+    await s.coordinator.checkins.noteReply("T1", "UKAI", {
       channel: "D1",
       direct: true,
     });
-    const done = await s.coordinator.getCheckinItem("acme/app#3");
+    const done = await s.coordinator.checkins.getItem("acme/app#3");
     expect(unansweredNudges(done.actions)).toBe(0);
     expect(done.actions[0].action).toBe("reply");
     // So two more nudges would be needed before the next urgent DM.
     const t = await setup();
     await t.coordinator.putSlackMention("T1", "kay", "UKAI", "U0");
-    await t.coordinator.noteCheckinAction("acme/app#3", "nudge");
-    await t.coordinator.noteCheckinAction("acme/app#3", "nudge");
-    await t.coordinator.addCheckinAsks("T1", "UKAI", ["acme/app#3"]);
-    await t.coordinator.putUrgentDm("T1", "UKAI", { channel: "D1" });
-    await t.coordinator.noteCheckinReply("T1", "UKAI", {
+    await t.coordinator.checkins.noteAction("acme/app#3", "nudge");
+    await t.coordinator.checkins.noteAction("acme/app#3", "nudge");
+    await t.coordinator.checkins.addAsks("T1", "UKAI", ["acme/app#3"]);
+    await t.coordinator.checkins.putUrgentDm("T1", "UKAI", { channel: "D1" });
+    await t.coordinator.checkins.noteReply("T1", "UKAI", {
       channel: "D1",
       direct: true,
     });
     expect(
       await t.use("urgent_dm", urgent("acme/app#3", "nudged_twice_no_reply")),
     ).toMatchObject({ refused: expect.stringContaining("nudged twice") });
+  });
+});
+
+const retryTask = (s: Awaited<ReturnType<typeof setup>>, n = 3) =>
+  s.coordinator.createTask({
+    source: {
+      kind: "github",
+      deliveryId: `retry:acme/app#${n}@1`,
+      context: {
+        conversation: `github:I_app_${n}`,
+        issueNodeId: `I_app_${n}`,
+      },
+    },
+    title: "Fix it",
+    instructions: "x",
+    repository: "acme/app",
+  });
+
+describe("items with a retry running", () => {
+  it("aren't sent as a DM, and are again once the retry fails", async () => {
+    const s = await setup();
+    await s.coordinator.putSlackMention("T1", "kay", "UKAI", "U0");
+    const task = await retryTask(s);
+    expect(await s.use("urgent_dm", urgent())).toMatchObject({
+      refused: expect.stringContaining("retry running"),
+    });
+    expect(s.dms).toHaveLength(0);
+    await s.coordinator.requestCancel(task.assignmentId);
+    expect(await s.use("urgent_dm", urgent())).toMatchObject({ dm: "kay" });
+  });
+
+  it("are left out of a DM that has other items", async () => {
+    const s = await setup();
+    await s.coordinator.putSlackMention("T1", "kay", "UKAI", "U0");
+    await retryTask(s);
+    const both = urgent();
+    both.items.push(urgent("acme/app#5").items[0]);
+    expect(await s.use("urgent_dm", both)).toEqual({
+      dm: "kay",
+      items: ["acme/app#5"],
+      leftOut: ["acme/app#3"],
+    });
+  });
+
+  it("show as retrying with nobody waited on in checkin_changes", async () => {
+    const s = await setup();
+    await retryTask(s);
+    s.github.items = async () => [
+      card("acme/app#3", {
+        itemId: "it_3",
+        contentId: "I_app_3",
+        columns: { Status: "Review" },
+      }),
+    ];
+    const result = await s.use("checkin_changes", {
+      board: "acme/1",
+      items: [{ item: "acme/app#3", state: "retrying", waitingOn: ["karen"] }],
+    });
+    expect(result).toHaveProperty("new", [
+      expect.objectContaining({
+        item: "acme/app#3",
+        waitingOn: [],
+        retrying: true,
+      }),
+    ]);
+    expect(result).toHaveProperty("waitingOn", []);
+  });
+});
+
+describe("items surfaced by checkin_changes", () => {
+  it("aren't sent again by urgent_dm in the same run", async () => {
+    const s = await setup();
+    await s.coordinator.putSlackMention("T1", "kay", "UKAI", "U0");
+    const result = await s.use("checkin_changes", {
+      board: "acme/1",
+      items: [
+        { item: "acme/app#3", state: "needs review", waitingOn: ["kay"] },
+      ],
+    });
+    expect(result).toHaveProperty("new", [
+      expect.objectContaining({ item: "acme/app#3" }),
+    ]);
+    expect(await s.use("urgent_dm", urgent())).toMatchObject({
+      refused: expect.stringContaining("already in this check-in"),
+    });
+    const both = urgent();
+    both.items.push(urgent("acme/app#5").items[0]);
+    expect(await s.use("urgent_dm", both)).toEqual({
+      dm: "kay",
+      items: ["acme/app#5"],
+      leftOut: ["acme/app#3"],
+    });
+    expect(s.dms).toHaveLength(1);
   });
 });
 
@@ -375,7 +517,9 @@ describe("check-in tools", () => {
   it("send only a few nudges per check-in, and none where a repo turned them off", async () => {
     const s = await setup();
     for (let i = 0; i < 5; i++) {
-      expect(await s.coordinator.takeCheckinNudge("asg_checkin", 5)).toBe(true);
+      expect(await s.coordinator.checkins.takeNudge("asg_checkin", 5)).toBe(
+        true,
+      );
     }
     expect(await s.use("nudge", nudge())).toMatchObject({
       refused: expect.stringContaining("that's 5 nudges this time"),
@@ -385,7 +529,7 @@ describe("check-in tools", () => {
       branch: "{type}/{slug}-{id}",
       notes: "",
       nudges: false,
-    } as never);
+    });
     expect(await t.use("nudge", nudge())).toEqual({
       refused: "acme/app has nudges turned off",
     });
@@ -447,36 +591,36 @@ describe("check-in tools", () => {
       instructions: "x",
       repository: "acme/app",
     });
-    await s.coordinator.noteCheckinAction("acme/app#3", "nudge", "@kay hi");
-    const card = (issue: string, contentId: string): BoardItem => ({
-      itemId: `it_${issue}`,
-      contentId,
-      issue,
-      title: issue,
-      kind: "Issue",
-      state: "OPEN",
-      repository: "acme/app",
-      columns: { Status: "Drinking" },
-      labels: [],
-      assignees: [],
-      updatedAt: "2026-10-27T00:00:00Z",
-      archived: false,
-    });
+    await s.coordinator.checkins.noteAction("acme/app#3", "nudge", "@kay hi");
     s.github.items = async () => [
-      card("acme/app#3", "I_app_3"),
-      card("acme/app#4", "I_app_4"),
+      card("acme/app#3", {
+        contentId: "I_app_3",
+        columns: { Status: "Drinking" },
+      }),
+      card("acme/app#4", {
+        contentId: "I_app_4",
+        columns: { Status: "Drinking" },
+      }),
     ];
-    const overview = (await s.use("board_overview", {
+    const overview = await s.use("board_overview", {
       board: "acme/1",
       column: "drinking",
-    })) as { cards: Array<{ issue: string; kado: Record<string, unknown> }> };
-    expect(overview.cards[0]).toMatchObject({
-      issue: "acme/app#3",
-      kado: { run: { state: "queued", finished: false } },
     });
-    expect(overview.cards[0].kado.lastNudgeAt).toBeDefined();
-    expect(overview.cards[1].kado).toEqual({});
-    expect(overview.cards[0]).not.toHaveProperty("contentId");
+    expect(overview).toHaveProperty(
+      "cards.0",
+      expect.objectContaining({
+        issue: "acme/app#3",
+        kado: expect.objectContaining({
+          run: expect.objectContaining({ state: "queued", finished: false }),
+        }),
+      }),
+    );
+    expect(overview).toHaveProperty(
+      "cards.0.kado.lastNudgeAt",
+      expect.any(String),
+    );
+    expect(overview).toHaveProperty("cards.1.kado", {});
+    expect(overview).not.toHaveProperty("cards.0.contentId");
     expect(task.taskId).toBeDefined();
   });
 
@@ -493,42 +637,31 @@ describe("check-in tools", () => {
       repository: "acme/app",
     });
     s.github.items = async () => [
-      {
+      card("acme/app#3", {
         itemId: "it_3",
         contentId: "I_app_3",
-        issue: "acme/app#3",
-        title: "acme/app#3",
-        kind: "Issue",
-        state: "OPEN",
-        repository: "acme/app",
         columns: { Status: "Drinking" },
-        labels: [],
-        assignees: [],
-        updatedAt: "2026-10-27T00:00:00Z",
-        archived: false,
-      } as BoardItem,
+      }),
     ];
-    const read = async () =>
-      (
-        (await s.use("board_overview", { board: "acme/1" })) as {
-          cards: Array<{ kado: Record<string, any> }>;
-          lead?: { note: string };
-        }
-      ).cards[0].kado;
-    expect(await read()).not.toHaveProperty("urgent");
+    const read = async () => {
+      const overview = await s.use("board_overview", { board: "acme/1" });
+      expect(overview).toHaveProperty("cards.0.kado", expect.any(Object));
+      return overview;
+    };
+    expect(await read()).not.toHaveProperty("cards.0.kado.urgent");
     await s.coordinator.noteUrgent(task.taskId, {
       kind: "gave_up",
       assignmentId: task.assignmentId,
       reason: "bun: command not found",
       at: "2026-10-27T00:00:00.000Z",
     });
-    expect((await read()).urgent).toEqual({
+    expect(await read()).toHaveProperty("cards.0.kado.urgent", {
       kind: "gave_up",
       reason: "bun: command not found",
       since: "2026-10-27T00:00:00.000Z",
     });
     await s.coordinator.noteUrgent(task.taskId, undefined);
-    expect(await read()).not.toHaveProperty("urgent");
+    expect(await read()).not.toHaveProperty("cards.0.kado.urgent");
   });
 
   it("restart Kado's own stalled work, but not running work, and only twice", async () => {
@@ -607,16 +740,16 @@ describe("check-in tools", () => {
   });
 });
 
-describe("scheduled check-ins", () => {
-  const board = async (s: Awaited<ReturnType<typeof setup>>) => {
-    await s.coordinator.putSlackWorkspace("T1", { owners: ["acme"] });
-    await s.coordinator.putBoard(
-      "acme/1",
-      BoardSettings.parse({ checkin: { team: "T1", channel: "C1" } }),
-      { projectId: "P", fieldId: "F", options: {} },
-    );
-  };
+const board = async (s: Awaited<ReturnType<typeof setup>>) => {
+  await s.coordinator.putSlackWorkspace("T1", { owners: ["acme"] });
+  await s.coordinator.putBoard(
+    "acme/1",
+    BoardSettings.parse({ checkin: { team: "T1", channel: "C1" } }),
+    { projectId: "P", fieldId: "F", options: {} },
+  );
+};
 
+describe("scheduled check-ins", () => {
   it("start once per slot, in working hours, on the organization's own machines", async () => {
     const s = await setup();
     const wednesday11 = new Date("2026-10-28T15:00:00.000Z");
@@ -629,8 +762,11 @@ describe("scheduled check-ins", () => {
     expect(
       await startCheckins(s.coordinator, wednesday11, () => undefined),
     ).toBe(0);
-    await s.coordinator.putPool("p", PoolSettings.parse({ mode: "on-demand" }));
-    await s.coordinator.assignOwner("acme", "p");
+    await s.coordinator.pools.put(
+      "p",
+      PoolSettings.parse({ mode: "on-demand" }),
+    );
+    await s.coordinator.pools.assignOwner("acme", "p");
     expect(
       await startCheckins(s.coordinator, wednesday11, () => undefined),
     ).toBe(1);
@@ -714,7 +850,7 @@ describe("scheduled check-ins", () => {
     );
   });
 
-  it("tell the agent to ask first, group by person and stay short", async () => {
+  it("tell the agent to ask first, group by urgency and stay short", async () => {
     const s = await setup();
     await board(s);
     const context = {
@@ -730,7 +866,7 @@ describe("scheduled check-ins", () => {
     expect(text).toContain("checkin_changes");
     expect(text).toContain("Write the summary first");
     expect(text).toContain("Bump it or ignore it? I'd bump it");
-    expect(text).toContain("mentioning each once");
+    expect(text).toContain("*Urgent (N)*");
     expect(text).toContain("A good check-in:");
   });
 
@@ -738,16 +874,19 @@ describe("scheduled check-ins", () => {
     const s = await setup();
     await board(s);
     const calls: Array<{ method: string; args: Record<string, unknown> }> = [];
-    const api = {
-      call: async (
-        method: string,
-        _t: unknown,
-        args: Record<string, unknown>,
-      ) => {
+    using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const method = new URL(request.url).pathname.slice(1);
+        const args = Object.fromEntries(
+          new URLSearchParams(await request.text()),
+        );
         calls.push({ method, args });
-        return { ts: `9.${calls.length}` };
+        return Response.json({ ok: true, ts: `9.${calls.length}` });
       },
-    } as unknown as SlackApi;
+    });
+    const api = new SlackApi(server.url.origin);
     const store = {
       get: async () => ({
         team: "T1",
@@ -761,6 +900,7 @@ describe("scheduled check-ins", () => {
       s.coordinator,
       new SlackReplies(s.coordinator, store, api),
     );
+    const { getAssignment, getAttempt } = s.coordinator;
     const finish = async (summary: string, slot: string) => {
       const { taskId, assignmentId } = await s.coordinator.createTask({
         kind: "converse",
@@ -781,25 +921,47 @@ describe("scheduled check-ins", () => {
         instructions: "x",
         repository: "acme/_conversation",
       });
-      const done = Object.create(s.coordinator) as Coordinator;
-      done.getAssignment = async (id: string) => ({
-        ...(await s.coordinator.getAssignment(id))!,
-        state: "succeeded",
-        currentAttemptId: "att_1",
-      });
-      done.getAttempt = async () =>
-        ({ result: { kind: "no_changes", summary } }) as never;
-      await new SlackDeliveryTarget(
-        done,
-        new SlackReplies(s.coordinator, store, api),
-      ).deliver({
-        outboxId: "o",
-        taskId,
-        assignmentId,
-        state: "succeeded",
-        source: { kind: "slack", deliveryId: slot },
-        createdAt: "now",
-      } as never);
+      const currentAttemptId = `att_${slot}`;
+      let claimedAt: string | undefined;
+      s.coordinator.getAssignment = async (id) => {
+        const assignment = await getAssignment.call(s.coordinator, id);
+        expect(id).toBe(assignmentId);
+        if (!assignment) {
+          throw new Error(`Missing assignment ${id}`);
+        }
+        claimedAt = assignment.createdAt;
+        return { ...assignment, state: "succeeded", currentAttemptId };
+      };
+      s.coordinator.getAttempt = async (id, attemptId) => {
+        expect(id).toBe(assignmentId);
+        expect(attemptId).toBe(currentAttemptId);
+        if (!claimedAt) {
+          throw new Error(
+            `Attempt ${attemptId} requested before assignment ${id}`,
+          );
+        }
+        return {
+          assignmentId,
+          attemptId,
+          workerId: "worker",
+          generation: 1,
+          claimedAt,
+          result: { kind: "no_changes", summary },
+        };
+      };
+      try {
+        await target.deliver({
+          outboxId: "o",
+          taskId,
+          assignmentId,
+          state: "succeeded",
+          source: { kind: "slack", deliveryId: slot },
+          createdAt: "now",
+        });
+      } finally {
+        s.coordinator.getAssignment = getAssignment;
+        s.coordinator.getAttempt = getAttempt;
+      }
       return taskId;
     };
     expect(target).toBeDefined();
@@ -812,7 +974,7 @@ describe("scheduled check-ins", () => {
       method: "chat.postMessage",
       args: {
         channel: "C1",
-        text: "• Nudged @kay on *<https://github.com/acme/app/issues/5|acme/app#5>* for a review.",
+        text: "• Nudged @kay on *<https://github.com/acme/app/issues/5|app#5>* for a review.",
       },
     });
     expect(calls[0].args).not.toHaveProperty("thread_ts");
@@ -877,7 +1039,7 @@ describe("check-in only tools", () => {
     expect(
       await s.useIn(chat, "checkin_changes", { board: "acme/1", items: [] }),
     ).toMatchObject({ refused: expect.any(String) });
-    expect(await s.coordinator.getCheckinReport("acme/1")).toBeUndefined();
+    expect(await s.coordinator.checkins.getReport("acme/1")).toBeUndefined();
   });
 
   it("refuses a DM whose link isn't the item", async () => {
@@ -898,7 +1060,7 @@ describe("the DM and its replies", () => {
     await s.use("urgent_dm", urgent());
     const chat = await s.coordinator.getChat("slack:T1:D1:dm");
     expect(JSON.stringify(chat?.messages)).toContain("release is blocked");
-    expect(await s.coordinator.getUrgentDm("T1", "UKAI")).toEqual({
+    expect(await s.coordinator.checkins.getUrgentDm("T1", "UKAI")).toEqual({
       channel: "D1",
     });
   });
@@ -964,7 +1126,7 @@ describe("the DM and its replies", () => {
     expect(
       await s.use("urgent_dm", { ...urgent(), taskId: mine }),
     ).toMatchObject({ dm: "kay" });
-    expect(await s.coordinator.getUrgentDm("T1", "UKAI")).toEqual({
+    expect(await s.coordinator.checkins.getUrgentDm("T1", "UKAI")).toEqual({
       channel: "D1",
       taskId: mine,
     });
@@ -973,23 +1135,23 @@ describe("the DM and its replies", () => {
   it("counts only replies in the check-in thread or the DM", async () => {
     const s = await setup();
     await s.coordinator.putSlackMention("T1", "kay", "UKAI", "U0");
-    await s.coordinator.addCheckinAsks("T1", "UKAI", ["acme/app#3"]);
-    await s.coordinator.putCheckinThread("T1", "C1", "111.1");
-    await s.coordinator.noteCheckinReply("T1", "UKAI", {
+    await s.coordinator.checkins.addAsks("T1", "UKAI", ["acme/app#3"]);
+    await s.coordinator.checkins.putThread("T1", "C1", "111.1");
+    await s.coordinator.checkins.noteReply("T1", "UKAI", {
       channel: "C1",
       threadTs: "999.9",
       direct: false,
     });
-    expect((await s.coordinator.getCheckinItem("acme/app#3")).actions).toEqual(
-      [],
-    );
-    await s.coordinator.noteCheckinReply("T1", "UKAI", {
+    expect(
+      (await s.coordinator.checkins.getItem("acme/app#3")).actions,
+    ).toEqual([]);
+    await s.coordinator.checkins.noteReply("T1", "UKAI", {
       channel: "C1",
       threadTs: "111.1",
       direct: false,
     });
     expect(
-      (await s.coordinator.getCheckinItem("acme/app#3")).actions[0]?.action,
+      (await s.coordinator.checkins.getItem("acme/app#3")).actions[0]?.action,
     ).toBe("reply");
   });
 });
@@ -997,30 +1159,133 @@ describe("the DM and its replies", () => {
 describe("the board's report", () => {
   it("counts the same facts in other words as unchanged", async () => {
     const s = await setup();
-    const card = (issue: string): BoardItem => ({
-      itemId: `it_${issue}`,
-      issue,
-      title: issue,
-      kind: "Issue",
-      state: "OPEN",
-      repository: "acme/app",
-      columns: { Status: "Review" },
-      labels: [],
-      assignees: [],
-      updatedAt: "2026-10-27T00:00:00Z",
-      archived: false,
-    });
     s.github.items = async () => [card("acme/app#3")];
     const report = (state: string) =>
       s.use("checkin_changes", {
         board: "acme/1",
         items: [{ item: "acme/app#3", state, waitingOn: ["karen"] }],
-      }) as Promise<{ silent: boolean; moved: Array<unknown> }>;
+      });
     await report("waiting on review");
-    await s.coordinator.commitCheckinReports("asg_checkin");
+    await s.coordinator.checkins.commitReports("asg_checkin");
     const again = await report("needs Karen's review");
-    expect(again.moved).toHaveLength(0);
-    expect(again.silent).toBe(true);
+    expect(again).toHaveProperty("moved.length", 0);
+    expect(again).toHaveProperty("silent", true);
+  });
+
+  it("leaves out an item already posted as a standalone prompt, everywhere", async () => {
+    const s = await setup();
+    s.github.items = async () => [card("acme/app#3"), card("acme/app#5")];
+    await s.coordinator.checkins.noteAction(
+      "acme/app#3",
+      "prompt",
+      "asg_earlier: Can you decide?",
+    );
+    const result = await s.use("checkin_changes", {
+      board: "acme/1",
+      items: [
+        { item: "acme/app#3", state: "needs decision", waitingOn: ["karen"] },
+        { item: "acme/app#5", state: "needs review", waitingOn: ["karen"] },
+      ],
+    });
+    const everywhere = JSON.stringify(result);
+    expect(everywhere).not.toContain("acme/app#3");
+    expect(result).toHaveProperty("new", [
+      expect.objectContaining({ item: "acme/app#5" }),
+    ]);
+    expect(result).toHaveProperty("waitingOn", [
+      { person: "karen", items: ["acme/app#5"] },
+    ]);
+  });
+
+  it("doesn't drop an item the last check-in's own DM went to", async () => {
+    const s = await setup();
+    s.github.items = async () => [];
+    await s.use("checkin_changes", {
+      board: "acme/1",
+      items: [{ item: "acme/app#3", state: "green", waitingOn: ["karen"] }],
+    });
+    await s.coordinator.putSlackMention("T1", "kay", "UKAI", "U0");
+    await s.use("urgent_dm", urgent());
+    await s.coordinator.checkins.commitReports("asg_checkin");
+    s.tick(60 * 60 * 1000);
+    const next = await s.use("checkin_changes", {
+      board: "acme/1",
+      items: [{ item: "acme/app#3", state: "red", waitingOn: ["karen"] }],
+    });
+    expect(next).toHaveProperty("moved.length", 1);
+  });
+
+  it("is silent when every change was already prompted", async () => {
+    const s = await setup();
+    s.github.items = async () => [];
+    await s.use("checkin_changes", {
+      board: "acme/1",
+      items: [{ item: "acme/app#3", state: "green", waitingOn: ["karen"] }],
+    });
+    await s.coordinator.checkins.commitReports("asg_checkin");
+    s.tick(60 * 60 * 1000);
+    await s.coordinator.checkins.noteAction(
+      "acme/app#3",
+      "prompt",
+      "asg_earlier: Can you decide?",
+    );
+    const next = await s.use("checkin_changes", {
+      board: "acme/1",
+      items: [{ item: "acme/app#3", state: "red", waitingOn: ["karen"] }],
+    });
+    expect(next).toHaveProperty("moved.length", 0);
+    expect(next).toHaveProperty("silent", true);
+  });
+
+  it("keeps what it surfaced in the table, for any instance", async () => {
+    const s = await setup();
+    await s.use("checkin_changes", {
+      board: "acme/1",
+      items: [{ item: "acme/app#3", state: "red", waitingOn: ["kay"] }],
+    });
+    expect(await s.coordinator.checkins.getSurfaced("asg_checkin")).toEqual([
+      "acme/app#3",
+    ]);
+  });
+
+  it("urgent_dm refuses another owner's item before reading it", async () => {
+    const s = await setup();
+    await s.coordinator.putSlackMention("T1", "kay", "UKAI", "U0");
+    const result = await s.use("urgent_dm", urgent("other/app#3"));
+    expect(result).toHaveProperty("refused", expect.any(String));
+    expect(s.dms).toHaveLength(0);
+  });
+
+  it("lists only blocked cards still open on the board", async () => {
+    const s = await setup();
+    const open = card("acme/app#3", {
+      itemId: "it_open",
+      title: "open",
+      columns: { Status: "Icebox" },
+    });
+    s.github.items = async () => [open];
+    for (const issueNumber of [3, 4]) {
+      const { taskId } = await s.coordinator.createTask({
+        source: {
+          kind: "github",
+          deliveryId: `blocked-${issueNumber}`,
+          context: { owner: "acme", repo: "app", issueNumber },
+        },
+        title: `Blocked #${issueNumber}`,
+        instructions: "x",
+        repository: "acme/app",
+      });
+      await s.coordinator.noteBlocked(taskId, "2020-01-01T00:00:00Z");
+    }
+    const result = await s.use("checkin_changes", {
+      board: "acme/1",
+      items: [],
+    });
+    expect(result).toHaveProperty("blocked.length", 1);
+    expect(result).toHaveProperty(
+      "blocked.0",
+      expect.stringContaining("app#3"),
+    );
   });
 
   it("answers board_overview outside a check-in", async () => {
@@ -1039,10 +1304,65 @@ describe("the board's report", () => {
       board: "acme/1",
       items: [{ item: "acme/app#3", state: "green" }],
     });
-    expect(await s.coordinator.getCheckinReport("acme/1")).toBeUndefined();
-    await s.coordinator.commitCheckinReports("asg_checkin");
+    expect(await s.coordinator.checkins.getReport("acme/1")).toBeUndefined();
+    await s.coordinator.checkins.commitReports("asg_checkin");
     expect(
-      (await s.coordinator.getCheckinReport("acme/1"))?.items,
+      (await s.coordinator.checkins.getReport("acme/1"))?.items,
     ).toHaveLength(1);
+  });
+
+  it("commits pending reports across multiple DynamoDB query pages", async () => {
+    const s = await setup();
+    const pad = "x".repeat(50_000);
+    await Promise.all(
+      Array.from({ length: 24 }, (_, idx) =>
+        s.coordinator.checkins.putPendingReport("asg_paginated", {
+          board: `acme/${idx + 1}`,
+          day: "2026-10-28",
+          items: [{ item: `acme/app#${idx + 1}`, state: pad, waitingOn: [] }],
+          at: "2026-10-28T15:00:00.000Z",
+        }),
+      ),
+    );
+    await s.coordinator.checkins.commitReports("asg_paginated");
+    const committed = await Promise.all([
+      s.coordinator.checkins.getReport("acme/1"),
+      s.coordinator.checkins.getReport("acme/24"),
+    ]);
+    expect(committed[0]?.items[0]?.item).toBe("acme/app#1");
+    expect(committed[1]?.items[0]?.item).toBe("acme/app#24");
+  });
+});
+
+describe("check-in OCC concurrency", () => {
+  it("preserves every concurrent checkins.noteAction update under frozen clock", async () => {
+    const s = await setup();
+    await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        s.coordinator.checkins.noteAction(
+          "acme/app#3",
+          "nudge",
+          `detail-${idx}`,
+        ),
+      ),
+    );
+    const stored = await s.coordinator.checkins.getItem("acme/app#3");
+    expect(stored.actions).toHaveLength(5);
+  });
+
+  it("preserves every concurrent checkins.addChannelNote update under frozen clock", async () => {
+    const s = await setup();
+    await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        s.coordinator.checkins.addChannelNote({
+          team: "T1",
+          channel: "C1",
+          text: `note-${idx}`,
+          by: "kay",
+        }),
+      ),
+    );
+    const notes = await s.coordinator.checkins.getChannelNotes("T1", "C1");
+    expect(notes).toHaveLength(5);
   });
 });

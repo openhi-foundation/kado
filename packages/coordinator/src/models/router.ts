@@ -1,13 +1,89 @@
 import {
   capTier,
-  ModelTier,
-  type ModelTier as Tier,
+  ModelSize,
   type RoleDefinition,
-  sizeOfTier,
   sizeRank,
   tierOfSize,
 } from "@kado/protocol";
-import type { ChatModel } from "../assistant/model";
+import { z } from "zod";
+import { BedrockChatModel, type ChatModel } from "../assistant/model";
+import { CoordinatorError } from "../errors";
+import { ModelProviderRegistry } from "../regulated";
+import {
+  AnthropicChatModel,
+  OpenAIChatModel,
+  type ModelKeys,
+} from "./providers";
+
+export interface ResolveChatModelInput {
+  readonly provider: string;
+  readonly model: string;
+  readonly keys: ModelKeys;
+  readonly baseUrl?: string;
+  readonly maxTokens?: number;
+  readonly registry?: ModelProviderRegistry;
+  /** Must be chosen explicitly so protected-data policy is never defaulted silently. */
+  readonly protectedData: boolean;
+  /** Reject text-only built-in providers when the caller invokes tool-calling turns. */
+  readonly requireTools?: boolean;
+}
+
+/**
+ * Resolve a model provider name through Kado's built-ins or the installation's
+ * `ModelProviderRegistry`. Unknown names and protected-data mismatches fail
+ * closed; this never falls back to another provider.
+ */
+export const resolveChatModel = (input: ResolveChatModelInput): ChatModel => {
+  switch (input.provider) {
+    case "bedrock":
+      return new BedrockChatModel(input.model, undefined, input.maxTokens);
+    case "anthropic":
+      if (input.requireTools) {
+        throw new CoordinatorError(
+          "unavailable",
+          `the built-in ${input.provider} provider is text-only and can't serve tool-calling turns; use bedrock or register a tool-capable provider via installModelProviders()`,
+        );
+      }
+      if (!input.keys.anthropic) {
+        throw new Error("no Anthropic API key is stored");
+      }
+      return new AnthropicChatModel(
+        input.model,
+        input.keys.anthropic,
+        input.baseUrl,
+      );
+    case "openai":
+      if (input.requireTools) {
+        throw new CoordinatorError(
+          "unavailable",
+          `the built-in ${input.provider} provider is text-only and can't serve tool-calling turns; use bedrock or register a tool-capable provider via installModelProviders()`,
+        );
+      }
+      return new OpenAIChatModel(input.model, input.keys.openai, input.baseUrl);
+    default:
+      if (!input.registry) {
+        throw new CoordinatorError(
+          "unavailable",
+          `the ${input.provider} model provider isn't configured here`,
+        );
+      }
+      return input.registry.create(input.provider, input.model, input.keys, {
+        baseUrl: input.baseUrl,
+        protectedData: input.protectedData,
+      });
+  }
+};
+
+/** The router model's answer: each field is checked where it's used. */
+const RouterReply = z.object({
+  intent: z.unknown().optional(),
+  tier: z.unknown().optional(),
+  reaction: z.string().nullish(),
+  needed: z.unknown().optional(),
+  answers: z.unknown().optional(),
+  machine: z.unknown().optional(),
+  role: z.string().nullish(),
+});
 
 export interface Route {
   /**
@@ -15,7 +91,7 @@ export interface Route {
    * reply that doesn't mention Kado) people talking among themselves.
    */
   readonly intent: "work" | "talk" | "answer" | "none";
-  readonly tier: Tier;
+  readonly tier: ModelSize;
   /** A model asked for by name, for runtimes that have it. */
   readonly model?: string;
   /** A Slack emoji to react to the message with, when one fits. */
@@ -54,9 +130,9 @@ const ROLES = (
 
 const SYSTEM = [
   "You route messages sent to Kado, a coworker that does coding work on GitHub repositories and helps run project boards.",
-  'Reply with JSON only: {"intent": "work" | "talk", "tier": "small" | "standard" | "large", "machine": true | false, "reaction": "<emoji name>" | ""}.',
+  'Reply with JSON only: {"intent": "work" | "talk", "tier": "small" | "medium" | "large", "machine": true | false, "reaction": "<emoji name>" | ""}.',
   '"work" is a request to change code, fix, build or write something in a repository, or to work on an issue. "talk" is everything else: questions, setting things up, issues, boards, sprints, greetings.',
-  'tier is how much thinking it needs: "small" for greetings, quick questions and lookups; "standard" for most work and setup; "large" for big, risky or tricky changes and deep investigations.',
+  'tier is how much thinking it needs: "small" for greetings, quick questions and lookups; "medium" for most work and setup; "large" for big, risky or tricky changes and deep investigations.',
   "machine is whether answering needs a computer with a checkout of the code: true for reading or changing code beyond a file or two, running anything (tests, builds, scripts), looking through a repository's files, or debugging a failure from its logs. false when Kado's own tools are enough: creating, updating, commenting on or moving issues and cards, the status of work, questions about boards, people and PRs, proposals, settings, secrets, and remembering things. When unsure, false.",
   'reaction is a Slack emoji name a friendly coworker might react with, such as "eyes", "thinking_face", "wave", "tada", "+1", "mag" or "hammer_and_wrench", or "" when none fits. Leave it empty about half the time; never react to bad news with a cheerful one.',
 ].join("\n");
@@ -75,11 +151,11 @@ const ANSWERING = (question: string) =>
   ].join("\n");
 
 /** Names people use for a model's size, whoever serves it. */
-const NAMED_TIERS: Record<string, Tier> = {
+const NAMED_TIERS: Record<string, ModelSize> = {
   haiku: "small",
   mini: "small",
   small: "small",
-  sonnet: "standard",
+  sonnet: "medium",
   opus: "large",
   large: "large",
 };
@@ -90,7 +166,7 @@ const NAMED_TIERS: Record<string, Tier> = {
  */
 export const namedModel = (
   text: string,
-): { tier?: Tier; model?: string } | undefined => {
+): { tier?: ModelSize; model?: string } | undefined => {
   const match =
     /\b(?:with|using)\s+(?:the\s+)?(?:model\s+)?([a-z][\w.:-]*)/i.exec(text);
   if (!match) return undefined;
@@ -109,13 +185,13 @@ export const namedModel = (
 /**
  * Pick a message's intent and tier with a small model, then apply what the
  * person named and the caps. When the router can't be reached, a message is
- * a conversation at the standard tier.
+ * a conversation at the medium size.
  */
 export const route = async (
   model: ChatModel | undefined,
   text: string,
   options: {
-    readonly cap?: Tier;
+    readonly cap?: ModelSize;
     readonly replying?: boolean;
     /** Kado wasn't mentioned: answering is optional. */
     readonly optional?: boolean;
@@ -133,7 +209,7 @@ export const route = async (
   // Without a router, a reply to a waiting question is its answer.
   let routed: Route = {
     intent: options.question ? "answer" : "talk",
-    tier: "standard",
+    tier: "medium",
     machine: false,
   };
   const roles = options.roles;
@@ -166,18 +242,10 @@ export const route = async (
       const raw = reply.message.content
         .flatMap((b) => ("text" in b ? [b.text] : []))
         .join("");
-      const json = JSON.parse(/\{[\s\S]*\}/.exec(raw)?.[0] ?? "{}") as {
-        intent?: string;
-        tier?: string;
-        reaction?: string;
-        needed?: boolean;
-        answers?: boolean;
-        machine?: boolean;
-        role?: string;
-      };
-      const reaction = String(json.reaction ?? "")
-        .replace(/:/g, "")
-        .trim();
+      const json = RouterReply.parse(
+        JSON.parse(/\{[\s\S]*\}/.exec(raw)?.[0] ?? "{}"),
+      );
+      const reaction = (json.reaction ?? "").replace(/:/g, "").trim();
       const intent: Route["intent"] =
         options.question && json.answers === true
           ? "answer"
@@ -186,24 +254,21 @@ export const route = async (
             : json.intent === "work"
               ? "work"
               : "talk";
-      const role = String(json.role ?? "")
-        .trim()
-        .toLowerCase();
+      const role = (json.role ?? "").trim().toLowerCase();
       const picked = roles?.find((r) => r.name === role);
-      const tier: Tier = ModelTier.safeParse(json.tier).success
-        ? (json.tier as Tier)
-        : "standard";
+      const named = ModelSize.safeParse(json.tier);
+      const tier: ModelSize = named.success ? named.data : "medium";
       routed = {
         intent,
         // For work, a role picked for its size sets the tier when that is
-        // smaller: a "standard" tier would otherwise ask a Jr Engineer for a
+        // smaller: a "medium" tier would otherwise ask a Jr Engineer for a
         // medium model and leave its small ones (Ergo) out. A "large" tier
         // is the router's call that the work is risky, so it stays.
         tier:
           intent === "work" &&
-          tier !== "large" &&
+          sizeRank(tier) < sizeRank("large") &&
           picked?.size &&
-          sizeRank(sizeOfTier(tier)) > sizeRank(picked.size)
+          sizeRank(tier) > sizeRank(picked.size)
             ? tierOfSize(picked.size)
             : tier,
         machine: intent === "talk" && json.machine === true,
@@ -211,7 +276,7 @@ export const route = async (
         ...(/^[a-z0-9_+-]{1,40}$/.test(reaction) ? { reaction } : {}),
       };
     } catch {
-      // The router is a convenience; without it, talk at the standard tier
+      // The router is a convenience; without it, talk at the medium size
       // (and answer, mentioned or not).
     }
   }

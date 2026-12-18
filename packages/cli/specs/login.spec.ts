@@ -43,7 +43,7 @@ describe("later commands", () => {
     const home = await mkdtemp(join(tmpdir(), "kado-login-"));
     try {
       await expect(UserClient.connect(home)).rejects.toThrow(
-        "not signed in; run kado auth login",
+        "not signed in; run kado login",
       );
       await writeSession(
         {

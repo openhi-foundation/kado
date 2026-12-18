@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+  ArnFormat,
   CfnOutput,
   Duration,
   SecretValue,
@@ -9,7 +10,9 @@ import {
 } from "aws-cdk-lib";
 import {
   DomainName,
+  SecurityPolicy,
   HttpApi,
+  type CfnApi,
   type CfnStage,
 } from "aws-cdk-lib/aws-apigatewayv2";
 import { HttpLambdaIntegration } from "aws-cdk-lib/aws-apigatewayv2-integrations";
@@ -30,7 +33,6 @@ import { PolicyStatement } from "aws-cdk-lib/aws-iam";
 import {
   Architecture,
   FilterCriteria,
-  FilterRule,
   Runtime,
   StartingPosition,
 } from "aws-cdk-lib/aws-lambda";
@@ -286,6 +288,19 @@ export class AppStack extends Stack {
     );
     const dispatch = handler("Dispatcher", "dispatch.ts", Duration.seconds(60));
     const recovery = handler("Recovery", "recovery.ts", Duration.seconds(120));
+    // Both Dispatcher (delivery targets with Lead) and Recovery (periodic Lead
+    // sweep) invoke Bedrock like ingress/api.
+    for (const fn of [dispatch, recovery]) {
+      fn.addToRolePolicy(
+        new PolicyStatement({
+          actions: ["bedrock:InvokeModel"],
+          resources: [
+            "arn:aws:bedrock:*::foundation-model/anthropic.*",
+            `arn:aws:bedrock:*:${this.account}:inference-profile/*`,
+          ],
+        }),
+      );
+    }
     // It runs every minute anyway. Lambda's own async retries (two by
     // default) would triple a failing run, and each run can cost hundreds of
     // GitHub calls from one installation's hourly limit.
@@ -330,8 +345,8 @@ export class AppStack extends Stack {
       gitHubAccountSecret.grantWrite(fn);
       slackSecret.grantRead(fn);
       slackInstallsSecret.grantRead(fn);
+      modelKeysSecret.grantRead(fn);
     }
-    modelKeysSecret.grantRead(ingress);
     // Webhooks attach issues' Figma frames; the assistant's tools read Figma.
     figmaSecret.grantRead(ingress);
     figmaSecret.grantRead(api);
@@ -339,6 +354,23 @@ export class AppStack extends Stack {
     // the API tests a nest when it's connected.
     contextNestSecret.grantRead(ingress);
     contextNestSecret.grantRead(api);
+    // Per-org connection secrets (`kado/connections/<org>/<provider>/<account>`)
+    // are read first; the shared secret above stays readable as the fallback.
+    for (const fn of [ingress, api]) {
+      fn.addToRolePolicy(
+        new PolicyStatement({
+          actions: ["secretsmanager:GetSecretValue"],
+          resources: [
+            Stack.of(this).formatArn({
+              service: "secretsmanager",
+              resource: "secret",
+              resourceName: "kado/connections/*",
+              arnFormat: ArnFormat.COLON_RESOURCE_NAME,
+            }),
+          ],
+        }),
+      );
+    }
     // Only the OAuth callback adds a workspace's token.
     slackInstallsSecret.grantWrite(api);
     // Logins for QA runs. The API stores them (from the CLI and Slack's
@@ -388,9 +420,9 @@ export class AppStack extends Stack {
         onFailure: new SqsDlq(dispatchDlq),
         filters: [
           FilterCriteria.filter({
-            eventName: FilterRule.isEqual("INSERT"),
+            eventName: ["INSERT"],
             dynamodb: {
-              NewImage: { type: { S: FilterRule.isEqual("outbox") } },
+              NewImage: { type: { S: ["outbox"] } },
             },
           }),
         ],
@@ -408,6 +440,8 @@ export class AppStack extends Stack {
       : undefined;
     const httpApi = new HttpApi(this, "Http", {
       description: "Kado coordinator",
+      // The custom name is the way in; the default endpoint would skip its TLS policy.
+      ...(domain ? { disableExecuteApiEndpoint: true } : {}),
       defaultIntegration: new HttpLambdaIntegration("Coordinator", api),
       ...(domain ? { defaultDomainMapping: { domainName: domain } } : {}),
     });
@@ -479,7 +513,10 @@ export class AppStack extends Stack {
     // An installation that adds a name later still has a worker stack
     // importing the execute-api endpoint, and CloudFormation refuses to drop
     // an export in use. Keep it; it costs nothing.
-    if (props.domainName) this.exportValue(httpApi.apiEndpoint);
+    // (httpApi.apiEndpoint throws once the endpoint is disabled; the attribute is still there.)
+    if (props.domainName) {
+      this.exportValue((httpApi.node.defaultChild as CfnApi).attrApiEndpoint);
+    }
     new CfnOutput(this, "ApiUrl", { value: this.apiUrl });
     new CfnOutput(this, "AlarmTopicArn", { value: this.alarmTopic.topicArn });
     new CfnOutput(this, "AdminSecretArn", { value: adminSecret.secretArn });
@@ -513,6 +550,7 @@ export class AppStack extends Stack {
     const domain = new DomainName(this, "ApiDomain", {
       domainName,
       certificate,
+      securityPolicy: SecurityPolicy.TLS_1_2,
     });
     const target = RecordTarget.fromAlias(
       new ApiGatewayv2DomainProperties(

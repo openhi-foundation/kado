@@ -23,6 +23,11 @@ const monthAfter = (month: string) => {
   return new Date(Date.UTC(year, number, 1)).toISOString().slice(0, 10);
 };
 
+/** Gross spend: credits are a separate record type that nets charges to $0. */
+export const creditExclusion = {
+  Not: { Dimensions: { Key: "RECORD_TYPE" as const, Values: ["Credit"] } },
+};
+
 /**
  * The Claude models' Bedrock bill from AWS Cost Explorer, month to date:
  * the services named "Claude ... (Amazon Bedrock Edition)". The account's
@@ -41,8 +46,10 @@ export const costExplorerBill =
   async (month) => {
     const start = `${month}-01`;
     // The end is exclusive and must come after the start.
-    const end = [monthAfter(month), nextDay(now().toISOString().slice(0, 10))]
-      .sort()[0];
+    const end = [
+      monthAfter(month),
+      nextDay(now().toISOString().slice(0, 10)),
+    ].sort()[0];
     if (end <= start) return undefined;
     let total = 0;
     let seen = false;
@@ -54,6 +61,7 @@ export const costExplorerBill =
           Granularity: "MONTHLY",
           Metrics: ["UnblendedCost"],
           GroupBy: [{ Type: "DIMENSION", Key: "SERVICE" }],
+          Filter: creditExclusion,
           NextPageToken: next,
         }),
       );
@@ -61,7 +69,8 @@ export const costExplorerBill =
         seen = true;
         for (const group of result.Groups ?? []) {
           const service = group.Keys?.[0] ?? "";
-          if (!/^claude\b/i.test(service) || !/bedrock/i.test(service)) continue;
+          if (!/^claude\b/i.test(service) || !/bedrock/i.test(service))
+            continue;
           total += Number(group.Metrics?.UnblendedCost?.Amount ?? 0);
         }
       }

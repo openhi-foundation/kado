@@ -4,8 +4,12 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DECOY_ENV, makeDecoys } from "@kado/protocol";
-import { describe, expect, it } from "bun:test";
+import { DECOY_ENV, makeDecoys, setDecoyKey } from "@kado/protocol";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
+beforeAll(() => setDecoyKey("test-decoy-key-".padEnd(40, "k")));
+afterAll(() => setDecoyKey(undefined));
+import { z } from "zod";
 import {
   agentEnv,
   browserEnv,
@@ -116,6 +120,10 @@ describe("the agent's environment", () => {
       "KADO_AGENT_SECRET_ARN",
       "AZURE_CLIENT_SECRET",
       "GOOGLE_APPLICATION_CREDENTIALS",
+      "GOOGLE_OAUTH_ACCESS_TOKEN",
+      "GOOGLE_API_KEY",
+      "GOOGLE_CLOUD_API_KEY",
+      "CLOUDSDK_AUTH_ACCESS_TOKEN",
       "GH_TOKEN",
       "GITHUB_TOKEN",
     ]) {
@@ -136,6 +144,22 @@ describe("the agent's environment", () => {
     expect(env).not.toHaveProperty("KADO_DECOY_KEY");
     expect(Object.values(env)).not.toContain(key);
     expect(NEVER_TO_AGENT.test("KADO_DECOY_KEY")).toBe(true);
+  });
+
+  it("drops Google/Gemini keys and CLOUDSDK_CONFIG from the worker environment", () => {
+    const env = agentEnv({
+      base: {
+        ...WORKER_ENV,
+        GOOGLE_CLOUD_API_KEY: "gcloud-secret",
+        GEMINI_API_KEY: "gemini-secret",
+        CLOUDSDK_CONFIG: "/home/node/.config/gcloud",
+      },
+      env: { GOOGLE_CLOUD_API_KEY: "gcloud-secret" },
+      passCredentials: true,
+    });
+    expect(env).not.toHaveProperty("GOOGLE_CLOUD_API_KEY");
+    expect(env).not.toHaveProperty("GEMINI_API_KEY");
+    expect(env).not.toHaveProperty("CLOUDSDK_CONFIG");
   });
 
   it("lets a developer's own model keys through only without a model proxy", () => {
@@ -264,10 +288,12 @@ process.exit(r.status ?? 1);
       }
     }
     expect(lines).toEqual(["hello"]);
-    const seen = JSON.parse(await readFile(record, "utf8")) as {
-      args: Array<string>;
-      env: Record<string, string>;
-    };
+    const seen = z
+      .object({
+        args: z.array(z.string()),
+        env: z.record(z.string(), z.string()),
+      })
+      .parse(JSON.parse(await readFile(record, "utf8")));
     expect(seen.args.slice(0, 4)).toEqual(["-n", "-E", "-u", "agent"]);
     expect(seen.env.HOME).toBe("/home/agent");
     expect(seen.env.KADO_NOTES_TOKEN).toBe("t");
@@ -399,7 +425,9 @@ process.exit(r.status ?? 1);
 
   it("names the address that answers the agent's user", async () => {
     const server = createServer((_req, res) => res.end("ami-id"));
-    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => {
+      server.listen(0, "127.0.0.1", r);
+    });
     const { port } = server.address() as AddressInfo;
     try {
       const sandbox = await standInSudo();
@@ -417,7 +445,9 @@ process.exit(r.status ?? 1);
 
   it("finds nothing where nothing answers", async () => {
     const server = createServer();
-    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => {
+      server.listen(0, "127.0.0.1", r);
+    });
     const { port } = server.address() as AddressInfo;
     server.close();
     const sandbox = await standInSudo();

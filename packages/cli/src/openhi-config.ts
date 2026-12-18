@@ -1,6 +1,14 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
+
+/** OpenHI's config file, as far as Kado reads it. */
+const OpenHiConfig = z.object({
+  activeProfile: z.unknown().optional(),
+  profiles: z.record(z.string(), z.unknown()).optional(),
+});
+const OpenHiProfile = z.object({ kadoUrl: z.unknown().optional() });
 
 export const openHiConfigPath = (home = homedir()) =>
   join(home, ".openhi", "config.json");
@@ -12,13 +20,13 @@ export const openHiConfigPath = (home = homedir()) =>
  */
 export const openHiKadoUrl = (home = homedir()): string | undefined => {
   try {
-    const config = JSON.parse(readFileSync(openHiConfigPath(home), "utf8")) as {
-      activeProfile?: unknown;
-      profiles?: Record<string, { kadoUrl?: unknown } | undefined>;
-    };
+    const config = OpenHiConfig.parse(
+      JSON.parse(readFileSync(openHiConfigPath(home), "utf8")),
+    );
     const active = config.activeProfile;
     if (typeof active !== "string") return undefined;
-    const url = config.profiles?.[active]?.kadoUrl;
+    const profile = OpenHiProfile.safeParse(config.profiles?.[active]);
+    const url = profile.success ? profile.data.kadoUrl : undefined;
     return typeof url === "string" && url.trim() ? url.trim() : undefined;
   } catch {
     return undefined;

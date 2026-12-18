@@ -1,4 +1,36 @@
+import { z } from "zod";
 import type { ChatModel } from "../assistant/model";
+
+/** The model's ruling on a card: requires a single strict JSON object. */
+const RulesReply = z
+  .object({
+    start: z.boolean(),
+    reason: z.string().nullish(),
+    say: z.string().nullish(),
+    plan: z.boolean().nullish(),
+  })
+  .strict();
+
+const FENCED_JSON = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i;
+
+/**
+ * Parse one JSON object from a model reply. Accepts raw JSON or a single
+ * markdown code fence; rejects surrounding prose and multiple objects.
+ */
+const parseSingleJsonObject = (raw: string): unknown => {
+  const trimmed = raw.trim();
+  const fenced = FENCED_JSON.exec(trimmed);
+  if (fenced) {
+    if (fenced[1].includes("```")) {
+      throw new Error("ambiguous fenced JSON");
+    }
+    return JSON.parse(fenced[1].trim());
+  }
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+    throw new Error("reply is not a single JSON object");
+  }
+  return JSON.parse(trimmed);
+};
 
 /** A card Kado was asked to work on, and the boards it sits on. */
 export interface CardCase {
@@ -56,16 +88,21 @@ const describe = (c: CardCase) =>
     ]),
   ].join("\n");
 
+/** Structured outcome of evaluating a board's plain-text rules. */
+export type CardRulesResult =
+  | { readonly ok: true; readonly call: CardCall }
+  | { readonly ok: false; readonly error: string };
+
 /**
  * Ask a small model what a board's rules say about starting a card.
- * Undefined when it can't be asked or its answer can't be read, so the
- * ready columns decide instead.
+ * Distinguishes a validated ruling from evaluation failures so callers can
+ * fail closed instead of silently bypassing configured rules.
  */
-export const applyRules = async (
+export const evaluateRules = async (
   model: ChatModel | undefined,
   c: CardCase,
-): Promise<CardCall | undefined> => {
-  if (!model) return undefined;
+): Promise<CardRulesResult> => {
+  if (!model) return { ok: false, error: "no_model" };
   try {
     const reply = await model.converse({
       system: SYSTEM,
@@ -75,31 +112,31 @@ export const applyRules = async (
     const raw = reply.message.content
       .flatMap((b) => ("text" in b ? [b.text] : []))
       .join("");
-    const json = JSON.parse(/\{[\s\S]*\}/.exec(raw)?.[0] ?? "") as {
-      start?: unknown;
-      reason?: unknown;
-      say?: unknown;
-      plan?: unknown;
-    };
-    if (typeof json.start !== "boolean") return undefined;
-    const reason = String(json.reason ?? "").slice(0, 300);
+    const json = RulesReply.parse(parseSingleJsonObject(raw));
+    const reason = (json.reason ?? "").slice(0, 300);
     if (json.start) {
       return {
-        start: true,
-        reason,
-        ...(json.plan === true ? { plan: true } : {}),
+        ok: true,
+        call: {
+          start: true,
+          reason,
+          ...(json.plan === true ? { plan: true } : {}),
+        },
       };
     }
-    const say = String(json.say ?? "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 300);
+    const say = (json.say ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
     return {
-      start: false,
-      reason,
-      say: say || "The board's rules say to wait, so I'm holding this.",
+      ok: true,
+      call: {
+        start: false,
+        reason,
+        say: say || "The board's rules say to wait, so I'm holding this.",
+      },
     };
-  } catch {
-    return undefined;
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 };

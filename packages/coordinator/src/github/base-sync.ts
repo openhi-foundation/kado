@@ -1,4 +1,6 @@
+import type { JsonValue } from "@kado/protocol";
 import { GitHubError, type GitHubApp } from "./app";
+import { excerpt } from "./fixes";
 
 /**
  * Where a PR stands against the tip of its base branch:
@@ -25,7 +27,7 @@ export const syncWithBase = async (
   pr: { number: number; baseRef: string; headSha: string },
 ): Promise<BaseSync> => {
   const repo = repository.split("/")[1];
-  const call = <T>(method: string, path: string, body?: unknown) =>
+  const call = <T>(method: string, path: string, body?: JsonValue) =>
     app.request<T>(
       installationId,
       method,
@@ -79,12 +81,51 @@ export const hasMergeQueue = async (
   return Boolean(data.repository?.mergeQueue);
 };
 
+const GENERIC_MANIFEST =
+  /^(?:package\.json|bun\.lockb?|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|tsconfig\.json)$/i;
+
+const ERROR_LINE =
+  /(?:error|fail(?:ed|ure)?|exception|cannot find|enoent|syntaxerror|typeerror|referenceerror|broken|invalid|exit code [1-9])/i;
+
+const escapeRegExp = (value: string) =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Whether the failure excerpt of a CI job log references a base-changed file
+ * on a path boundary. Generic root manifests/lockfiles only count when named
+ * directly on an error line so routine build listings do not trigger spurious
+ * branch updates.
+ */
+export const logMentionsBaseFiles = (
+  log: string,
+  changed: ReadonlyArray<string>,
+): boolean => {
+  if (!log.trim() || !changed.length) return false;
+  const focused = excerpt(log);
+  const lines = focused.split("\n");
+  for (const file of changed) {
+    if (!file) continue;
+    const matcher = new RegExp(
+      `(?:^|[\\s"'\`(\\[/\\\\:])${escapeRegExp(file)}(?:$|[\\s"'\`)\\]:,;])`,
+    );
+    const generic = GENERIC_MANIFEST.test(file);
+    if (
+      lines.some(
+        (line) => matcher.test(line) && (!generic || ERROR_LINE.test(line)),
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
 /**
  * Whether a PR's branch should take the base in now. Being behind is not
  * enough, and each merge to the base would otherwise rebuild every open PR
- * for nothing. It does when a required check failed and its log names a
- * file the base changed since the PR branched, so the failure looks like
- * it comes from the base. Never in a repository with a merge queue, which
+ * for nothing. It does when a required check failed and its failure excerpt
+ * names a file the base changed since the PR branched, so the failure looks
+ * like it comes from the base. Never in a repository with a merge queue, which
  * tests the PR against the base itself.
  */
 export const failureFromBase = async (
@@ -101,7 +142,8 @@ export const failureFromBase = async (
     return false;
   }
   const compare = await app.request<{
-    behind_by: number;
+    ahead_by?: number;
+    behind_by?: number;
     files?: Array<{ filename: string }>;
   }>(
     installationId,
@@ -111,7 +153,10 @@ export const failureFromBase = async (
     repo,
   );
   const changed = (compare.files ?? []).map((f) => f.filename);
-  if (compare.behind_by === 0 || changed.length === 0) return false;
+  // Compare is headSha...baseRef, so ahead_by is how many commits baseRef has
+  // beyond the PR's merge-base.
+  const baseAhead = compare.ahead_by ?? 0;
+  if (baseAhead === 0 || changed.length === 0) return false;
   for (const job of jobs) {
     const log = await app
       .requestText(
@@ -120,7 +165,7 @@ export const failureFromBase = async (
         repo,
       )
       .catch(() => "");
-    if (changed.some((file) => log.includes(file))) return true;
+    if (logMentionsBaseFiles(log, changed)) return true;
   }
   return false;
 };

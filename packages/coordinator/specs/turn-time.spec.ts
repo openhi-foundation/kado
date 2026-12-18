@@ -2,13 +2,21 @@ import { describe, expect, it } from "bun:test";
 import type { AssistantContext, Tool } from "../src/assistant/assistant";
 import type { ChatModel } from "../src/assistant/model";
 import { Proposals } from "../src/assistant/proposals";
-import { ACTING_GRACE_MS, runTurn, TURN_LIMITS } from "../src/assistant/turn";
+import {
+  ACTING_GRACE_MS,
+  MCP_ALLOWED_TOOLS,
+  runTurn,
+  TURN_LIMITS,
+} from "../src/assistant/turn";
 
 const context = {
   login: "alice",
   owners: ["acme"],
 } as unknown as AssistantContext;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number) =>
+  new Promise((r) => {
+    setTimeout(r, ms);
+  });
 
 const tool = (name: string, run: Tool["run"]): Tool => ({
   spec: { name, description: name, inputSchema: { type: "object" } },
@@ -79,7 +87,7 @@ describe("a turn's time", () => {
   it("answers with what's done when a lookup outlasts the turn", async () => {
     const outcome = await turn(
       calling(["board_fields"]),
-      [tool("board_fields", () => new Promise(() => undefined))],
+      [tool("board_fields", () => new Promise(() => {}))],
       50,
     );
     expect(outcome).toMatchObject({ kind: "answered", stopped: "time" });
@@ -269,5 +277,100 @@ describe("a turn's time", () => {
       "Opened <https://github.com/acme/app/issues/43|acme/app#43>",
     );
     expect(said).toContain("Placing it on the board failed");
+  });
+});
+
+describe("an MCP turn", () => {
+  it("has no merge, close_pr, draft_release or create_issue", async () => {
+    const ran: Array<string> = [];
+    const names = ["merge", "close_pr", "draft_release", "create_issue"];
+    const outcome = await runTurn({
+      model: calling(names),
+      system: "You are Kado.",
+      messages: [{ role: "user", content: [{ text: "alice: merge it" }] }],
+      tools: [
+        ...names.map((n) =>
+          tool(n, async () => {
+            ran.push(n);
+            return {};
+          }),
+        ),
+        tool("propose_issue", async () => ({})),
+      ],
+      context: { ...context, surface: "mcp" } as AssistantContext,
+    });
+    expect(outcome.kind).toBe("answered");
+    expect(ran).toEqual([]);
+  });
+});
+
+describe("the tools on an MCP turn", () => {
+  it("are exactly the allowlist plus propose_*, and nothing added later", async () => {
+    const offered: Array<string> = [];
+    const everything = [
+      ...MCP_ALLOWED_TOOLS,
+      "propose_issue",
+      "propose_card_changes",
+      // mutating or admin tools, and one that doesn't exist yet
+      "merge",
+      "close_pr",
+      "draft_release",
+      "create_issue",
+      "update_issue",
+      "comment",
+      "move_card",
+      "update_branch",
+      "rerun_checks",
+      "pm_release",
+      "pm_close_done",
+      "remember",
+      "forget",
+      "limits",
+      "some_future_mutation",
+    ];
+    await runTurn({
+      model: {
+        modelId: "test",
+        converse: async ({ tools }) => {
+          offered.push(...tools.map((t) => t.name));
+          return {
+            message: { role: "assistant", content: [{ text: "ok" }] },
+            stopReason: "end_turn",
+          };
+        },
+      },
+      system: "You are Kado.",
+      messages: [{ role: "user", content: [{ text: "alice: hi" }] }],
+      tools: everything.map((n) => tool(n, async () => ({}))),
+      context: { ...context, surface: "mcp" } as AssistantContext,
+    });
+    expect(offered.sort()).toEqual(
+      [
+        ...MCP_ALLOWED_TOOLS,
+        "propose_issue",
+        "propose_card_changes",
+        "needs_machine",
+      ].sort(),
+    );
+    expect([...MCP_ALLOWED_TOOLS].sort()).toEqual([
+      "answer_question",
+      "board_fields",
+      "board_items",
+      "board_overview",
+      "cancel_work",
+      "ci_logs",
+      "deploy_status",
+      "item_activity",
+      "list_boards",
+      "list_repositories",
+      "list_roles",
+      "merge_readiness",
+      "read_file",
+      "repository_facts",
+      "search_issues",
+      "send_feedback",
+      "start_work",
+      "work_status",
+    ]);
   });
 });

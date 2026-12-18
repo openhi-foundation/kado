@@ -42,11 +42,27 @@ describe("plans for approval", () => {
   });
 
   it("reads approvals, and everything else as feedback", () => {
-    for (const yes of ["approved", "Approved.", "  LGTM!", "go ahead"]) {
+    for (const yes of [
+      "approved",
+      "Approved.",
+      "  LGTM!",
+      "go ahead",
+      "ship it!",
+      "yes, approved",
+    ]) {
       expect(approvesPlan(yes)).toBe(true);
     }
-    expect(approvesPlan("approved, but use a queue")).toBe(false);
-    expect(approvesPlan("also cover the retry path")).toBe(false);
+    for (const notYes of [
+      "Approved?",
+      "LGTM?",
+      "go ahead?",
+      "ship it?",
+      "approved, but use a queue",
+      "also cover the retry path",
+      "not approved",
+    ]) {
+      expect(approvesPlan(notYes)).toBe(false);
+    }
     expect(APPROVED_PROMPT).toContain("approved");
     expect(planFeedbackPrompt("use a queue")).toContain("use a queue");
   });
@@ -85,7 +101,7 @@ describe("design options", () => {
     if (approved.approved) expect(approved.told).toContain("Build Option A");
   });
 
-  it("takes a pick only when the reply leads with it", () => {
+  it("takes a pick only for complete affirmative replies", () => {
     for (const reply of [
       "not option A, too busy",
       "option A or B?",
@@ -96,11 +112,25 @@ describe("design options", () => {
       "Option A is too busy",
       "option A looks off",
       "Option B? not sure",
+      "Option B?",
+      "Option B is unacceptable",
+      "Option B fails accessibility",
+      "Option A,",
+      "Option A, please revise",
+      "option A, it's cleaner",
       "option a/b",
     ]) {
       expect(pickedOption(reply)).toBeUndefined();
     }
-    expect(pickedOption("option A, it's cleaner")).toBe("A");
+    for (const [reply, expected] of [
+      ["Option A.", "A"],
+      ["Option A, please", "A"],
+      ["pick B!", "B"],
+      ["Option C please", "C"],
+      ["go with option 2", "B"],
+    ] as const) {
+      expect(pickedOption(reply)).toBe(expected);
+    }
   });
 
   it("treats other replies as changes, and only a plan's own approval counts elsewhere", () => {
@@ -134,5 +164,29 @@ describe("mayGenerateImages", () => {
     expect(mayGenerateImages({ labels: ["art"] }, { labels: ["bug"] })).toBe(
       false,
     );
+    expect(
+      mayGenerateImages(undefined, {
+        role: "illustrator",
+        roleDefinition: { canGenerateImages: true },
+      }),
+    ).toBe(true);
+    expect(
+      mayGenerateImages(undefined, {
+        role: "designer",
+        roleDefinition: { canGenerateImages: false },
+      }),
+    ).toBe(false);
+    expect(
+      mayGenerateImages(undefined, {
+        role: "designer",
+        roleDefinition: {},
+      }),
+    ).toBe(true);
+    expect(
+      mayGenerateImages(
+        { roles: ["designer"] },
+        { role: "designer", roleDefinition: { canGenerateImages: false } },
+      ),
+    ).toBe(true);
   });
 });

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { AccountToken } from "./boards";
 
 /**
@@ -6,17 +7,18 @@ import type { AccountToken } from "./boards";
  * which is how Kado moves a card on one organization's board for an issue
  * in another. Optional: without it Kado moves same-organization cards only.
  */
-export interface AccountSecret {
-  readonly login: string;
-  readonly clientId: string;
-  readonly clientSecret: string;
-  readonly accessToken: string;
-  readonly accessTokenExpiresAt: string;
-  readonly refreshToken: string;
-  readonly refreshTokenExpiresAt: string;
+export const AccountSecret = z.object({
+  login: z.string(),
+  clientId: z.string(),
+  clientSecret: z.string(),
+  accessToken: z.string(),
+  accessTokenExpiresAt: z.string(),
+  refreshToken: z.string(),
+  refreshTokenExpiresAt: z.string(),
   /** Set when GitHub refused the refresh token; sign in again to clear. */
-  readonly disconnected?: string;
-}
+  disconnected: z.string().optional(),
+});
+export type AccountSecret = z.infer<typeof AccountSecret>;
 
 /** Where the secret lives: Secrets Manager in the cloud, a file locally. */
 export interface AccountSecretStore {
@@ -221,7 +223,11 @@ export const signInWithDevice = async (args: {
 }): Promise<AccountSecret> => {
   const now = args.now ?? Date.now;
   const sleep =
-    args.sleep ?? ((ms: number) => new Promise((wake) => setTimeout(wake, ms)));
+    args.sleep ??
+    ((ms: number) =>
+      new Promise((wake) => {
+        setTimeout(wake, ms);
+      }));
   const response = await fetch(`${args.webUrl}/login/device/code`, {
     method: "POST",
     headers: {

@@ -3,6 +3,7 @@
     ".gitattributes",
     ".github/workflows/ci.yml",
     ".github/workflows/egress-image.yml",
+    ".github/workflows/infra-gcp.yml",
     ".github/workflows/release.yml",
     ".gitignore",
     ".npmignore",

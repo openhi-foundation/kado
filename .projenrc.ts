@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { JsonFile, TomlFile } from "projen";
 import { AwsCdkTypeScriptApp } from "projen/lib/awscdk";
 import { JobPermission } from "projen/lib/github/workflows-model";
@@ -24,14 +23,24 @@ import {
   TypeScriptProject,
   type TypeScriptProjectOptions,
 } from "projen/lib/typescript";
+import { hasWorkspace, loadHosted } from "./projenrc/hosted-loader";
 
 /**
  * Bun runs installs, scripts, and tests, set up as in our other projects.
  * The pinned version is declared through `packageManager`, not installed as a
  * devDependency, so there is only ever one bun on PATH.
  */
-const BUN_VERSION = "1.4.0";
+const BUN_VERSION = "1.4.5";
+/**
+ * `bun lint` ships only in Bun's canary builds so far (1.4.5, the latest
+ * release, has `bun fmt` but not `bun lint`); the lint job alone runs it.
+ */
+const BUN_LINT_VERSION = "canary";
 const NODE_VERSION = "24.0.0";
+const DYNAMODB_LOCAL_URL =
+  "https://d1ni2b6xgvw0s0.cloudfront.net/dynamodb_local_latest.tar.gz";
+const DYNAMODB_LOCAL_SHA256 =
+  "55b425a9a42cfc728436eaf0e4ae64d688b64d177c99c4f4c4d7e3dbb3ac6c09";
 const TYPESCRIPT_VERSION = "~5.9.3";
 const CDK_VERSION = "2.273.0";
 const AWS_SDK = "^3.1152.0";
@@ -43,9 +52,13 @@ const TEST_TIMEOUT_MS = 5_000;
 const WORKSPACES = [
   "packages/protocol",
   "packages/agents",
+  "packages/product",
   "packages/coordinator",
+  "packages/aws",
   "packages/worker",
   "packages/cli",
+  "packages/product-coordinator",
+  "tests/fixture-product",
   "tests/scenarios",
   "infra/cdk",
   "web",
@@ -104,8 +117,40 @@ root.addTask("build:all", {
     ),
   ],
 });
-root.package.addField("workspaces", WORKSPACES);
+// The public copy leaves out web/ (public-paths); omit it from workspaces there so `bun install` can regenerate bun.lock cleanly.
+const PRESENT_WORKSPACES = hasWorkspace("web")
+  ? WORKSPACES
+  : WORKSPACES.filter((dir) => dir !== "web");
+root.package.addField("workspaces", PRESENT_WORKSPACES);
 root.package.addField("packageManager", `bun@${BUN_VERSION}`);
+
+/**
+ * Lint is `bun lint` over the root .oxlintrc.json, which extends the shared
+ * presets synced into lint/shared/. Formatting is `bun fmt`, Prettier's
+ * output, over the TypeScript ESLint and Prettier covered before. Both pass
+ * --no-script so a package.json script of the same name never runs instead.
+ */
+const FORMATTED = WORKSPACES.filter((dir) => dir !== "web")
+  .flatMap((dir) => [`${dir}/src/**/*.ts`, `${dir}/specs/**/*.ts`])
+  .map((glob) => `'${glob}'`)
+  .join(" ");
+root.addDevDeps(
+  "@oxlint/plugins@1.96.0",
+  "@nkzw/eslint-plugin@^3.0.0",
+  "@interfere/landmines@^0.4.0",
+);
+root.addTask("lint", {
+  description: "Lint every package with bun lint (run after compiling)",
+  exec: "bun lint --no-script --disable-nested-config",
+});
+root.addTask("fmt", {
+  description: "Format the TypeScript sources with bun fmt",
+  exec: `bun fmt --no-script ${FORMATTED}`,
+});
+root.addTask("fmt:check", {
+  description: "Fail if a TypeScript source needs formatting",
+  exec: `bun fmt --check --no-script ${FORMATTED}`,
+});
 
 new TomlFile(root, "bunfig.toml", {
   obj: {
@@ -132,7 +177,6 @@ const disableChildInstall = (project: NodeProject) => {
 const useBunTest = (project: TypeScriptProject, timeoutMs: number) => {
   const run = `bun test --pass-with-no-tests --timeout ${timeoutMs} ./specs`;
   project.testTask.reset(run);
-  if (project.eslint) project.testTask.spawn(project.eslint.eslintTask);
   project.addTask("test:watch", {
     exec: `bun test --watch --pass-with-no-tests --timeout ${timeoutMs} ./specs`,
   });
@@ -150,27 +194,6 @@ const useBunTest = (project: TypeScriptProject, timeoutMs: number) => {
     },
   });
   project.compileTask.exec("tsc -p tsconfig.spec.json");
-
-  if (project.eslint) {
-    project.eslint.addLintPattern("specs");
-    const eslintrc = project.tryFindObjectFile(".eslintrc.json");
-    // Name both tsconfigs instead of the project service, which only finds
-    // tsconfig.json and so never sees the specs.
-    eslintrc?.addOverride("parserOptions.projectService", false);
-    eslintrc?.addOverride("parserOptions.project", [
-      "./tsconfig.json",
-      "./tsconfig.spec.json",
-    ]);
-    eslintrc?.addOverride("settings.import/resolver.typescript.bun", true);
-    eslintrc?.addOverride("rules.import/no-extraneous-dependencies", [
-      "error",
-      {
-        devDependencies: ["**/specs/**", "**/build-tools/**"],
-        optionalDependencies: false,
-        peerDependencies: true,
-      },
-    ]);
-  }
 };
 
 const COMMON = {
@@ -182,7 +205,8 @@ const COMMON = {
   sampleCode: false,
   release: false,
   licensed: false,
-  prettier: true,
+  // Lint and formatting run once from the root: bun lint and bun fmt.
+  eslint: false,
   jest: false,
   disableTsconfigDev: true,
   tsconfig: {
@@ -220,19 +244,16 @@ addPackage("@kado/protocol", "packages/protocol", {
 
 addPackage("@kado/agents", "packages/agents", {
   description: "Agent adapter contract and first-party adapters",
-  deps: ["@kado/protocol@workspace:*"],
+  deps: ["@kado/protocol@workspace:*", "zod@^4.6.0"],
 });
 
-addPackage("@kado/coordinator", "packages/coordinator", {
+const coordinator = addPackage("@kado/coordinator", "packages/coordinator", {
   description: "Assignment, ownership, recovery, and delivery logic",
   deps: [
     "@kado/protocol@workspace:*",
     `@aws-sdk/client-bedrock-runtime@${AWS_SDK}`,
     `@aws-sdk/client-cost-explorer@${AWS_SDK}`,
     `@aws-sdk/client-dynamodb@${AWS_SDK}`,
-    `@aws-sdk/client-ecs@${AWS_SDK}`,
-    `@aws-sdk/client-efs@${AWS_SDK}`,
-    `@aws-sdk/client-iam@${AWS_SDK}`,
     `@aws-sdk/client-network-firewall@${AWS_SDK}`,
     `@aws-sdk/client-pricing@${AWS_SDK}`,
     `@aws-sdk/client-route53resolver@${AWS_SDK}`,
@@ -244,6 +265,7 @@ addPackage("@kado/coordinator", "packages/coordinator", {
     "@aws-sdk/util-dynamodb@^3.996.0",
     "@graphlabshq/gfl@^0.1.0",
     "@modelcontextprotocol/sdk@^1.32.2",
+    "@openhi/ours@^0.1.1",
     "@openhi/types@^0.1.6",
     "yaml@^2.9.1",
     "zod@^4.6.0",
@@ -251,10 +273,55 @@ addPackage("@kado/coordinator", "packages/coordinator", {
   devDeps: ["@types/aws-lambda@^8.10.0"],
   testTimeoutMs: 30_000,
 });
+// Narrow public entry points for composition roots. Importing the package
+// root loads every adapter; a Lambda that needs only pools, egress or the
+// runtime imports just that surface.
+coordinator.package.addField("exports", {
+  ".": { types: "./lib/index.d.ts", default: "./lib/index.js" },
+  "./egress": {
+    types: "./lib/egress/index.d.ts",
+    default: "./lib/egress/index.js",
+  },
+  "./pools": {
+    types: "./lib/pools/index.d.ts",
+    default: "./lib/pools/index.js",
+  },
+  "./runtime": {
+    types: "./lib/lambda/runtime.d.ts",
+    default: "./lib/lambda/runtime.js",
+  },
+  "./package.json": "./package.json",
+});
+
+// AWS implementations of the coordinator's cloud-agnostic interfaces. Each
+// adapter registers itself from its own module; see packages/aws/src/index.ts.
+const aws = addPackage("@kado/aws", "packages/aws", {
+  description:
+    "AWS adapters for Kado's storage, secrets, compute, artifacts, billing and egress interfaces",
+  deps: [
+    "@kado/coordinator@workspace:*",
+    "@kado/protocol@workspace:*",
+    `@aws-sdk/client-dynamodb@${AWS_SDK}`,
+    `@aws-sdk/client-ecs@${AWS_SDK}`,
+    `@aws-sdk/client-efs@${AWS_SDK}`,
+    `@aws-sdk/client-iam@${AWS_SDK}`,
+    `@aws-sdk/client-secrets-manager@${AWS_SDK}`,
+    "@aws-sdk/util-dynamodb@^3.996.0",
+    "zod@^4.6.0",
+  ],
+  devDeps: ["@types/aws-lambda@^8.10.0"],
+});
+// Resolve @kado/coordinator's public subpath exports in the adapter.
+aws.tsconfig?.file.addOverride("compilerOptions.module", "Node16");
+aws.tsconfig?.file.addOverride("compilerOptions.moduleResolution", "node16");
 
 addPackage("@kado/worker", "packages/worker", {
   description: "Local journal, execution, workspaces, and resource controls",
-  deps: ["@kado/protocol@workspace:*", "@kado/agents@workspace:*"],
+  deps: [
+    "@kado/protocol@workspace:*",
+    "@kado/agents@workspace:*",
+    "zod@^4.6.0",
+  ],
 });
 
 const cli = addPackage("@kado/cli", "packages/cli", {
@@ -269,9 +336,39 @@ const cli = addPackage("@kado/cli", "packages/cli", {
     `@aws-sdk/client-cloudformation@${AWS_SDK}`,
     `@aws-sdk/client-dynamodb@${AWS_SDK}`,
     `@aws-sdk/client-secrets-manager@${AWS_SDK}`,
+    "zod@^4.6.0",
   ],
 });
 cli.package.addBin({ kado: "lib/main.js" });
+
+addPackage("@kado/product", "packages/product", {
+  description:
+    "What a product composes from Kado, with no coordinator in it: its roles, controls, connectors, memory providers and engines",
+  deps: ["@kado/protocol@workspace:*", "@kado/agents@workspace:*"],
+});
+
+// The coordinator's half of a product; the worker never imports it.
+addPackage("@kado/product-coordinator", "packages/product-coordinator", {
+  description:
+    "Hands a product's roles, memory providers, board adapters, model providers, memory policy and egress controls to the coordinator",
+  deps: [
+    "@kado/product@workspace:*",
+    "@kado/protocol@workspace:*",
+    "@kado/coordinator@workspace:*",
+  ],
+});
+
+// A minimal product built only on @kado/product's public surface; CI builds
+// it, so a change that breaks products fails here first.
+addPackage("@kado/fixture-product", "tests/fixture-product", {
+  description: "A minimal product built on Kado's packages, built in CI",
+  deps: [
+    "@kado/product@workspace:*",
+    "@kado/product-coordinator@workspace:*",
+    "@kado/protocol@workspace:*",
+    "@kado/coordinator@workspace:*",
+  ],
+});
 
 addPackage("@kado/scenarios", "tests/scenarios", {
   description: "Cross-component acceptance and recovery scenarios",
@@ -280,6 +377,7 @@ addPackage("@kado/scenarios", "tests/scenarios", {
     "@kado/agents@workspace:*",
     "@kado/coordinator@workspace:*",
     "@kado/worker@workspace:*",
+    "zod@^4.6.0",
   ],
   testTimeoutMs: 30_000,
 });
@@ -291,7 +389,12 @@ const infra = new AwsCdkTypeScriptApp({
   cdkVersion: CDK_VERSION,
   cdkCliVersion: "2.1145.0",
   appEntrypoint: "main.ts",
-  deps: ["@kado/coordinator@workspace:*", "@kado/protocol@workspace:*"],
+  deps: [
+    "@kado/aws@workspace:*",
+    "@kado/coordinator@workspace:*",
+    "@kado/protocol@workspace:*",
+    "zod@^4.6.0",
+  ],
   devDeps: ["esbuild@^0.28.2"],
   context: {
     "kado:installationName": "kado",
@@ -311,12 +414,49 @@ packages.push(infra);
 
 /**
  * CI: every pull request and every push to main builds and tests everything,
- * including the scenario suites (DynamoDB Local runs on the runner's Docker),
- * and fails if generated project files are out of date.
+ * including the scenario suites (DynamoDB Local runs via the cached CloudFront
+ * JAR and Java), and fails if generated project files are out of date.
  */
+const bunCacheStep = {
+  name: "Cache bun packages",
+  uses: "actions/cache@v6",
+  with: {
+    path: "~/.bun/install/cache",
+    key: "bun-cache-${{ runner.os }}-${{ hashFiles('bun.lock') }}",
+    "restore-keys": "bun-cache-${{ runner.os }}-",
+  },
+};
 const ci = root.github!.addWorkflow("ci");
 ci.on({ pullRequest: {}, push: { branches: ["main"] }, workflowDispatch: {} });
+ci.file?.addOverride("concurrency", {
+  group: "${{ github.workflow }}-${{ github.ref }}",
+  "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+});
 ci.addJobs({
+  windows: {
+    name: "Windows CLI and worker setup",
+    runsOn: ["windows-2025"],
+    permissions: { contents: JobPermission.READ },
+    steps: [
+      { name: "Check out", uses: "actions/checkout@v7" },
+      {
+        name: "Set up bun",
+        uses: "oven-sh/setup-bun@v2",
+        with: { "bun-version": BUN_VERSION },
+      },
+      { name: "Install", run: "bun install --frozen-lockfile" },
+      {
+        name: "Build two Windows releases for the upgrade test",
+        shell: "bash",
+        run: "scripts/release-cli.sh 0.0.1 windows-x64 && scripts/release-cli.sh 0.0.2 windows-x64",
+      },
+      {
+        name: "Test credentials, workers and updates",
+        run: "bun test --timeout 30000 packages/cli/specs/private-file.spec.ts packages/cli/specs/windows-worker.spec.ts packages/cli/specs/windows-update.spec.ts",
+      },
+      { name: "Install and upgrade", run: "./scripts/smoke-cli.ps1 0.0.2 0.0.1" },
+    ],
+  },
   build: {
     name: "Build and test",
     runsOn: ["ubuntu-latest"],
@@ -333,12 +473,64 @@ ci.addJobs({
         uses: "actions/setup-node@v7",
         with: { "node-version": "24" },
       },
+      bunCacheStep,
       { name: "Install", run: "bun install --frozen-lockfile" },
       {
         name: "Generated files are current",
         run: "bun run .projenrc.ts && git diff --exit-code",
       },
+      {
+        name: "Cache DynamoDB Local",
+        uses: "actions/cache@v6",
+        with: {
+          path: "~/.cache/kado-dynamodb-local",
+          key: `dynamodb-local-${DYNAMODB_LOCAL_SHA256}`,
+        },
+      },
+      {
+        name: "Set up DynamoDB Local",
+        run: [
+          'dir="$HOME/.cache/kado-dynamodb-local"',
+          'if [ ! -f "$dir/DynamoDBLocal.jar" ]; then',
+          '  mkdir -p "$dir"',
+          `  curl -fsSLo "$RUNNER_TEMP/dynamodb-local.tar.gz" "${DYNAMODB_LOCAL_URL}"`,
+          `  echo "${DYNAMODB_LOCAL_SHA256}  $RUNNER_TEMP/dynamodb-local.tar.gz" | sha256sum -c -`,
+          '  tar -xzf "$RUNNER_TEMP/dynamodb-local.tar.gz" -C "$dir"',
+          '  rm -f "$RUNNER_TEMP/dynamodb-local.tar.gz"',
+          "fi",
+          'echo "KADO_DYNAMODB_LOCAL_JAR=$dir/DynamoDBLocal.jar" >> "$GITHUB_ENV"',
+          'if [ -n "${JAVA_HOME_17_X64:-}" ] && [ -x "$JAVA_HOME_17_X64/bin/java" ]; then',
+          '  echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"',
+          "fi",
+        ].join("\n"),
+      },
       { name: "Build and test everything", run: "bun run build:all" },
+      // After the tests, so a formatting slip never hides their results.
+      { name: "Formatting", run: "bun run fmt:check" },
+    ],
+  },
+  // Lint is type-aware, so the packages compile first: their lib/ types are
+  // what the other packages import.
+  lint: {
+    name: "Lint",
+    runsOn: ["ubuntu-latest"],
+    permissions: { contents: JobPermission.READ },
+    steps: [
+      { name: "Check out", uses: "actions/checkout@v7" },
+      {
+        name: "Set up bun",
+        uses: "oven-sh/setup-bun@v2",
+        with: { "bun-version": BUN_LINT_VERSION },
+      },
+      bunCacheStep,
+      { name: "Install", run: "bun install --frozen-lockfile" },
+      {
+        name: "Compile",
+        run: WORKSPACES.filter((dir) => dir !== "web")
+          .map((dir) => `(cd ${dir} && bun run compile)`)
+          .join(" && \\\n"),
+      },
+      { name: "Lint", run: "bun run lint" },
     ],
   },
   // The agent can't get the worker's cloud credentials: checked inside the
@@ -367,7 +559,8 @@ ci.addJobs({
           "  set -e",
           "  npm ls -g --depth=0 | tee /tmp/ls",
           '  grep -q "@openai/codex@" /tmp/ls',
-          '  grep -q "opencode-ai@" /tmp/ls',
+          '  ! grep -q "opencode-ai@" /tmp/ls || exit 1',
+          "  command -v opencode && opencode --version",
           '  grep -q "@playwright/mcp@" /tmp/ls',
           '  ! grep -q "claude-code" /tmp/ls || exit 1',
           "  ! command -v claude'",
@@ -425,7 +618,7 @@ egressImage.addJobs({
     runsOn: ["ubuntu-latest"],
     permissions: { contents: JobPermission.READ },
     // Pinned by commit and digest, since this job runs a third-party image
-    // over the image it built: actions/checkout v7 and aquasec/trivy 0.57.0.
+    // over the image it built: actions/checkout v7 and ghcr.io/aquasecurity/trivy 0.57.0.
     // Trivy reads a saved tarball, so it never gets the Docker socket.
     steps: [
       {
@@ -441,9 +634,52 @@ egressImage.addJobs({
         run: [
           'docker save kado-egress:scan -o "$RUNNER_TEMP/kado-egress.tar"',
           'docker run --rm -v "$RUNNER_TEMP:/scan:ro" \\',
-          "  aquasec/trivy@sha256:cad5cc4c273b98de4e84d19b481399fae19cd2ba09914239e9d0597fa227a8e4 image --input /scan/kado-egress.tar \\",
+          "  ghcr.io/aquasecurity/trivy@sha256:cad5cc4c273b98de4e84d19b481399fae19cd2ba09914239e9d0597fa227a8e4 image --input /scan/kado-egress.tar \\",
           "  --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL --no-progress",
         ].join("\n"),
+      },
+    ],
+  },
+});
+/**
+ * The OpenTofu stack for GCP (infra/gcp): formatted, validated and planned on
+ * every pull request that changes it. The plan runs against a dummy token and
+ * a local backend: it makes no API calls, so it needs no credentials and
+ * proves only that the stack's graph resolves with the example variables.
+ */
+const infraGcp = root.github!.addWorkflow("infra-gcp");
+infraGcp.on({
+  pullRequest: { paths: ["infra/gcp/**", ".github/workflows/infra-gcp.yml"] },
+  workflowDispatch: {},
+});
+infraGcp.addJobs({
+  tofu: {
+    name: "OpenTofu validate and plan",
+    runsOn: ["ubuntu-latest"],
+    permissions: { contents: JobPermission.READ },
+    defaults: { run: { workingDirectory: "infra/gcp" } },
+    steps: [
+      { name: "Check out", uses: "actions/checkout@v7" },
+      {
+        name: "Set up OpenTofu",
+        uses: "opentofu/setup-opentofu@v1",
+        with: { tofu_version: "1.10.10" },
+      },
+      { name: "Format", run: "tofu fmt -check -recursive" },
+      {
+        name: "Use a local backend",
+        run: 'printf \'terraform {\\n  backend "local" {}\\n}\\n\' > backend_override.tf',
+      },
+      { name: "Init", run: "tofu init -input=false" },
+      { name: "Validate", run: "tofu validate" },
+      {
+        name: "Plan",
+        env: { GOOGLE_OAUTH_ACCESS_TOKEN: "unused" },
+        run: "tofu plan -input=false -lock=false -var-file=example.tfvars",
+      },
+      {
+        name: "No service account keys",
+        run: '! grep -rn "google_service_account_key" --include="*.tf" .',
       },
     ],
   },
@@ -541,7 +777,7 @@ release.addJobs({
       ...releaseSetup,
       {
         name: "Compile",
-        run: "for p in protocol agents coordinator worker cli; do (cd packages/$p && bun x tsc --build) || exit 1; done",
+        run: "for p in protocol agents product coordinator worker cli; do (cd packages/$p && bun x tsc --build) || exit 1; done",
       },
       { name: "Build", run: 'scripts/release-cli.sh "$VERSION"' },
       { name: "Smoke test on macOS", run: 'scripts/smoke-cli.sh "$VERSION"' },
@@ -566,6 +802,18 @@ release.addJobs({
       releaseCheckout,
       releaseDownload,
       { name: "Smoke test on Linux", run: 'scripts/smoke-cli.sh "$VERSION"' },
+    ],
+  },
+  smokeWindows: {
+    name: "Smoke test the kado CLI on Windows",
+    needs: ["plan", "build"],
+    runsOn: ["windows-2025"],
+    permissions: { contents: JobPermission.READ },
+    env: releaseEnv,
+    steps: [
+      releaseCheckout,
+      releaseDownload,
+      { name: "Smoke test on Windows", run: "./scripts/smoke-cli.ps1 $env:VERSION" },
     ],
   },
   images: {
@@ -621,7 +869,7 @@ release.addJobs({
           '  egress) set -- --build-arg KADO_REFRESH="$(date -u +%G-W%V)" infra/egress ;;',
           "esac",
           'if [ "${{ needs.plan.outputs.dry }}" = false ]; then out="--push"; else out="--output=type=cacheonly"; fi',
-          `docker buildx build --pull --platform linux/arm64 $out \\`,
+          `docker buildx build --pull --platform linux/arm64,linux/amd64 $out \\`,
           `  --label org.opencontainers.image.source=https://github.com/openhi-foundation/kado \\`,
           `  -t ${IMAGE_PREFIX}/kado-\${{ matrix.image }}:"$VERSION" -t ${IMAGE_PREFIX}/kado-\${{ matrix.image }}:latest "$@"`,
         ].join("\n"),
@@ -630,7 +878,7 @@ release.addJobs({
   },
   publish: {
     name: "Create the GitHub Release",
-    needs: ["plan", "build", "smokeLinux", "images"],
+    needs: ["plan", "build", "smokeLinux", "smokeWindows", "images"],
     runsOn: ["ubuntu-latest"],
     permissions: { contents: JobPermission.WRITE },
     env: releaseEnv,
@@ -645,10 +893,13 @@ release.addJobs({
         if: "needs.plan.outputs.dry == 'false'",
         run: [
           'dir="$RUNNER_TEMP/official"',
-          'base="https://dist.openhi.org/kado/$VERSION"',
+          'base="https://dist.openhi.org/kado/releases/$VERSION"',
           'mkdir -p "$dir"',
           'curl -fsSL -o "$dir/SHA256SUMS" "$base/SHA256SUMS"',
           'curl -fsSL -o "$dir/install.sh" "https://dist.openhi.org/kado/install.sh"',
+          'curl -fsSL -o "$dir/install.ps1" "https://dist.openhi.org/kado/install.ps1"',
+          'mkdir -p "$dir/winget"',
+          'for manifest in OpenHI.Kado{,.installer,.locale.en-US}.yaml; do curl -fsSL -o "$dir/winget/$manifest" "$base/winget/$manifest"; done',
           'while read -r _ file; do curl -fsSL -o "$dir/$file" "$base/$file"; done < "$dir/SHA256SUMS"',
           'echo "KADO_RELEASE_DIR=$dir" >> "$GITHUB_ENV"',
         ].join("\n"),
@@ -663,11 +914,7 @@ release.addJobs({
 });
 // Our deploy, release and sync workflows and the website live in projenrc/hosted.ts, which is hosted-only
 // (public-paths): the public copy has no such file and defines none of them.
-const hostedFile = "./projenrc/hosted";
-if (existsSync(`${__dirname}/projenrc/hosted.ts`)) {
-  const { defineHosted } = await import(hostedFile);
-  defineHosted(root, { BUN_VERSION, NODE_VERSION, disableChildInstall });
-}
+loadHosted(root, { BUN_VERSION, NODE_VERSION, disableChildInstall });
 
 // The LICENSE file is the repository's; each package says the same in its package.json.
 for (const project of [root, ...root.subprojects]) {

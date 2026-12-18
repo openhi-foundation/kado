@@ -48,7 +48,7 @@ jobs:
         id: set_up_bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.0
+          bun-version: 1.4.5
       - name: Set up Node
         id: set_up_node
         uses: actions/setup-node@v7
@@ -59,7 +59,7 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Compile
         id: compile
-        run: for p in protocol agents coordinator worker cli; do (cd packages/$p && bun x tsc --build) || exit 1; done
+        run: for p in protocol agents product coordinator worker cli; do (cd packages/$p && bun x tsc --build) || exit 1; done
       - name: Build
         id: build
         run: scripts/release-cli.sh "$VERSION"
@@ -96,6 +96,29 @@ jobs:
       - name: Smoke test on Linux
         id: smoke_test_on_linux
         run: scripts/smoke-cli.sh "$VERSION"
+  smokeWindows:
+    name: Smoke test the kado CLI on Windows
+    needs:
+      - plan
+      - build
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Check out
+        id: check_out
+        uses: actions/checkout@v7
+      - name: Download the build
+        id: download_the_build
+        uses: actions/download-artifact@v5
+        with:
+          name: kado-cli-release
+          path: dist/cli/${{ needs.plan.outputs.version }}
+      - name: Smoke test on Windows
+        id: smoke_test_on_windows
+        run: ./scripts/smoke-cli.ps1 $env:VERSION
   images:
     name: Build the ${{ matrix.image }} image
     needs: plan
@@ -140,7 +163,7 @@ jobs:
             egress) set -- --build-arg KADO_REFRESH="$(date -u +%G-W%V)" infra/egress ;;
           esac
           if [ "${{ needs.plan.outputs.dry }}" = false ]; then out="--push"; else out="--output=type=cacheonly"; fi
-          docker buildx build --pull --platform linux/arm64 $out \
+          docker buildx build --pull --platform linux/arm64,linux/amd64 $out \
             --label org.opencontainers.image.source=https://github.com/openhi-foundation/kado \
             -t ghcr.io/openhi-foundation/kado-${{ matrix.image }}:"$VERSION" -t ghcr.io/openhi-foundation/kado-${{ matrix.image }}:latest "$@"
     strategy:
@@ -154,6 +177,7 @@ jobs:
       - plan
       - build
       - smokeLinux
+      - smokeWindows
       - images
     runs-on: ubuntu-latest
     permissions:
@@ -175,10 +199,13 @@ jobs:
         if: needs.plan.outputs.dry == 'false'
         run: |-
           dir="$RUNNER_TEMP/official"
-          base="https://dist.openhi.org/kado/$VERSION"
+          base="https://dist.openhi.org/kado/releases/$VERSION"
           mkdir -p "$dir"
           curl -fsSL -o "$dir/SHA256SUMS" "$base/SHA256SUMS"
           curl -fsSL -o "$dir/install.sh" "https://dist.openhi.org/kado/install.sh"
+          curl -fsSL -o "$dir/install.ps1" "https://dist.openhi.org/kado/install.ps1"
+          mkdir -p "$dir/winget"
+          for manifest in OpenHI.Kado{,.installer,.locale.en-US}.yaml; do curl -fsSL -o "$dir/winget/$manifest" "$base/winget/$manifest"; done
           while read -r _ file; do curl -fsSL -o "$dir/$file" "$base/$file"; done < "$dir/SHA256SUMS"
           echo "KADO_RELEASE_DIR=$dir" >> "$GITHUB_ENV"
       - name: Release

@@ -1,3 +1,4 @@
+import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,11 +50,12 @@ const setup = async (defaultMonthlyCapUsd?: number, rates?: RateLookup) => {
   const tableName = `kado-budget-${++tableCount}`;
   await createTable(dynamo.endpoint, tableName);
   let now = new Date("2026-11-20T12:00:00.000Z");
+  const client = createDocumentClient({
+    ...LOCAL_AWS_CONFIG,
+    endpoint: dynamo.endpoint,
+  });
   const coordinator = new Coordinator({
-    client: createDocumentClient({
-      ...LOCAL_AWS_CONFIG,
-      endpoint: dynamo.endpoint,
-    }),
+    client,
     tableName,
     artifacts: new FileArtifactStore(
       await mkdtemp(join(tmpdir(), "kado-art-")),
@@ -116,6 +118,7 @@ const setup = async (defaultMonthlyCapUsd?: number, rates?: RateLookup) => {
   };
   return {
     coordinator,
+    client,
     worker,
     queue,
     run,
@@ -142,6 +145,27 @@ const admin = (
     headers: { authorization: "Bearer admin-secret" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
+
+const interceptFirstPut = (
+  client: DynamoDBDocumentClient,
+  onHit: () => Promise<void>,
+): void => {
+  let triggered = false;
+
+  client.middlewareStack.add(
+    (next, context) => async (args) => {
+      if (context.commandName !== "PutItemCommand" || triggered) {
+        return next(args);
+      }
+
+      triggered = true;
+      await onHit();
+
+      return next(args);
+    },
+    { step: "initialize", name: "race-first-put" },
+  );
+};
 
 const SONNET = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 };
 
@@ -442,7 +466,7 @@ describe("the monthly cap", () => {
     const other = await s.queue("globex/site");
     const talk = await s.queue("acme/_conversation", {
       kind: "converse",
-      tier: "standard",
+      tier: "medium",
       model: "opus",
     });
 
@@ -498,6 +522,33 @@ describe("the monthly cap", () => {
     expect(
       (await s.coordinator.claim(s.worker, claimAll)).assignment?.assignmentId,
     ).toBe(assignmentId);
+  });
+
+  it("releases many held tasks iteratively once the month turns", async () => {
+    const s = await setup(5);
+    await s.run("acme/app", 6);
+    const queued = await Promise.all(
+      Array.from({ length: 15 }, () => s.queue("acme/app")),
+    );
+    expect(await s.coordinator.releaseHeld()).toBe(0);
+    s.setNow("2026-12-01T00:01:00.000Z");
+    expect(await s.coordinator.releaseHeld()).toBe(15);
+    expect(
+      (await s.coordinator.claim(s.worker, claimAll)).assignment?.assignmentId,
+    ).toBe(queued[0].assignmentId);
+  });
+
+  it("clamps lock wait polling to the remaining deadline", async () => {
+    const s = await setup();
+    const owner = await s.coordinator.acquireLock("clamp-test", 60_000);
+    expect(owner).toBeDefined();
+    expect(
+      await s.coordinator.acquireLock("clamp-test", 60_000, 40),
+    ).toBeUndefined();
+    await s.coordinator.releaseLock("clamp-test", owner!);
+    expect(
+      await s.coordinator.acquireLock("clamp-test", 60_000, 40),
+    ).toBeDefined();
   });
 
   it("uses the installation's default until an organization has its own", async () => {
@@ -776,5 +827,55 @@ describe("the Lead's share of the monthly cap", () => {
     expect((await s.coordinator.getTask(taskId))?.urgent?.kind).toBe("gave_up");
     await s.coordinator.noteUrgent(taskId, undefined);
     expect((await s.coordinator.getTask(taskId))?.urgent).toBeUndefined();
+  });
+
+  it("releases held work for a seeded Kado org when called with a connected GitHub org", async () => {
+    const s = await setup();
+    await s.coordinator.kadoOrgs.create({ id: "mercury", name: "Mercury" });
+    await s.coordinator.connectKadoOrg(
+      "mercury",
+      { provider: "github", accountId: "acme" },
+      "admin",
+    );
+    await s.coordinator.connectKadoOrg(
+      "mercury",
+      { provider: "github", accountId: "globex" },
+      "admin",
+    );
+    await s.coordinator.setMonthlyCap("mercury", 5);
+    await s.run("acme/app", 6);
+
+    const first = await s.queue("acme/app");
+    const second = await s.queue("globex/site");
+    expect((await s.coordinator.claim(s.worker, claimAll)).assignment).toBe(
+      null,
+    );
+
+    s.setNow("2026-12-01T00:01:00.000Z");
+    expect(await s.coordinator.releaseHeld("acme")).toBe(2);
+    expect([
+      (await s.coordinator.claim(s.worker, claimAll)).assignment?.assignmentId,
+      (await s.coordinator.claim(s.worker, claimAll)).assignment?.assignmentId,
+    ]).toEqual([first.assignmentId, second.assignmentId]);
+  });
+
+  it("retries setMonthlyCap on concurrent settings update without losing fields", async () => {
+    const s = await setup();
+    await s.coordinator.setMonthlyCap("acme", 10);
+    const current = await s.coordinator.getOrgSettings("acme");
+
+    interceptFirstPut(s.client, async () => {
+      await s.coordinator.putOrgSettings("acme", {
+        ...current,
+        start: "06:30",
+      });
+    });
+
+    const spend = await s.coordinator.setMonthlyCap("acme", 42);
+    expect(spend.capUsd).toBe(42);
+    expect(await s.coordinator.getOrgSettings("acme")).toMatchObject({
+      monthlyCapUsd: 42,
+      start: "06:30",
+    });
   });
 });

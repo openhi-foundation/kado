@@ -25,6 +25,16 @@ import {
 } from "../src";
 import { unfinishedChecks } from "../src/github/pulls";
 
+/** An attempt as a run leaves it, with what each check needs filled in. */
+const attemptWith = (fields: Partial<AttemptRecord>): AttemptRecord => ({
+  assignmentId: "asg_1",
+  attemptId: "att_1",
+  workerId: "wrk_1",
+  generation: 1,
+  claimedAt: "2026-01-01T00:00:00.000Z",
+  ...fields,
+});
+
 let dynamo: DynamoDbLocal;
 let tableCount = 0;
 
@@ -260,8 +270,8 @@ const setup = async (
         issueNumber: 3,
         defaultBranch: "main",
         requestedBy: "alice",
-        checks: JSON.stringify(checks),
       },
+      checks,
     },
     title: "Fix it",
     instructions: "GitHub issue acme/app#3: Fix it",
@@ -293,11 +303,10 @@ const setup = async (
     const assignment = (await coordinator.getAssignment(
       fix!.assignmentId!,
     ))! as AssignmentRecord;
-    const attempt = {
-      attemptId: "att_1",
+    const attempt = attemptWith({
       result: { kind: opts.changes ? "changes" : "no_changes", summary },
       ...(opts.changes ? { changesRef: "ref" } : {}),
-    } as unknown as AttemptRecord;
+    });
     return fixes.finish(
       { ...assignment, state: (opts.state ?? "succeeded") as never },
       attempt,
@@ -338,6 +347,11 @@ describe("fixing failed checks", () => {
       headRef: "fix/thing-abc",
       headSha: SHA,
     });
+    // The typed config travels with the source, not in `context`.
+    const parent = (await coordinator.getAssignment(assignmentIds[0]))!;
+    expect(parent.source.checks).toBeDefined();
+    expect(run.source.checks).toEqual(parent.source.checks);
+    expect(run.source.failedChecks?.length).toBeGreaterThan(0);
     expect((await record()).fix).toMatchObject({
       sha: SHA,
       state: "working",

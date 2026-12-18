@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { ChatMessage, ToolSpec } from "./model";
 import type { SkippedFile } from "../attachments";
 
@@ -24,8 +25,14 @@ export interface AssistantContext {
   readonly checkin?: string;
   /** The task this conversation is about, when it has one. */
   readonly taskId?: string;
-  /** Where the conversation is: Slack (the default), a GitHub thread, or a terminal (`kado chat`). */
-  readonly surface?: "slack" | "github" | "cli";
+  /** Where the conversation is: Slack (the default), a GitHub thread, a terminal (`kado chat`), or an MCP client. */
+  readonly surface?: "slack" | "github" | "cli" | "mcp";
+  /**
+   * A connector's own words for where the conversation is, such as "Microsoft
+   * Teams", for a surface that isn't one of the above. It stands in for the
+   * terminal wording in the prompt.
+   */
+  readonly surfaceName?: string;
   /** On GitHub, the issue or PR being talked on, as owner/repo#number. */
   readonly where?: string;
   /**
@@ -74,11 +81,14 @@ export const conversationOf = (c: {
   threadTs: string;
 }) => `slack:${c.team}:${c.channel}:${c.threadTs}`;
 
+/** A tool's result that Bedrock takes as it is: an object, not a list. */
+const ToolOutput = z.record(z.string(), z.unknown());
+
 /** Bedrock takes only an object as a tool's result: wrap lists and values. */
-export const asObject = (out: unknown): Record<string, unknown> =>
-  out !== null && typeof out === "object" && !Array.isArray(out)
-    ? (out as Record<string, unknown>)
-    : { result: out ?? null };
+export const asObject = (out: unknown): Record<string, unknown> => {
+  const object = ToolOutput.safeParse(out);
+  return object.success ? object.data : { result: out ?? null };
+};
 
 /**
  * Keep the newest messages within the limits, starting at a message from a

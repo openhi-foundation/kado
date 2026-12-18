@@ -6,6 +6,13 @@ Changes land under "Unreleased" as they are synced; a release renames that headi
 
 ## [Unreleased]
 
+- - Added native Windows CLI support (install, update, foreground worker) and host platform adapters (macOS, Linux, Windows PowerShell, WSL)
+- - Overhauled guided worker onboarding UX, setup checks, and built-in CLI guides
+- - Added organization skill library support with per-harness materialization and guardrails
+- - Extracted cloud-portable coordinator substrate, adapter interfaces, and pure-Zod protocol contracts
+- - Hardened session fencing, replay/concurrency safety, concurrent chat turn persistence, and transient connection-reset retries
+- - Refreshed work factory documentation and onboarding guides
+
 ## [0.2.1] - 2026-12-08
 
 Initial public open-source release of Kado under the MIT license (with signed CLI binaries at `dist.openhi.org/kado/` and public GHCR container images).

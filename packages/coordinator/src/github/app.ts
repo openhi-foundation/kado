@@ -1,4 +1,6 @@
 import { createSign } from "node:crypto";
+import { z } from "zod";
+import { CoordinatorError } from "../errors";
 import { hitRule } from "../guard/log";
 import {
   githubResend,
@@ -8,34 +10,80 @@ import {
   scanGitHub,
 } from "../guard/outbound";
 
-export interface GitHubAppSettings {
-  readonly appId: string;
+/** The GitHub App's settings, as `kado connect github` stores them. */
+export const GitHubAppSettings = z.object({
+  appId: z.string(),
   /** PEM private key from the App's settings page. */
-  readonly privateKey: string;
-  readonly webhookSecret: string;
+  privateKey: z.string(),
+  webhookSecret: z.string(),
   /** The token-less user account people assign issues to. */
-  readonly accountLogin: string;
+  accountLogin: z.string(),
   /** The App's slug; its bot user is `<slug>[bot]`. */
-  readonly appSlug: string;
+  appSlug: z.string(),
   /** Defaults to https://api.github.com; set for GitHub Enterprise Server. */
-  readonly apiUrl?: string;
+  apiUrl: z.string().optional(),
   /**
    * Accounts whose installations Kado serves. Events from any other
    * installation of the App are ignored. Empty or missing serves none.
    */
-  readonly allowedOwners?: ReadonlyArray<string>;
+  allowedOwners: z.array(z.string()).readonly().optional(),
   /**
    * Repositories ("owner/name") left alone even though their owner is
    * served, such as a sandbox another installation of Kado works on.
    */
-  readonly skippedRepositories?: ReadonlyArray<string>;
+  skippedRepositories: z.array(z.string()).readonly().optional(),
   /**
    * The App's OAuth client, for people signing in to link their Slack
    * account to their GitHub login, and for onboarding installs.
    */
-  readonly clientId?: string;
-  readonly clientSecret?: string;
-}
+  clientId: z.string().optional(),
+  clientSecret: z.string().optional(),
+});
+export type GitHubAppSettings = z.infer<typeof GitHubAppSettings>;
+
+/** GitHub's error body: the part Kado reports. */
+const GitHubErrorBody = z.object({ message: z.string().optional() });
+
+const GraphQLErrorItem = z.object({
+  message: z.string(),
+  type: z.string().optional(),
+});
+
+const isNotFoundGraphQLError = (
+  error: z.infer<typeof GraphQLErrorItem>,
+): boolean =>
+  error.type === "NOT_FOUND" ||
+  (!error.type &&
+    /^Could not resolve to a node with the global id of /i.test(error.message));
+
+/** Only the envelope is shared. Each operation owns the fields under data. */
+const GraphQLEnvelope = z.object({
+  data: z.looseObject({}).nullish(),
+  errors: z.array(GraphQLErrorItem).default([]),
+});
+
+const Installation = z.object({ id: z.int().positive() });
+
+const Installations = z.array(Installation);
+
+const Account = z.object({ type: z.enum(["Organization", "User"]) });
+
+type AccountType = z.infer<typeof Account>["type"];
+
+/** GitHub may also report the granted permissions and repositories. */
+const InstallationAccessToken = z.looseObject({
+  token: z.string().regex(/^[!-~]+$/),
+  expires_at: z.iso.datetime({ offset: true }),
+});
+
+/**
+ * What a held post's answer says about where it went: the issue or PR it
+ * made, and its own URL to edit. A list or an empty body says neither.
+ */
+const HeldPostAnswer = z.object({
+  number: z.number().optional(),
+  url: z.string().optional(),
+});
 
 export class GitHubError extends Error {
   public constructor(
@@ -45,6 +93,14 @@ export class GitHubError extends Error {
     super(message);
   }
 }
+
+/** Whether an error represents an authorization, permission, or coordinator rejection. */
+export const isPermissionError = (error: unknown): boolean =>
+  error instanceof CoordinatorError ||
+  (error instanceof GitHubError &&
+    (error.status === 401 || error.status === 403)) ||
+  (error instanceof Error &&
+    /\b(permission|forbidden|unauthorized)\b/i.test(error.message));
 
 const base64url = (value: string | Buffer) =>
   Buffer.from(value).toString("base64url");
@@ -60,7 +116,7 @@ export class GitHubApp {
     { token: string; expires: number }
   >();
   private readonly installations = new Map<string, number>();
-  private readonly accountTypes = new Map<string, "Organization" | "User">();
+  private readonly accountTypes = new Map<string, AccountType>();
   /** Owners linked through onboarding, served beside the settings' list. */
   private readonly linked = new Set<string>();
 
@@ -154,19 +210,19 @@ export class GitHubApp {
   ): Promise<string> {
     const cacheKey = `${installationId}:${repository ?? "*"}`;
     const cached = this.tokens.get(cacheKey);
+
     if (cached && cached.expires - 5 * 60_000 > this.now()) return cached.token;
 
-    const body = repository ? { repositories: [repository] } : {};
-    const result = await this.call<{ token: string; expires_at: string }>(
-      `Bearer ${this.appJwt()}`,
-      "POST",
-      `/app/installations/${installationId}/access_tokens`,
-      body,
+    const result = await this.mintInstallationToken(
+      installationId,
+      repository ? [repository] : undefined,
     );
+
     this.tokens.set(cacheKey, {
       token: result.token,
-      expires: new Date(result.expires_at).getTime(),
+      expires: result.expires,
     });
+
     return result.token;
   }
 
@@ -180,21 +236,61 @@ export class GitHubApp {
     repository: string | ReadonlyArray<string> | null,
     permissions: Record<string, "read" | "write">,
   ): Promise<{ token: string; expiresAt: string }> {
-    const result = await this.call<{ token: string; expires_at: string }>(
-      `Bearer ${this.appJwt()}`,
+    const repositories =
+      typeof repository === "string" ? [repository] : (repository ?? undefined);
+
+    const result = await this.mintInstallationToken(
+      installationId,
+      repositories,
+      permissions,
+    );
+
+    return { token: result.token, expiresAt: result.expires_at };
+  }
+
+  private async mintInstallationToken(
+    installationId: number,
+    repositories?: ReadonlyArray<string>,
+    permissions?: Parameters<GitHubApp["scopedToken"]>[2],
+  ) {
+    const response = await this.appRequest<unknown>(
       "POST",
       `/app/installations/${installationId}/access_tokens`,
-      {
-        ...(repository === null
-          ? {}
-          : {
-              repositories:
-                typeof repository === "string" ? [repository] : repository,
-            }),
-        permissions,
-      },
-    );
-    return { token: result.token, expiresAt: result.expires_at };
+      { repositories, permissions },
+    ).catch((error: unknown) => {
+      // A credential response's body must not escape in a transport error.
+      if (error instanceof GitHubError) {
+        throw new GitHubError(
+          error.status,
+          `GitHub installation token request failed (${error.status})`,
+        );
+      }
+
+      if (error instanceof SyntaxError) {
+        throw new GitHubError(
+          502,
+          "Invalid JSON in GitHub installation token response",
+        );
+      }
+
+      throw error;
+    });
+
+    const result = InstallationAccessToken.safeParse(response);
+
+    const expires = result.success
+      ? Date.parse(result.data.expires_at)
+      : Number.NaN;
+
+    if (!result.success || !Number.isFinite(expires) || expires <= this.now()) {
+      throw new GitHubError(502, "Invalid GitHub installation token response");
+    }
+
+    return {
+      token: result.data.token,
+      expires_at: result.data.expires_at,
+      expires,
+    };
   }
 
   /** Where repositories are cloned from: github.com, or the Enterprise host. */
@@ -228,7 +324,8 @@ export class GitHubApp {
       path,
       scan.body,
     );
-    const answer = response as unknown as Record<string, unknown> | undefined;
+    const read = HeldPostAnswer.safeParse(response);
+    const answer = read.success ? read.data : undefined;
     const resend = githubResend(method, path, answer, this.apiUrl);
     const where = githubWhereOf(installationId, path, answer);
     await outboundGate()?.held({
@@ -300,15 +397,17 @@ export class GitHubApp {
 
   /**
    * A GraphQL query as the installation, for what REST doesn't cover, such
-   * as project boards. Errors GitHub reports with a 200 are thrown.
+   * as project boards. Errors GitHub reports with a 200 are thrown unless
+   * `allowNotFound` is set and every error is a node-not-found partial error.
    */
   public async graphql<T = Record<string, unknown>>(
     installationId: number,
     query: string,
     variables: Record<string, unknown> = {},
+    options?: { readonly allowNotFound?: boolean },
   ): Promise<T> {
     const token = await this.installationToken(installationId);
-    return this.graphqlAs<T>(token, query, variables);
+    return this.graphqlAs<T>(token, query, variables, options);
   }
 
   /**
@@ -319,24 +418,42 @@ export class GitHubApp {
     token: string,
     query: string,
     variables: Record<string, unknown> = {},
+    options?: { readonly allowNotFound?: boolean },
   ): Promise<T> {
-    const result = await this.call<{
-      data?: T;
-      errors?: Array<{ message: string }>;
-    }>(
+    const result = await this.call<{ data?: T }>(
       `token ${token}`,
       "POST",
       "/graphql",
       { query, variables },
       this.graphqlUrl,
     );
-    if (result.errors?.length) {
+    const envelope = GraphQLEnvelope.safeParse(result);
+
+    if (!envelope.success) {
+      throw new GitHubError(502, "Invalid GitHub GraphQL response");
+    }
+
+    const { errors } = envelope.data;
+
+    if (
+      errors.length &&
+      !(
+        options?.allowNotFound &&
+        result.data &&
+        errors.every(isNotFoundGraphQLError)
+      )
+    ) {
       throw new GitHubError(
         200,
-        `graphql: ${result.errors.map((e) => e.message).join("; ")}`,
+        `graphql: ${errors.map((e) => e.message).join("; ")}`,
       );
     }
-    return result.data as T;
+
+    if (!result.data) {
+      throw new GitHubError(502, "Missing GitHub GraphQL data");
+    }
+
+    return result.data;
   }
 
   /**
@@ -346,21 +463,22 @@ export class GitHubApp {
   public async installationFor(owner: string): Promise<number> {
     const cached = this.installations.get(owner.toLowerCase());
     if (cached) return cached;
-    let found: { id: number };
-    try {
-      found = await this.appRequest<{ id: number }>(
-        "GET",
-        `/orgs/${encodeURIComponent(owner)}/installation`,
-      );
-    } catch (error) {
-      if (!(error instanceof GitHubError && error.status === 404)) throw error;
-      found = await this.appRequest<{ id: number }>(
-        "GET",
-        `/users/${encodeURIComponent(owner)}/installation`,
-      );
-    }
-    this.installations.set(owner.toLowerCase(), found.id);
-    return found.id;
+
+    const login = encodeURIComponent(owner);
+    const response = await this.appRequest<unknown>(
+      "GET",
+      `/orgs/${login}/installation`,
+    ).catch((error: unknown) => {
+      if (!(error instanceof GitHubError && error.status === 404)) {
+        throw error;
+      }
+
+      return this.appRequest<unknown>("GET", `/users/${login}/installation`);
+    });
+    const { id } = Installation.parse(response);
+
+    this.installations.set(owner.toLowerCase(), id);
+    return id;
   }
 
   /**
@@ -369,32 +487,38 @@ export class GitHubApp {
    * there's no such account; throws when GitHub can't be asked. Kept for the
    * container's life: it never changes.
    */
-  public async accountType(
-    login: string,
-  ): Promise<"Organization" | "User" | undefined> {
+  public async accountType(login: string): Promise<AccountType | undefined> {
     const known = this.accountTypes.get(login.toLowerCase());
     if (known) return known;
     let installationId: number | undefined;
     try {
       installationId = await this.installationFor(login);
-    } catch {
-      const any = await this.appRequest<Array<{ id: number }>>(
+    } catch (error) {
+      if (!(error instanceof GitHubError && error.status === 404)) {
+        throw error;
+      }
+
+      const response = await this.appRequest<unknown>(
         "GET",
         "/app/installations?per_page=1",
       );
-      installationId = any[0]?.id;
+      installationId = Installations.parse(response)[0]?.id;
     }
     // No installation to ask as: unsure, not "no such account".
     if (installationId === undefined) {
       throw new GitHubError(503, "no installation to ask GitHub as");
     }
+
+    const token = await this.installationToken(installationId);
+
     try {
-      const account = await this.request<{ type?: string }>(
-        installationId,
+      const response = await this.call<unknown>(
+        `token ${token}`,
         "GET",
         `/users/${encodeURIComponent(login)}`,
       );
-      const type = account.type === "Organization" ? "Organization" : "User";
+      const { type } = Account.parse(response);
+
       this.accountTypes.set(login.toLowerCase(), type);
       return type;
     } catch (error) {
@@ -458,9 +582,7 @@ export class GitHubApp {
     if (!response.ok) {
       let message = text;
       try {
-        message = String(
-          (JSON.parse(text) as { message?: string }).message ?? text,
-        );
+        message = GitHubErrorBody.parse(JSON.parse(text)).message ?? text;
       } catch {
         // Not JSON; keep the raw text.
       }

@@ -2,6 +2,13 @@ import {
   BedrockRuntimeClient,
   InvokeModelCommand,
 } from "@aws-sdk/client-bedrock-runtime";
+import { z } from "zod";
+
+/** What the image model answers: base64 images, or why it made none. */
+const ImageReply = z.object({
+  images: z.array(z.string()).nullish(),
+  error: z.string().nullish(),
+});
 
 /** What an image model is asked for. */
 export interface ImageRequest {
@@ -96,10 +103,9 @@ export class BedrockImageModel implements ImageModel {
         body: JSON.stringify(body),
       }),
     );
-    const out = JSON.parse(new TextDecoder().decode(response.body)) as {
-      images?: Array<string>;
-      error?: string;
-    };
+    const out = ImageReply.parse(
+      JSON.parse(new TextDecoder().decode(response.body)),
+    );
     if (out.error) throw new Error(out.error);
     return (out.images ?? []).map((i) => Buffer.from(i, "base64"));
   }

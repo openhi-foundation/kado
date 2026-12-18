@@ -38,6 +38,7 @@ import {
   SlackLogins,
   startDynamoDbLocal,
   taskSize,
+  type ArtifactStore,
   type DynamoDbLocal,
   type GitHubApp,
   type ScreenshotHost,
@@ -348,7 +349,9 @@ describe("QA reports", () => {
       "pass",
       "fail",
       "blocked",
+      "not-verified",
     ]);
+    expect(report.steps[3].note).toContain("maybe");
     expect(report.steps[1]).toEqual({
       step: "Enter a bad password",
       result: "fail",
@@ -420,7 +423,7 @@ describe("QA reports", () => {
       requestedBy: "dana",
     });
     expect(body).toStartWith(
-      "<!-- kado:qa -->\n**QA report** (1 pass, 1 product failure, 1 blocker), for @dana",
+      "<!-- kado:qa -->\n**QA report** (1 pass, 1 product failure, 1 blocker, 1 not verified), for @dana",
     );
     expect(body).toContain("- **Pass**: Open the sign-in page");
     expect(body).toContain(
@@ -797,12 +800,9 @@ describe("the deployment gate", () => {
           asked.push(path);
           return [{ id: 1, sha: SHA }];
         }
-        return (base.app as unknown as { request: Function }).request(
-          i,
-          method,
-          path,
-          body,
-        );
+        return (
+          base.app as unknown as { request: GitHubApp["request"] }
+        ).request(i, method, path, body);
       },
     } as unknown as GitHubApp;
     await coordinator.putRepository(
@@ -1260,12 +1260,9 @@ describe("cards people built", () => {
         if (path.startsWith("/repos/acme/app/pulls/9/files")) {
           return (opts.files ?? FILES.code).map((filename) => ({ filename }));
         }
-        return (base.app as unknown as { request: Function }).request(
-          i,
-          method,
-          path,
-          body,
-        );
+        return (
+          base.app as unknown as { request: GitHubApp["request"] }
+        ).request(i, method, path, body);
       },
     } as unknown as GitHubApp;
     if (opts.on) {
@@ -1322,5 +1319,643 @@ describe("cards people built", () => {
     expect(await qa.enteredTesting([card("e1")])).toBe(1);
     expect(await qa.enteredTesting([card("e2")])).toBe(1);
     expect(await runs()).toHaveLength(2);
+  });
+});
+
+describe("a build run's screenshots", () => {
+  it("are kept from its own uploads without qa.origins or a browser label, and the rest dropped", async () => {
+    const { coordinator, artifacts, memory, secrets } = await setup();
+    const { assignmentId } = await coordinator.createTask({
+      source: { kind: "operator", deliveryId: "build-shots" },
+      title: "Render the preview",
+      instructions: "x",
+      repository: "acme/app",
+    });
+    const worker = (await coordinator.enroll({
+      grant: (await coordinator.createGrant()).code,
+      machineName: "m",
+      platform: "linux",
+      versions: { protocol: PROTOCOL_VERSION, worker: "0.0.0", adapters: {} },
+      kind: "cloud",
+    })) as { workerId: string };
+    const record = (await coordinator.getWorker(
+      worker.workerId,
+    )) as WorkerRecord;
+    const claim = await coordinator.claim(record, {
+      capabilities: [],
+      profiles: [{ id: "claude", agent: "claude", capabilities: ["coding"] }],
+      repositories: [],
+      anyRepository: true,
+    });
+    const lease: LeaseRef = {
+      attemptId: claim.lease!.attemptId,
+      generation: claim.lease!.generation,
+    };
+    await coordinator.start(record, assignmentId, lease);
+    // The upload endpoint's slot needs no QA or browser either, while active.
+    const store = coordinator as unknown as {
+      artifacts: {
+        presign?: unknown;
+        put: (k: string, b: Buffer) => Promise<string>;
+      };
+    };
+    const put = store.artifacts.put.bind(store.artifacts);
+    store.artifacts.presign = async (key: string) => ({
+      ref: await put(key, Buffer.from("{}")),
+      url: `https://storage.example/PUT/${key}`,
+    });
+    const slot = await coordinator.uploadSlot(record, assignmentId);
+    expect(slot.ref).toContain(`uploads/${assignmentId}/`);
+    const own = await artifacts.put(`uploads/${assignmentId}/up1.json`, PNG);
+    const other = await artifacts.put("uploads/asg_other/up2.json", PNG);
+    // A ref that climbs out of this run's folder into another's.
+    const climbing = (await artifacts.put("uploads/asg_other/x", PNG)).replace(
+      "uploads/asg_other/x",
+      `uploads/${assignmentId}/../asg_other/x`,
+    );
+    // A foreign prefix with a matching `uploads/<id>/<file>` tail.
+    const foreign = `s3://elsewhere/uploads/${assignmentId}/up3.json`;
+    const doubled = own.replace(
+      `/uploads/${assignmentId}/`,
+      `//uploads/${assignmentId}//`,
+    );
+    await coordinator.reportResult(record, assignmentId, {
+      ...lease,
+      outcome: { kind: "no_changes", summary: "Rendered it." },
+      provenance: {
+        agent: "claude",
+        workerId: worker.workerId,
+        workerVersion: "0",
+      },
+      screenshots: [
+        { name: "preview.png", ref: own },
+        { name: "other.png", ref: other },
+        { name: "climb.png", ref: climbing },
+        { name: "doubled.png", ref: doubled },
+        { name: "foreign.png", ref: foreign },
+      ],
+    });
+    const attempt = await coordinator.getAttempt(assignmentId, lease.attemptId);
+    expect(attempt?.screenshots?.map((s) => s.name)).toEqual(["preview.png"]);
+
+    // The PR gets them: one comment with the kept screenshot.
+    const { app, rest } = qaApp();
+    const assignment = await coordinator.getAssignment(assignmentId);
+    const target = new GitHubDeliveryTarget(
+      app,
+      coordinator,
+      artifacts,
+      new GitHubBoards(app, coordinator, () => undefined),
+      memory,
+    ).withQa({
+      secrets,
+      screenshots: { publish: async (key) => `https://d1.example.com/${key}` },
+    });
+    const comment = (
+      target as unknown as {
+        commentScreenshots: (...a: Array<unknown>) => Promise<void>;
+      }
+    ).commentScreenshots.bind(target);
+    const context = { installationId: 7, owner: "acme", repo: "app" };
+    await comment(context, assignment, attempt, 5);
+    await comment(context, assignment, attempt, 5);
+    const posts = rest.filter((r) => r.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0].path).toBe("/repos/acme/app/issues/5/comments");
+    const body = (posts[0].body as { body: string }).body;
+    expect(body).toMatch(/!\[preview\.png\]\(https:\/\/d1\.example\.com\/qa\//);
+    expect(body).not.toContain("climb");
+    expect(body.match(/!\[/g)).toHaveLength(1);
+
+    await expect(
+      coordinator.uploadSlot(record, assignmentId),
+    ).rejects.toMatchObject({ code: "not_found" });
+  });
+});
+
+const enrollCloudWorker = async (
+  coordinator: Coordinator,
+): Promise<WorkerRecord> => {
+  const { code } = await coordinator.createGrant();
+  const { token } = await coordinator.enroll({
+    grant: code,
+    machineName: "m",
+    platform: "linux",
+    versions: { protocol: PROTOCOL_VERSION, worker: "0.0.0", adapters: {} },
+    kind: "cloud",
+  });
+  return coordinator.authenticateWorker(token);
+};
+
+const claimLease = (
+  claim: Awaited<ReturnType<Coordinator["claim"]>>,
+): LeaseRef => ({
+  attemptId: claim.lease?.attemptId ?? "",
+  generation: claim.lease?.generation ?? 0,
+});
+
+const readAssignedSessionRef = async (
+  coordinator: Coordinator,
+  assignmentId: string,
+): Promise<string> =>
+  (await coordinator.getAssignment(assignmentId))?.sessionRef ?? "";
+
+describe("session fencing and upload path validation", () => {
+  it("fences putSession before S3 write so stale or non-owner calls leave session bytes untouched", async () => {
+    const { coordinator, artifacts } = await setup();
+    const owner = await enrollCloudWorker(coordinator);
+    const attacker = await enrollCloudWorker(coordinator);
+    const { assignmentId } = await coordinator.createTask({
+      source: { kind: "operator", deliveryId: "sess-fence" },
+      title: "Save session safely",
+      instructions: "x",
+      repository: "acme/app",
+    });
+    const claim = await coordinator.claim(owner, {
+      capabilities: [],
+      profiles: [{ id: "claude", agent: "claude", capabilities: ["coding"] }],
+      repositories: [],
+      anyRepository: true,
+    });
+    const lease = claimLease(claim);
+
+    await coordinator.putSession(owner, assignmentId, {
+      ...lease,
+      agent: "claude",
+      sessionId: "owner-sess",
+      files: [{ path: "s.jsonl", gzipBase64: "H4sI" }],
+    });
+    const sessionRef = await readAssignedSessionRef(coordinator, assignmentId);
+    expect(sessionRef).toContain(
+      `sessions/${assignmentId}/${lease.attemptId}-`,
+    );
+    const originalBytes = await artifacts.get(sessionRef);
+
+    await expect(
+      coordinator.putSession(attacker, assignmentId, {
+        ...lease,
+        agent: "claude",
+        sessionId: "attacker-sess",
+        files: [],
+      }),
+    ).rejects.toMatchObject({ code: "stale_owner" });
+
+    await expect(
+      coordinator.putSession(owner, assignmentId, {
+        attemptId: lease.attemptId,
+        generation: lease.generation + 1,
+        agent: "claude",
+        sessionId: "stale-gen",
+        files: [],
+      }),
+    ).rejects.toMatchObject({ code: "stale_owner" });
+
+    await expect(
+      coordinator.putSession(owner, assignmentId, {
+        attemptId: "att_wrong",
+        generation: lease.generation,
+        agent: "claude",
+        sessionId: "stale-att",
+        files: [],
+      }),
+    ).rejects.toMatchObject({ code: "stale_owner" });
+
+    await coordinator.start(owner, assignmentId, lease);
+    await coordinator.reportResult(owner, assignmentId, {
+      ...lease,
+      outcome: { kind: "no_changes", summary: "Done." },
+      provenance: {
+        agent: "claude",
+        workerId: owner.workerId,
+        workerVersion: "0",
+      },
+    });
+    await expect(
+      coordinator.putSession(owner, assignmentId, {
+        ...lease,
+        agent: "claude",
+        sessionId: "after-terminal",
+        files: [],
+      }),
+    ).rejects.toMatchObject({ code: "stale_owner" });
+
+    expect(await artifacts.get(sessionRef)).toEqual(originalBytes);
+    await expect(
+      artifacts.get(sessionRef.replace(lease.attemptId, "att_wrong")),
+    ).rejects.toThrow();
+  });
+
+  it("rejects putSession when lease expires before or during upload and keeps original session intact", async () => {
+    const tableName = `kado-qa-${++tableCount}`;
+    await createTable(dynamo.endpoint, tableName);
+    const client = createDocumentClient({
+      ...LOCAL_AWS_CONFIG,
+      endpoint: dynamo.endpoint,
+    });
+    const baseArtifacts = new FileArtifactStore(
+      await mkdtemp(join(tmpdir(), "kado-art-")),
+    );
+    let now = new Date("2026-11-21T09:00:00.000Z");
+    let onNextPut: (() => Promise<void> | void) | undefined;
+    const artifacts: ArtifactStore = {
+      uploadPrefix: (id) => baseArtifacts.uploadPrefix(id),
+      put: async (key, body) => {
+        const ref = await baseArtifacts.put(key, body);
+        if (onNextPut) {
+          const hook = onNextPut;
+          onNextPut = undefined;
+          await hook();
+        }
+        return ref;
+      },
+      get: (ref) => baseArtifacts.get(ref),
+    };
+    const coordinator = new Coordinator({
+      client,
+      tableName,
+      artifacts,
+      leaseMs: 60_000,
+      now: () => now,
+    });
+    const owner = await enrollCloudWorker(coordinator);
+    const { assignmentId } = await coordinator.createTask({
+      source: { kind: "operator", deliveryId: "sess-expiry-race" },
+      title: "Session expiry race",
+      instructions: "x",
+      repository: "acme/app",
+    });
+    const claim = await coordinator.claim(owner, {
+      capabilities: [],
+      profiles: [{ id: "claude", agent: "claude", capabilities: ["coding"] }],
+      repositories: [],
+      anyRepository: true,
+    });
+    const lease = claimLease(claim);
+
+    await coordinator.putSession(owner, assignmentId, {
+      ...lease,
+      agent: "claude",
+      sessionId: "original-sess",
+      files: [{ path: "s.jsonl", gzipBase64: "H4sI" }],
+    });
+    const originalRef = await readAssignedSessionRef(coordinator, assignmentId);
+    const originalBytes = await artifacts.get(originalRef);
+
+    // Expire the lease during the second upload without running expireLeases().
+    onNextPut = () => {
+      now = new Date(now.getTime() + 120_000);
+    };
+    await expect(
+      coordinator.putSession(owner, assignmentId, {
+        ...lease,
+        agent: "claude",
+        sessionId: "expired-mid-upload",
+        files: [{ path: "s.jsonl", gzipBase64: "stale" }],
+      }),
+    ).rejects.toMatchObject({ code: "stale_owner" });
+
+    // A subsequent putSession after expiry (still before expireLeases()) also fails.
+    await expect(
+      coordinator.putSession(owner, assignmentId, {
+        ...lease,
+        agent: "claude",
+        sessionId: "already-expired",
+        files: [],
+      }),
+    ).rejects.toMatchObject({ code: "stale_owner" });
+
+    expect(await readAssignedSessionRef(coordinator, assignmentId)).toBe(
+      originalRef,
+    );
+    expect(await artifacts.get(originalRef)).toEqual(originalBytes);
+  });
+
+  it("rejects traversal characters, null bytes, and foreign prefixes in readUpload", async () => {
+    const { coordinator, artifacts } = await setup();
+    const assignmentId = "asg_upload_test";
+    const own = await artifacts.put(
+      `uploads/${assignmentId}/up1.json`,
+      Buffer.from('{"ok":true}'),
+    );
+    const other = await artifacts.put(
+      "uploads/asg_other/secret.json",
+      Buffer.from('{"secret":1}'),
+    );
+    const prefix = artifacts.uploadPrefix(assignmentId);
+
+    expect(await coordinator.readUpload(assignmentId, own)).toBe('{"ok":true}');
+
+    const invalidRefs = [
+      own.replace(
+        `uploads/${assignmentId}/up1.json`,
+        `uploads/${assignmentId}/../asg_other/secret.json`,
+      ),
+      `${prefix}..`,
+      `${prefix}up1\\secret.json`,
+      `${own}\0.txt`,
+      `s3://elsewhere/uploads/${assignmentId}/up1.json`,
+      other,
+      `${prefix}nested/up1.json`,
+      prefix,
+      `${prefix}.`,
+    ];
+    for (const badRef of invalidRefs) {
+      await expect(
+        coordinator.readUpload(assignmentId, badRef),
+      ).rejects.toMatchObject({ code: "bad_request" });
+    }
+
+    for (const badId of [
+      "",
+      ".",
+      "..",
+      "../asg_other",
+      "a\\b",
+      "a\0b",
+      "a/b",
+    ]) {
+      await expect(coordinator.readUpload(badId, own)).rejects.toMatchObject({
+        code: "bad_request",
+      });
+    }
+  });
+});
+
+const setupWithClock = async (leaseMs = 60_000) => {
+  const tableName = `kado-qa-${++tableCount}`;
+  await createTable(dynamo.endpoint, tableName);
+  const client = createDocumentClient({
+    ...LOCAL_AWS_CONFIG,
+    endpoint: dynamo.endpoint,
+  });
+  const baseArtifacts = new FileArtifactStore(
+    await mkdtemp(join(tmpdir(), "kado-art-")),
+  );
+  const artifacts = {
+    put: (key: string, body: Buffer) => baseArtifacts.put(key, body),
+    get: (ref: string) => baseArtifacts.get(ref),
+    uploadPrefix: (assignmentId: string) =>
+      baseArtifacts.uploadPrefix(assignmentId),
+    presign: async (key: string) => ({
+      ref: await baseArtifacts.put(key, Buffer.from("{}")),
+      url: `https://storage.example/PUT/${key}`,
+    }),
+  };
+  let now = new Date("2026-12-01T00:00:00.000Z");
+  const coordinator = new Coordinator({
+    client,
+    tableName,
+    artifacts,
+    leaseMs,
+    now: () => now,
+  });
+  const advance = (ms: number) => {
+    now = new Date(now.getTime() + ms);
+  };
+  return { coordinator, artifacts, advance, leaseMs };
+};
+
+describe("worker revocation and lease expiration enforcement", () => {
+  it("rejects revoked worker notesToken with unauthorized", async () => {
+    const { coordinator } = await setupWithClock();
+    const worker = await enrollCloudWorker(coordinator);
+    await coordinator.createTask({
+      source: { kind: "operator", deliveryId: "revoke-notes" },
+      title: "Revoke notes test",
+      instructions: "x",
+      repository: "acme/app",
+    });
+    const claim = await coordinator.claim(worker, {
+      capabilities: [],
+      profiles: [{ id: "claude", agent: "claude", capabilities: ["coding"] }],
+      repositories: [],
+      anyRepository: true,
+    });
+    const notesToken = claim.notesToken!;
+
+    const validAssignment =
+      await coordinator.authenticateNotesToken(notesToken);
+    expect(validAssignment.assignmentId).toBe(claim.assignment!.assignmentId);
+
+    await coordinator.revokeWorker(worker.workerId);
+
+    await expect(
+      coordinator.authenticateNotesToken(notesToken),
+    ).rejects.toMatchObject({ code: "unauthorized" });
+  });
+
+  it("rejects expired leases on notesToken, leased, leasedQa, getSession, getPartial, and getAttachment without expireLeases", async () => {
+    const { coordinator, advance, leaseMs } = await setupWithClock();
+    const worker = await enrollCloudWorker(coordinator);
+    const poolWorker: WorkerRecord = { ...worker, poolId: "acme" };
+    const claimProfile = {
+      capabilities: [],
+      profiles: [
+        { id: "claude", agent: "claude", capabilities: ["coding", "qa"] },
+      ],
+      repositories: [],
+      anyRepository: true,
+    };
+
+    // 1. Resumed assignment with saved session (for getSession).
+    const first = await coordinator.createTask({
+      source: { kind: "operator", deliveryId: "exp-sess-1" },
+      title: "Session source",
+      instructions: "x",
+      repository: "acme/app",
+    });
+    const firstClaim = await coordinator.claim(worker, claimProfile);
+    await coordinator.putSession(worker, first.assignmentId, {
+      ...firstClaim.lease!,
+      agent: "claude",
+      sessionId: "sess-exp",
+      files: [{ path: "s.jsonl", gzipBase64: "H4sI" }],
+    });
+    await coordinator.start(worker, first.assignmentId, firstClaim.lease!);
+    await coordinator.reportResult(worker, first.assignmentId, {
+      ...firstClaim.lease!,
+      outcome: { kind: "no_changes", summary: "waiting" },
+      provenance: {
+        agent: "claude",
+        workerId: worker.workerId,
+        workerVersion: "0",
+      },
+    });
+    await coordinator.setTaskWaiting(first.taskId, {
+      assignmentId: first.assignmentId,
+      question: "Continue?",
+      hasSession: true,
+      sessionId: "sess-exp",
+    });
+    await coordinator.answer(first.taskId, "yes");
+    const resumedClaim = await coordinator.claim(worker, claimProfile);
+    const resumedId = resumedClaim.assignment!.assignmentId;
+
+    // 2. Handed-back assignment with partial (for getPartial).
+    const partialTask = await coordinator.createTask({
+      source: { kind: "operator", deliveryId: "exp-partial-1" },
+      title: "Partial work",
+      instructions: "x",
+      repository: "acme/app",
+    });
+    const partialClaim1 = await coordinator.claim(worker, claimProfile);
+    await coordinator.start(
+      worker,
+      partialTask.assignmentId,
+      partialClaim1.lease!,
+    );
+    await coordinator.reconcile(worker, partialTask.assignmentId, {
+      attemptId: partialClaim1.lease!.attemptId,
+      handback: "time_limit",
+      partial: {
+        baseSha: "a".repeat(40),
+        headSha: "b".repeat(40),
+        branch: "feat/partial",
+        bundleBase64: Buffer.from("bundle-bytes").toString("base64"),
+        message: "wip",
+        files: [],
+      },
+    });
+    const partialClaim2 = await coordinator.claim(worker, claimProfile);
+    const partialId = partialClaim2.assignment!.assignmentId;
+
+    // 3. QA assignment with attachment + notesToken (for notesToken, leased, leasedQa, getAttachment).
+    const [shot] = await coordinator.keepImages([
+      {
+        name: "bug.png",
+        from: "Slack",
+        fetch: async () =>
+          new Response(PNG, { headers: { "content-type": "image/png" } }),
+      },
+    ]);
+    const qaTaskCreated = await coordinator.createTask({
+      kind: "qa",
+      source: { kind: "operator", deliveryId: "exp-qa-1" },
+      title: "QA with attachment",
+      instructions: "x",
+      repository: "acme/app",
+      requiredCapabilities: ["qa"],
+      attachments: [shot],
+    });
+    const qaClaim = await coordinator.claim(worker, claimProfile);
+    const qaId = qaClaim.assignment!.assignmentId;
+    expect(qaId).toBe(qaTaskCreated.assignmentId);
+    const qaNotesToken = qaClaim.notesToken!;
+
+    // Verify all 6 paths succeed while leases are active and unexpired.
+    expect(
+      (await coordinator.authenticateNotesToken(qaNotesToken)).assignmentId,
+    ).toBe(qaId);
+    expect((await coordinator.leased(poolWorker, qaId)).assignmentId).toBe(
+      qaId,
+    );
+    expect((await coordinator.leasedQa(poolWorker, qaId)).assignmentId).toBe(
+      qaId,
+    );
+    expect((await coordinator.getSession(worker, resumedId)).sessionId).toBe(
+      "sess-exp",
+    );
+    expect(
+      (await coordinator.getPartial(worker, partialId, "acme/app")).headSha,
+    ).toBe("b".repeat(40));
+    expect((await coordinator.getAttachment(poolWorker, qaId, 0)).name).toBe(
+      "bug.png",
+    );
+
+    // Advance past leaseExpiresAt WITHOUT calling expireLeases().
+    advance(leaseMs + 1);
+
+    await expect(
+      coordinator.authenticateNotesToken(qaNotesToken),
+    ).rejects.toMatchObject({ code: "unauthorized" });
+    await expect(coordinator.leased(poolWorker, qaId)).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(coordinator.leasedQa(poolWorker, qaId)).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(
+      coordinator.getSession(worker, resumedId),
+    ).rejects.toMatchObject({ code: "not_found" });
+    await expect(
+      coordinator.getPartial(worker, partialId, "acme/app"),
+    ).rejects.toMatchObject({ code: "not_found" });
+    await expect(
+      coordinator.getAttachment(poolWorker, qaId, 0),
+    ).rejects.toMatchObject({ code: "not_found" });
+    await expect(
+      coordinator.uploadSlot(poolWorker, qaId),
+    ).rejects.toMatchObject({ code: "not_found" });
+
+    // Non-worker artifact/session reads remain intact.
+    const sourceAssignment = await coordinator.getAssignment(
+      first.assignmentId,
+    );
+    expect((await coordinator.sessionOf(sourceAssignment!))?.sessionId).toBe(
+      "sess-exp",
+    );
+    expect(await coordinator.attachmentBytes(shot)).toEqual(PNG);
+  });
+
+  it("restricts leasedTo uploadSlot fallback to the current unfinished attempt in reconciliation_required", async () => {
+    const { coordinator, advance, leaseMs } = await setupWithClock();
+    const workerA = await enrollCloudWorker(coordinator);
+    const workerB = await enrollCloudWorker(coordinator);
+    const claimProfile = {
+      capabilities: [],
+      profiles: [{ id: "claude", agent: "claude", capabilities: ["coding"] }],
+      repositories: [],
+      anyRepository: true,
+    };
+    const { assignmentId } = await coordinator.createTask({
+      source: { kind: "operator", deliveryId: "reconcile-upload-slot" },
+      title: "Reconcile upload slot",
+      instructions: "x",
+      repository: "acme/app",
+    });
+
+    // Attempt 1 by workerA expires -> reconciliation_required -> workerA reconciles as handback.
+    const claim1 = await coordinator.claim(workerA, claimProfile);
+    await coordinator.start(workerA, assignmentId, claim1.lease!);
+    advance(leaseMs + 1);
+    await expect(
+      coordinator.uploadSlot(workerA, assignmentId),
+    ).rejects.toMatchObject({ code: "not_found" });
+
+    await coordinator.expireLeases();
+    const slot1 = await coordinator.uploadSlot(workerA, assignmentId);
+    expect(slot1.ref).toContain(`uploads/${assignmentId}/`);
+    await coordinator.reconcile(workerA, assignmentId, {
+      attemptId: claim1.lease!.attemptId,
+      handback: "shutdown",
+    });
+
+    // Attempt 2 by workerB expires -> reconciliation_required.
+    // Prior historical workerA must be rejected; current workerB is allowed until it finishes.
+    const claim2 = await coordinator.claim(workerB, claimProfile);
+    await coordinator.start(workerB, assignmentId, claim2.lease!);
+    advance(leaseMs + 1);
+    await coordinator.expireLeases();
+
+    await expect(
+      coordinator.uploadSlot(workerA, assignmentId),
+    ).rejects.toMatchObject({ code: "not_found" });
+    const slot2 = await coordinator.uploadSlot(workerB, assignmentId);
+    expect(slot2.ref).toContain(`uploads/${assignmentId}/`);
+
+    await coordinator.reconcile(workerB, assignmentId, {
+      attemptId: claim2.lease!.attemptId,
+      result: {
+        outcome: { kind: "no_changes", summary: "finished" },
+        provenance: {
+          agent: "claude",
+          workerId: workerB.workerId,
+          workerVersion: "0",
+        },
+      },
+    });
+    await expect(
+      coordinator.uploadSlot(workerB, assignmentId),
+    ).rejects.toMatchObject({ code: "not_found" });
   });
 });

@@ -4,8 +4,9 @@ import {
   type FigmaWriteMethod,
   type FigmaWriteScope,
 } from "@kado/protocol";
+import { z } from "zod";
 import type { ArtifactStore } from "./artifacts";
-import { FigmaError, type Figma, type FigmaNode } from "./figma";
+import { FigmaError, type Figma } from "./figma";
 
 /**
  * Writing to Figma with an org's Connection token. Figma's REST API can't
@@ -68,10 +69,50 @@ export const frameUrl = (fileKey: string, nodeId?: string): string =>
   `https://www.figma.com/design/${fileKey}${nodeId ? `?node-id=${nodeId.replace(/:/g, "-")}` : ""}`;
 
 /** One MCP tool as the server lists it. */
-interface McpTool {
-  readonly name: string;
-  readonly annotations?: { readonly readOnlyHint?: boolean };
-}
+const McpTool = z.object({
+  name: z.string(),
+  annotations: z.object({ readOnlyHint: z.boolean().optional() }).optional(),
+});
+type McpTool = z.infer<typeof McpTool>;
+
+/** A JSON-RPC answer from the MCP server; its result is checked by the caller's schema. */
+const RpcReply = z.object({
+  id: z.unknown().optional(),
+  result: z.unknown().optional(),
+  error: z.object({ message: z.string() }).nullish(),
+});
+
+/** What `tools/list` answers, as far as Kado reads it. */
+const ToolList = z.object({ tools: z.array(McpTool).optional() });
+
+/** Project files Figma returned, limited to the field used for scope. */
+const ProjectFiles = z.looseObject({
+  files: z.array(z.looseObject({ key: z.string() })),
+});
+
+/** File pages Figma returned, limited to the fields used for name collisions. */
+const FilePages = z.looseObject({
+  document: z.looseObject({
+    children: z.array(z.looseObject({ name: z.string() })),
+  }),
+});
+
+/** What `tools/call` answers for a frame write, as far as Kado reads it. */
+const ToolResult = z.object({
+  isError: z.boolean().optional(),
+  content: z
+    .array(z.object({ type: z.string(), text: z.string().optional() }))
+    .nullish(),
+  structuredContent: z
+    .object({
+      nodes: z
+        .array(
+          z.object({ id: z.string().optional(), name: z.string().optional() }),
+        )
+        .nullish(),
+    })
+    .nullish(),
+});
 
 /** A minimal MCP client over Streamable HTTP: just what a write needs. */
 class McpSession {
@@ -81,7 +122,7 @@ class McpSession {
     fetcher: typeof fetch,
   ): Promise<McpSession> {
     const session = new McpSession(url, token, fetcher);
-    await session.call("initialize", {
+    await session.call(z.unknown(), "initialize", {
       protocolVersion: "2025-06-18",
       capabilities: {},
       clientInfo: { name: "kado", version: "1" },
@@ -120,10 +161,11 @@ class McpSession {
     return response;
   }
 
-  public async call<T = unknown>(
+  public async call<S extends z.ZodType>(
+    schema: S,
     method: string,
     params: Record<string, unknown>,
-  ): Promise<T> {
+  ): Promise<z.output<S>> {
     const id = this.next++;
     const response = await this.send({ jsonrpc: "2.0", id, method, params });
     const text = await response.text();
@@ -137,19 +179,15 @@ class McpSession {
           .map((l) => l.slice(5).trim())
       : [text];
     for (const payload of payloads) {
-      let message: {
-        id?: number;
-        result?: T;
-        error?: { code: number; message: string };
-      };
+      let message: z.infer<typeof RpcReply>;
       try {
-        message = JSON.parse(payload);
+        message = RpcReply.parse(JSON.parse(payload));
       } catch {
         continue;
       }
       if (message.id !== id) continue;
       if (message.error) throw new FigmaError(400, message.error.message);
-      return message.result as T;
+      return schema.parse(message.result);
     }
     throw new FigmaError(502, `no answer to ${method} from Figma's MCP server`);
   }
@@ -190,10 +228,7 @@ export class FigmaWrites {
     let why: string;
     try {
       const session = await McpSession.open(this.mcpUrl, token, this.fetcher);
-      const { tools } = await session.call<{ tools?: Array<McpTool> }>(
-        "tools/list",
-        {},
-      );
+      const { tools } = await session.call(ToolList, "tools/list", {});
       const found = writeToolsOf(tools ?? []);
       if (found.create) {
         return {
@@ -226,13 +261,10 @@ export class FigmaWrites {
   ): Promise<boolean> {
     if (scope.files.includes(fileKey)) return true;
     for (const project of scope.projects) {
-      const { files } = await this.figma
-        .get<{ files?: Array<{ key: string }> }>(
-          token,
-          `/v1/projects/${project}/files`,
-        )
-        .catch(() => ({ files: [] }));
-      if (files?.some((f) => f.key === fileKey)) return true;
+      const listing = await this.figma
+        .get(token, `/v1/projects/${project}/files`, ProjectFiles)
+        .catch(() => undefined);
+      if (listing?.files.some((f) => f.key === fileKey)) return true;
     }
     return false;
   }
@@ -244,8 +276,8 @@ export class FigmaWrites {
     wanted: string,
   ): Promise<string> {
     const file = await this.figma
-      .get<{ document: FigmaNode }>(token, `/v1/files/${fileKey}?depth=1`)
-      .catch((error) => {
+      .get(token, `/v1/files/${fileKey}?depth=1`, FilePages)
+      .catch((error: unknown) => {
         // Never guess: a name taken by people's page would be written onto.
         // Keep Figma's own 4xx so it's a refusal; anything else is a 502.
         throw new FigmaError(
@@ -253,10 +285,11 @@ export class FigmaWrites {
             ? error.status
             : 502,
           `couldn't list the file's pages to pick a free page name: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
         );
       });
     const taken = new Set(
-      (file.document.children ?? []).map((p) => p.name.toLowerCase()),
+      file.document.children.map((p) => p.name.toLowerCase()),
     );
     let name = wanted;
     for (let n = 2; taken.has(name.toLowerCase()); n++) {
@@ -305,11 +338,7 @@ export class FigmaWrites {
       );
     }
     const session = await McpSession.open(this.mcpUrl, token, this.fetcher);
-    const out = await session.call<{
-      isError?: boolean;
-      content?: Array<{ type: string; text?: string }>;
-      structuredContent?: { nodes?: Array<{ id?: string; name?: string }> };
-    }>("tools/call", {
+    const out = await session.call(ToolResult, "tools/call", {
       name: tool,
       arguments: {
         fileKey: request.fileKey,

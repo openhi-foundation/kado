@@ -1,4 +1,5 @@
 import type { AssignmentState } from "@kado/protocol";
+import { z } from "zod";
 
 export type ErrorCode =
   | "bad_request"
@@ -36,19 +37,49 @@ export class CoordinatorError extends Error {
   }
 }
 
-export const isConditionalFailure = (error: unknown): boolean =>
-  error instanceof Error &&
-  (error.name === "ConditionalCheckFailedException" ||
-    error.name === "TransactionCanceledException");
+const CancellationReasonsError = z.looseObject({
+  CancellationReasons: z
+    .array(z.looseObject({ Code: z.string().optional() }).catch({}))
+    .optional(),
+});
+
+const cancellationReasonsOf = (error: unknown) => {
+  const parsed = CancellationReasonsError.safeParse(error);
+
+  return parsed.success ? parsed.data.CancellationReasons : undefined;
+};
+
+export const isConditionalFailure = (error: unknown): boolean => {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+
+  if (error.name === "ConditionalCheckFailedException") {
+    return true;
+  }
+
+  if (error.name !== "TransactionCanceledException") {
+    return false;
+  }
+
+  const reasons = cancellationReasonsOf(error);
+
+  return Boolean(
+    reasons?.some((reason) => reason.Code === "ConditionalCheckFailed"),
+  );
+};
 
 /**
  * Index of each cancelled item in a failed transaction, so callers can tell
  * which condition failed.
  */
 export const cancelledIndexes = (error: unknown): Array<number> => {
-  const reasons = (error as { CancellationReasons?: Array<{ Code?: string }> })
-    .CancellationReasons;
-  if (!reasons) return [];
+  const reasons = cancellationReasonsOf(error);
+
+  if (!reasons) {
+    return [];
+  }
+
   return reasons.flatMap((reason, index) =>
     reason.Code && reason.Code !== "None" ? [index] : [],
   );

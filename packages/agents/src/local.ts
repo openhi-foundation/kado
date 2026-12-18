@@ -19,18 +19,23 @@ export interface LocalModel {
 /** The provider name Kado gives a local server in OpenCode's config. */
 export const LOCAL_PROVIDER = "kado-local";
 
-/** OpenCode's config for a local OpenAI-compatible server, with that model as the default. */
+/** OpenCode V2 config for a local OpenAI-compatible server, with that model as the default. */
 export const openCodeLocalConfig = (local: LocalModel) => ({
   $schema: "https://opencode.ai/config.json",
-  provider: {
+  providers: {
     [LOCAL_PROVIDER]: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@opencode/ai/providers/openai-compatible",
       name: "Kado local model",
-      options: {
+      settings: {
         baseURL: local.baseUrl.replace(/\/+$/, ""),
         ...(local.apiKey ? { apiKey: local.apiKey } : {}),
       },
-      models: { [local.model]: { name: local.model } },
+      models: {
+        [local.model]: {
+          name: local.model,
+          capabilities: { tools: true },
+        },
+      },
     },
   },
   model: `${LOCAL_PROVIDER}/${local.model}`,

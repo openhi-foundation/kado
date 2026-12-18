@@ -1,16 +1,20 @@
 import { readFile } from "node:fs/promises";
 import { FakeAgent } from "@kado/agents";
 import type { DynamoDbLocal } from "@kado/coordinator";
+import { setDecoyKey, StoredChanges } from "@kado/protocol";
 import { GuardServer } from "@kado/worker";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+
+beforeAll(() => setDecoyKey("test-decoy-key-".padEnd(40, "k")));
+afterAll(() => setDecoyKey(undefined));
 import {
   enrollWorker,
   makeRepo,
   sharedDynamo,
   sleep,
   startStack,
-  type Stack,
 } from "../src";
+import type { Stack } from "../src";
 
 /**
  * A run Kado's guard refuses stops there, with needs_permission: the card
@@ -54,10 +58,8 @@ const resultOf = async (assignmentId: string) => {
     assignment.currentAttemptId!,
   ))!;
   const files = attempt.changesRef
-    ? (
-        JSON.parse(await readFile(attempt.changesRef, "utf8")) as {
-          files: Array<{ path: string }>;
-        }
+    ? StoredChanges.parse(
+        JSON.parse(await readFile(attempt.changesRef, "utf8")),
       ).files.map((f) => f.path)
     : [];
   return { attempt, files };
@@ -67,6 +69,21 @@ const startGuard = async () => {
   guard = new GuardServer();
   await guard.start();
   return guard;
+};
+
+const waitForRunning = async (assignmentId: string) => {
+  const c = stack.coordinator.coordinator;
+  let retries = 100;
+  for (
+    ;
+    retries > 0 && (await c.getAssignment(assignmentId))?.state !== "running";
+    retries--
+  ) {
+    await sleep(50);
+  }
+  if (retries === 0) {
+    throw new Error(`Assignment ${assignmentId} did not start`);
+  }
 };
 
 describe("Kado's guard", () => {
@@ -89,9 +106,11 @@ describe("Kado's guard", () => {
       agent,
       guard: await startGuard(),
     });
-    const started = Date.now();
+    const start = performance.now();
     const done = await laptop.worker.runOnce();
-    expect(Date.now() - started).toBeLessThan(15_000);
+    const run = performance.measure("guard.runOnce", { start });
+    performance.clearMeasures(run.name);
+    expect(run.duration).toBeLessThan(15_000);
     expect(done).toMatchObject({ kind: "finished", state: "failed" });
     expect(agent.hookDecisions).toEqual([
       { tool: "Bash", decision: undefined },
@@ -154,11 +173,8 @@ describe("Kado's guard", () => {
     });
     const c = stack.coordinator.coordinator;
     const running = laptop.worker.runOnce();
-    for (let i = 0; i < 100; i++) {
-      if ((await c.getAssignment(assignmentId))?.state === "running") break;
-      await sleep(50);
-    }
-    await c.denyRun(assignmentId, {
+    await waitForRunning(assignmentId);
+    await c.guard.denyRun(assignmentId, {
       verdict: "deny",
       rule: "scope",
       reason: "comment on other/repo is outside this task, which works in app.",

@@ -3,7 +3,11 @@ import {
   PutSecretValueCommand,
   SecretsManagerClient,
 } from "@aws-sdk/client-secrets-manager";
-import type { SlackAppSettings, SlackInstall } from "@kado/coordinator";
+import {
+  SlackAppSettings,
+  SlackInstalls,
+  type SlackInstall,
+} from "@kado/coordinator";
 import type { Installation } from "./installation";
 
 const client = (installation: Installation) =>
@@ -47,9 +51,12 @@ export const loadSlackSettings = async (
   const { SecretString } = await client(installation).send(
     new GetSecretValueCommand({ SecretId: installation.slackSecretArn }),
   );
-  const parsed = JSON.parse(SecretString ?? "{}") as Partial<SlackAppSettings>;
-  return parsed.signingSecret && parsed.clientId && parsed.clientSecret
-    ? (parsed as SlackAppSettings)
+  const parsed = SlackAppSettings.safeParse(JSON.parse(SecretString ?? "{}"));
+  return parsed.success &&
+    parsed.data.signingSecret &&
+    parsed.data.clientId &&
+    parsed.data.clientSecret
+    ? parsed.data
     : undefined;
 };
 
@@ -63,6 +70,6 @@ export const loadSlackInstalls = async (
       SecretId: installation.slackInstallsSecretArn,
     }),
   );
-  const all = JSON.parse(SecretString ?? "{}") as Record<string, SlackInstall>;
+  const all = SlackInstalls.parse(JSON.parse(SecretString ?? "{}"));
   return Object.values(all).map(({ botToken: _token, ...rest }) => rest);
 };

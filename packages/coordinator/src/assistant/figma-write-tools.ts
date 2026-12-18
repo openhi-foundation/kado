@@ -7,6 +7,7 @@ import type { ArtifactStore } from "../artifacts";
 import type { Coordinator } from "../coordinator";
 import { FigmaError, figmaLinks, type Figma } from "../figma";
 import type { FigmaWrites, FrameSpec } from "../figma-write";
+import { textValue } from "../text";
 import { Refused, type Tool } from "./assistant";
 
 const MAX_HTML_CHARS = 100_000;
@@ -109,7 +110,7 @@ export const figmaWriteTools = (deps: {
         }
 
         const support = await writes.support(token);
-        const action = String(input.action ?? "");
+        const action = textValue.parse(input.action ?? "");
         if (action === "check") {
           return {
             canWrite: support.method !== "none",
@@ -132,11 +133,10 @@ export const figmaWriteTools = (deps: {
             `${kadoOrg.id} only lets Kado add new pages and frames; editing is off. Use create.`,
           );
         }
-        const [link] = figmaLinks(String(input.file ?? ""));
+        const file = textValue.parse(input.file ?? "");
+        const [link] = figmaLinks(file);
         if (!link) {
-          throw new Refused(
-            `${String(input.file)} isn't a figma.com file link`,
-          );
+          throw new Refused(`${file} isn't a figma.com file link`);
         }
         if (!(await writes.inScope(token, scope, link.fileKey))) {
           throw new Refused(
@@ -145,7 +145,9 @@ export const figmaWriteTools = (deps: {
         }
         const node =
           action === "update"
-            ? String(input.node ?? link.nodeId ?? "").replace(/-/g, ":")
+            ? textValue
+                .parse(input.node ?? link.nodeId ?? "")
+                .replace(/-/g, ":")
             : undefined;
         if (action === "update" && !node) {
           throw new Refused("update needs node: the frame's id");
@@ -158,7 +160,7 @@ export const figmaWriteTools = (deps: {
             `${node} isn't a frame Kado made in that file; Kado only edits its own frames, never ones people made. Use create to add a new page.`,
           );
         }
-        const page = String(input.page ?? "").trim();
+        const page = textValue.parse(input.page ?? "").trim();
         if (action === "create" && !page) {
           throw new Refused("name the page the frames go on");
         }
@@ -166,8 +168,8 @@ export const figmaWriteTools = (deps: {
         const raw = Array.isArray(input.frames) ? input.frames : [];
         const frames: Array<FrameSpec> = [];
         for (const f of raw as Array<Record<string, unknown>>) {
-          const name = String(f.name ?? "").trim();
-          const html = f.html ? String(f.html) : undefined;
+          const name = textValue.parse(f.name ?? "").trim();
+          const html = f.html ? textValue.parse(f.html) : undefined;
           if (!name) throw new Refused("each frame needs a name");
           if (html && html.length > MAX_HTML_CHARS) {
             throw new Refused(
@@ -176,7 +178,7 @@ export const figmaWriteTools = (deps: {
           }
           let image: FrameSpec["image"];
           if (f.imageRef) {
-            const ref = String(f.imageRef);
+            const ref = textValue.parse(f.imageRef);
             // Only the run's own pictures, as the image tool kept them.
             if (!ref.includes(`images/${assignment.assignmentId}/`)) {
               throw new Refused(

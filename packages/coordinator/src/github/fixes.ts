@@ -1,5 +1,6 @@
 import { fenceUntrusted } from "@kado/protocol";
 import {
+  sourceConfig,
   takeoverInstructions,
   type AssignmentRecord,
   type AttemptRecord,
@@ -35,30 +36,37 @@ const LOG_BYTES = 12_000;
 const LOG_TAIL = 150;
 const NOTABLE = /error|fail|✗|timed out|exception|panic/i;
 
-/** A required check that failed, and where Actions keeps its job and run. */
-export interface FailedCheck {
-  readonly name: string;
-  readonly jobId?: number;
-  readonly runId?: number;
-  readonly url?: string;
-  readonly startedAt?: string;
-}
+import type { FailedCheck } from "./validation";
+export type { FailedCheck } from "./validation";
 
 export type Decision = "fix" | "rerun" | "help";
 
 /**
- * The agent's last `Decision:` line, and its summary without that line.
- * No line reads as `fix`: changes without one are still a fix.
+ * The agent's last `Decision:` line outside fenced code blocks, and its
+ * summary without that line. Unrecognized or missing decisions return
+ * `decision: undefined` so callers fail closed instead of pushing changes.
  */
 export const decisionOf = (
   text: string,
 ): { decision?: Decision; reason?: string; summary: string } => {
   const lines = text.trimEnd().split("\n");
+  // Track which lines sit inside fenced code blocks so quoted examples are skipped.
+  const fenced = new Array<boolean>(lines.length).fill(false);
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*(?:```|~~~)/.test(lines[i])) {
+      fenced[i] = true;
+      inFence = !inFence;
+      continue;
+    }
+    fenced[i] = inFence;
+  }
   const parse = (line: string) =>
-    /^\s*\**Decision:?\**:?\s*`?(fix|rerun|help)`?\s*(?:[-:—,.]\s*)?(.*?)\s*$/i.exec(
+    /^\s*\**Decision(?::\**|\**:)\s*(?:\*\*|`)?(fix|rerun|help)(?:\*\*|`)?\s*(?:[-–—:,.]\s*)?(.*?)\s*$/i.exec(
       line,
     );
   for (let i = lines.length - 1; i >= 0; i--) {
+    if (fenced[i]) continue;
     const match = parse(lines[i]);
     if (!match) continue;
     const summary = lines
@@ -102,8 +110,23 @@ const list = (names: ReadonlyArray<string>) =>
 
 const short = (sha: string) => sha.slice(0, 7);
 
-/** Whether a check is the repository's PR title check, going by its name. */
-const isTitleCheck = (name: string): boolean => /title/i.test(name);
+/**
+ * Whether a check is a PR title check. Prefers explicitly configured check
+ * names when supplied, and falls back to PR-title-specific naming patterns
+ * (avoiding unrelated checks like "Subtitle rendering tests").
+ */
+export const isTitleCheck = (
+  name: string,
+  configured?: ReadonlyArray<string>,
+): boolean => {
+  if (configured?.length) {
+    const lower = name.toLowerCase();
+    return configured.some((c) => c.toLowerCase() === lower);
+  }
+  return /\b(?:pr|pull[- ]?request|semantic|conventional)\b.*\btitle\b|\btitle\b.*\b(?:check|lint|validat|policy|format)\b/i.test(
+    name,
+  );
+};
 
 /** What a fix run is asked to do, after the task's own instructions. */
 export const fixInstructions = (args: {
@@ -351,9 +374,9 @@ export class GitHubCheckFixes {
               headRef: pr.headRef,
               headSha: pr.sha,
               fixRun: run,
-              failedChecks: JSON.stringify(failed),
             },
           ),
+          failedChecks: failed,
         },
         title: first.title,
         instructions: ((text: string) =>
@@ -466,9 +489,7 @@ export class GitHubCheckFixes {
       return undefined;
     }
     const installationId = Number(c.installationId);
-    const failed = JSON.parse(
-      String(c.failedChecks ?? "[]"),
-    ) as Array<FailedCheck>;
+    const failed = sourceConfig(assignment.source).failedChecks ?? [];
     const names = failed.map((f) => f.name);
     const sha = String(c.headSha);
     const { decision, reason } = decisionOf(attempt?.result?.summary ?? "");
@@ -481,8 +502,7 @@ export class GitHubCheckFixes {
     if (
       assignment.state === "succeeded" &&
       attempt?.changesRef &&
-      decision !== "rerun" &&
-      decision !== "help"
+      decision === "fix"
     ) {
       const pushed = await push();
       if (!pushed) {
@@ -491,7 +511,7 @@ export class GitHubCheckFixes {
       }
       await save({ ...fix, pushed: [...fix.pushed, pushed] });
       // Only when the title check failed: otherwise a person's title stays.
-      if (names.some(isTitleCheck)) await retitle?.(reason);
+      if (names.some((n) => isTitleCheck(n))) await retitle?.(reason);
       // It needed a fix, so it wasn't a flake, whatever the notes said.
       if (this.memory) {
         for (const name of names) {
@@ -513,11 +533,11 @@ export class GitHubCheckFixes {
     // runs again on the same commit. With any other failure still red, the
     // normal paths below decide instead.
     if (
-      names.every(isTitleCheck) &&
+      names.length > 0 &&
+      names.every((n) => isTitleCheck(n)) &&
       assignment.state === "succeeded" &&
       !attempt?.changesRef &&
-      decision !== "rerun" &&
-      decision !== "help" &&
+      decision === "fix" &&
       retitle
     ) {
       const title = await retitle(reason);

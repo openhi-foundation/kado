@@ -5,23 +5,87 @@ import {
   prTitle,
   roleLine,
   secretValues,
-  type FileChange,
+  StoredChanges,
 } from "@kado/protocol";
+import type { JsonValue } from "@kado/protocol";
+import { z } from "zod";
 import type { ArtifactStore } from "../artifacts";
-import type {
-  AssignmentRecord,
-  AttemptRecord,
-  Coordinator,
-  SourceRef,
+import {
+  sourceConfig,
+  type AssignmentRecord,
+  type AttemptRecord,
+  type Coordinator,
+  type SourceRef,
 } from "../coordinator";
+import { CoordinatorError } from "../errors";
 import { withRunSecrets } from "../guard/outbound";
 import { notesOf } from "../memory";
 import { isJuniorRun } from "../roles";
 import type { SecretStore } from "../secrets";
-import { GitHubError, type GitHubApp } from "./app";
+import { GitHubError, isPermissionError, type GitHubApp } from "./app";
 import { branchName } from "./branch";
 import { FOLLOW_UP_DELAY_MS } from "./followups";
-import { checksOf, type Checks } from "./validation";
+import { pullFiles } from "./reviews";
+import { type Checks } from "./validation";
+
+const PullRequestSchema = z.looseObject({
+  number: z.int().positive(),
+  html_url: z.string().min(1),
+  state: z.string().optional(),
+  draft: z.boolean().optional(),
+  created_at: z.string().optional(),
+  title: z.string().optional(),
+  body: z.string().nullish(),
+  head: z
+    .looseObject({
+      ref: z.string().min(1),
+      sha: z.string().optional(),
+    })
+    .optional(),
+  base: z.looseObject({ ref: z.string().min(1) }).optional(),
+});
+
+const PullRequestListSchema = z.array(PullRequestSchema);
+
+const PullFileEntrySchema = z.looseObject({
+  filename: z.string().min(1),
+  status: z.string().optional(),
+});
+
+const CompareFilesSchema = z.looseObject({
+  files: z.array(PullFileEntrySchema).optional(),
+});
+
+const PullBodySchema = z.looseObject({
+  body: z.string().nullish(),
+  title: z.string().optional(),
+  state: z.string().optional(),
+  base: z.looseObject({ ref: z.string().min(1) }).optional(),
+});
+
+const RepoInfoSchema = z.looseObject({
+  default_branch: z.string().min(1),
+});
+
+const GitRefSchema = z.looseObject({
+  object: z.looseObject({ sha: z.string().min(1) }),
+});
+
+const GitCommitSchema = z.looseObject({
+  message: z.string(),
+  parents: z.array(z.looseObject({ sha: z.string().min(1) })).default([]),
+});
+
+type ParsedPullRequest = z.infer<typeof PullRequestSchema>;
+
+interface FileOverlap {
+  readonly number: number;
+  readonly url: string;
+  readonly files: ReadonlyArray<string>;
+}
+
+const MAX_COLLISION_FILE_CHECKS = 20;
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 
 /** What publishing needs to know about a task's repository, from any surface. */
 export interface PublishContext {
@@ -32,9 +96,16 @@ export interface PublishContext {
   readonly issueNumber?: number;
   /** Absent on tasks queued before boards existed. */
   readonly issueNodeId?: string;
+  /**
+   * Set when the PR is only a slice of the issue (a split): it says "For #N"
+   * rather than "Closes #N", so merging it doesn't close the issue.
+   */
+  readonly partial?: boolean;
   /** Where the request came from when it wasn't an issue, for the PR body. */
   readonly requestedIn?: string;
   readonly defaultBranch: string;
+  /** Explicit stacked PR base branch when different from `defaultBranch`. */
+  readonly baseBranch?: string;
   readonly branchTemplate: string;
   /** The title's type to the branch's, from the repository's file. */
   readonly branchTypes?: Record<string, string>;
@@ -52,15 +123,8 @@ export interface PublishContext {
   readonly onto?: { readonly pullNumber: number; readonly headRef: string };
 }
 
-interface ChangeSet {
-  readonly message: string;
-  readonly files: Array<FileChange>;
-  readonly baseSha: string;
-  readonly headSha: string;
-  readonly branch: string;
-  /** Commits the run merged in, per the worker. */
-  readonly mergedFrom?: Array<string>;
-}
+/** A run's changes as stored beside its bundle; see StoredChanges. */
+type ChangeSet = StoredChanges;
 
 export interface PullRequest {
   readonly number: number;
@@ -97,21 +161,24 @@ export const DEFAULT_BRANCH_TEMPLATE = "{type}/{slug}-{id}";
 /** A task's repository context, as the integration that took it stored it. */
 export const publishContextOf = (source: SourceRef): PublishContext => {
   const c = source.context ?? {};
+  const config = sourceConfig(source);
   return {
     installationId: Number(c.installationId),
     owner: String(c.owner),
     repo: String(c.repo),
     ...(c.issueNumber ? { issueNumber: Number(c.issueNumber) } : {}),
     issueNodeId: c.issueNodeId ? String(c.issueNodeId) : undefined,
+    ...(c.partial ? { partial: true } : {}),
     ...(c.requestedIn ? { requestedIn: String(c.requestedIn) } : {}),
     defaultBranch: String(c.defaultBranch),
+    ...(typeof c.baseBranch === "string" && c.baseBranch.trim()
+      ? { baseBranch: c.baseBranch.trim() }
+      : {}),
     branchTemplate: c.branchTemplate
       ? String(c.branchTemplate)
       : DEFAULT_BRANCH_TEMPLATE,
-    branchTypes: c.branchTypes
-      ? (JSON.parse(String(c.branchTypes)) as Record<string, string>)
-      : undefined,
-    checks: checksOf(c),
+    branchTypes: config.branchTypes,
+    checks: config.checks,
     ...(c.pullNumber
       ? { pullNumber: Number(c.pullNumber), headRef: String(c.headRef) }
       : {}),
@@ -165,6 +232,21 @@ export const provenance = (attempt: AttemptRecord) => {
   ].join("\n");
 };
 
+const overlapLines = (overlaps: ReadonlyArray<FileOverlap>): Array<string> =>
+  overlaps.length
+    ? [
+        "**Potential overlap:** touches files also changed in open PRs:",
+        ...overlaps.map(
+          (o) =>
+            `- PR #${o.number}: ${o.files
+              .slice(0, 5)
+              .map((f) => `\`${f}\``)
+              .join(", ")}`,
+        ),
+        "",
+      ]
+    : [];
+
 /**
  * A PR's description: where the work came from, what the run said (its
  * `PR description:` when it wrote one), and what the repository is missing.
@@ -173,6 +255,7 @@ const pullBody = (
   context: PublishContext,
   attempt: AttemptRecord,
   ontoFailed = false,
+  overlaps: ReadonlyArray<FileOverlap> = [],
 ): string => {
   const {
     setup,
@@ -181,9 +264,22 @@ const pullBody = (
     description: noted,
   } = notesOf(attempt.result?.summary ?? "");
   const description = attempt.result?.description ?? noted;
+  // A PR that completes its issue closes it on merge; a slice only refers to
+  // it. The description is the run's own text, so it may already close it.
+  const closes = `Closes #${context.issueNumber}`;
+  const closing =
+    context.issueNumber !== undefined &&
+    !context.partial &&
+    !new RegExp(`\\bcloses ${closes.slice(7)}(?!\\d)`, "i").test(
+      description ?? "",
+    );
   return [
     context.issueNumber
-      ? `For #${context.issueNumber}.`
+      ? context.partial
+        ? `For #${context.issueNumber}.`
+        : closing
+          ? `${closes}.`
+          : `For #${context.issueNumber}.`
       : `Requested ${context.requestedIn ?? "outside GitHub"}.`,
     "",
     ...(ontoFailed
@@ -192,6 +288,7 @@ const pullBody = (
           "",
         ]
       : []),
+    ...overlapLines(overlaps),
     // The agent's notes go to operators, not into the PR.
     description || summary || "(no summary from the agent)",
     "",
@@ -255,6 +352,8 @@ export class GitHubPublisher {
     private readonly app: GitHubApp,
     private readonly coordinator: Coordinator,
     private readonly artifacts: ArtifactStore,
+    private readonly log: (line: Record<string, unknown>) => void = (line) =>
+      console.log(JSON.stringify(line)),
   ) {}
 
   /** The organization's logins, so a build with the browser can't publish one. */
@@ -326,11 +425,44 @@ export class GitHubPublisher {
       context.branchTypes,
     );
     const head = `${context.owner}:${branch}`;
-    const existing = await call<Array<PullRequest>>(
-      "GET",
-      `/pulls?state=all&head=${encodeURIComponent(head)}`,
+    const existing = PullRequestListSchema.parse(
+      await call<unknown>(
+        "GET",
+        `/pulls?state=all&head=${encodeURIComponent(head)}`,
+      ),
     );
-    if (existing.length > 0) return existing[0];
+    if (existing.length > 0) {
+      const pullRequest = existing[0];
+      const repository = `${context.owner}/${context.repo}`;
+      if (
+        assignment.state === "succeeded" &&
+        !(await this.coordinator.getPullRequest(repository, pullRequest.number))
+      ) {
+        await this.registerPullRequest(
+          context,
+          assignment,
+          attempt,
+          pullRequest,
+          changesRef,
+        );
+      }
+      return pullRequest;
+    }
+
+    const targetBase = this.resolveTargetBase(
+      context,
+      assignment,
+      changesRef,
+      ontoFailed,
+    );
+    const overlaps = await this.detectOpenPullCollisions({
+      call,
+      context,
+      assignment,
+      branch,
+      targetBase,
+      changes,
+    });
 
     const commit = await this.commitOn(call, context, changes);
     try {
@@ -349,7 +481,7 @@ export class GitHubPublisher {
     }
 
     const result = attempt.result!;
-    const body = pullBody(context, attempt, ontoFailed);
+    const body = pullBody(context, attempt, ontoFailed, overlaps);
 
     // A draft until its required checks pass. Only an explicit opt-out
     // opens ready, and that PR says it isn't validated.
@@ -358,25 +490,218 @@ export class GitHubPublisher {
       notesOf(result.summary ?? "").notRun.length > 0;
     let pullRequest: PullRequest;
     try {
-      pullRequest = await call<PullRequest>("POST", "/pulls", {
-        title: titleFor(
-          prTitle(attempt.result?.title, assignment.title),
-          context.branchTypes,
-        ),
-        head: branch,
-        base: context.defaultBranch,
-        body,
-        draft,
-      });
+      pullRequest = PullRequestSchema.parse(
+        await call<unknown>("POST", "/pulls", {
+          title: titleFor(
+            prTitle(attempt.result?.title, assignment.title),
+            context.branchTypes,
+          ),
+          head: branch,
+          base: targetBase,
+          body,
+          draft,
+        }),
+      );
     } catch (error) {
       if (!(error instanceof GitHubError && error.status === 422)) throw error;
-      const [found] = await call<Array<PullRequest>>(
-        "GET",
-        `/pulls?state=all&head=${encodeURIComponent(head)}`,
+      const [found] = PullRequestListSchema.parse(
+        await call<unknown>(
+          "GET",
+          `/pulls?state=all&head=${encodeURIComponent(head)}`,
+        ),
       );
       if (!found) throw error;
       pullRequest = found;
     }
+    await this.registerPullRequest(
+      context,
+      assignment,
+      attempt,
+      pullRequest,
+      changesRef,
+    );
+    return pullRequest;
+  }
+
+  /**
+   * Preserve stacked PR base branches (`baseBranch`, `onto.headRef`, or a
+   * non-SHA stacked `assignment.baseRef`) instead of resetting to default.
+   */
+  private resolveTargetBase(
+    context: PublishContext,
+    assignment: AssignmentRecord,
+    changesRef: string | undefined,
+    ontoFailed: boolean,
+  ): string {
+    if (context.baseBranch) {
+      return context.baseBranch;
+    }
+    if (ontoFailed && context.onto?.headRef) {
+      return context.onto.headRef;
+    }
+    const baseRef = assignment.baseRef?.trim();
+    if (
+      !changesRef &&
+      !context.onto &&
+      baseRef &&
+      baseRef !== "HEAD" &&
+      !COMMIT_SHA_RE.test(baseRef) &&
+      baseRef !== context.defaultBranch
+    ) {
+      return baseRef;
+    }
+    return context.defaultBranch;
+  }
+
+  /** Fetch all open PRs in the repository across paginated GitHub responses. */
+  private async fetchOpenPulls(
+    call: ReturnType<GitHubPublisher["repoCall"]>,
+  ): Promise<Array<ParsedPullRequest>> {
+    const all: Array<ParsedPullRequest> = [];
+    for (let page = 1; page <= 30; page++) {
+      const batch = PullRequestListSchema.parse(
+        await call<unknown>(
+          "GET",
+          `/pulls?state=open&per_page=100&page=${page}`,
+        ),
+      );
+      all.push(...batch);
+      if (batch.length < 100) {
+        break;
+      }
+    }
+    return all;
+  }
+
+  /**
+   * Check live open PRs before creating a branch/PR: abort duplicates for the
+   * same task/branch/issue, and surface overlapping changed files cleanly.
+   */
+  private async detectOpenPullCollisions(args: {
+    readonly call: ReturnType<GitHubPublisher["repoCall"]>;
+    readonly context: PublishContext;
+    readonly assignment: AssignmentRecord;
+    readonly branch: string;
+    readonly targetBase: string;
+    readonly changes: ChangeSet;
+  }): Promise<Array<FileOverlap>> {
+    const { call, context, assignment, branch, targetBase, changes } = args;
+    const repository = `${context.owner}/${context.repo}`;
+    const openPulls = await this.fetchOpenPulls(call);
+    const candidates = openPulls.filter(
+      (pr) =>
+        pr.head?.ref !== branch &&
+        pr.number !== context.onto?.pullNumber &&
+        pr.head?.ref !== targetBase,
+    );
+    const duplicate = await this.findDuplicateOpenPull(
+      repository,
+      assignment.taskId,
+      context,
+      candidates,
+    );
+    if (duplicate) {
+      this.log({
+        msg: "kado.pr_collision_detected",
+        kind: "duplicate",
+        repository,
+        taskId: assignment.taskId,
+        branch,
+        existingPullNumber: duplicate.number,
+        existingPullUrl: duplicate.html_url,
+      });
+      throw new CoordinatorError(
+        "conflict",
+        `Open PR #${duplicate.number} (${duplicate.html_url}) already exists for this task/branch.`,
+      );
+    }
+    const overlaps = await this.findFileOverlaps(
+      call,
+      candidates,
+      targetBase,
+      changes.files.map((f) => f.path),
+    );
+    if (overlaps.length > 0) {
+      this.log({
+        msg: "kado.pr_collision_detected",
+        kind: "file_overlap",
+        repository,
+        taskId: assignment.taskId,
+        branch,
+        overlaps,
+      });
+    }
+    return overlaps;
+  }
+
+  private async findDuplicateOpenPull(
+    repository: string,
+    taskId: string,
+    context: PublishContext,
+    candidates: ReadonlyArray<ParsedPullRequest>,
+  ): Promise<ParsedPullRequest | undefined> {
+    const byNumber = new Map(candidates.map((pr) => [pr.number, pr]));
+    const tracked = await this.coordinator.listPullRequests();
+    for (const record of tracked) {
+      if (record.done || record.repository !== repository) {
+        continue;
+      }
+      if (record.taskId !== taskId) {
+        continue;
+      }
+      const live = byNumber.get(record.number);
+      if (live) {
+        return live;
+      }
+    }
+    if (context.partial || context.issueNumber === undefined) {
+      return undefined;
+    }
+    const closesIssue = new RegExp(
+      `\\b(?:closes|fixes|resolves)\\s+#${context.issueNumber}(?!\\d)`,
+      "i",
+    );
+    return candidates.find((pr) => closesIssue.test(pr.body ?? ""));
+  }
+
+  private async findFileOverlaps(
+    call: ReturnType<GitHubPublisher["repoCall"]>,
+    candidates: ReadonlyArray<ParsedPullRequest>,
+    targetBase: string,
+    paths: ReadonlyArray<string>,
+  ): Promise<Array<FileOverlap>> {
+    if (paths.length === 0 || candidates.length === 0) {
+      return [];
+    }
+    const mine = new Set(paths);
+    const ordered = [...candidates].sort(
+      (a, b) =>
+        Number(b.base?.ref === targetBase) - Number(a.base?.ref === targetBase),
+    );
+    const overlaps: Array<FileOverlap> = [];
+    for (const pr of ordered.slice(0, MAX_COLLISION_FILE_CHECKS)) {
+      const files = await pullFiles(
+        <T>(path: string) => call<T>("GET", path),
+        pr.number,
+      );
+      const shared = files
+        .map((f) => f.filename)
+        .filter((name) => mine.has(name));
+      if (shared.length > 0) {
+        overlaps.push({ number: pr.number, url: pr.html_url, files: shared });
+      }
+    }
+    return overlaps;
+  }
+
+  private async registerPullRequest(
+    context: PublishContext,
+    assignment: AssignmentRecord,
+    attempt: AttemptRecord,
+    pullRequest: PullRequest,
+    changesRef?: string,
+  ): Promise<void> {
+    const result = attempt.result;
     // The task's own PR; a workspace repository's is linked from it.
     if (!changesRef) {
       await this.coordinator.setTaskReply(
@@ -388,7 +713,7 @@ export class GitHubPublisher {
     }
     // Finished work gets validated; a failed attempt's draft stays a draft.
     if (assignment.state === "succeeded") {
-      const { reviewers, notRun } = notesOf(result.summary ?? "");
+      const { reviewers, notRun } = notesOf(result?.summary ?? "");
       await this.coordinator.putPullRequest({
         repository: `${context.owner}/${context.repo}`,
         number: pullRequest.number,
@@ -422,7 +747,6 @@ export class GitHubPublisher {
           : {}),
       });
     }
-    return pullRequest;
   }
 
   /**
@@ -530,13 +854,16 @@ export class GitHubPublisher {
     const pushed = await this.pushMerging(
       { ...context, headRef },
       attempt,
-    ).catch((error) => {
+    ).catch((error: unknown) => {
+      if (isPermissionError(error) || error instanceof z.ZodError) throw error;
       if (error instanceof GitHubError) return undefined;
       throw error;
     });
     if (!pushed) return undefined;
     const call = this.repoCall(context);
-    const pull = await call<PullRequest>("GET", `/pulls/${pullNumber}`);
+    const pull = PullRequestSchema.parse(
+      await call<unknown>("GET", `/pulls/${pullNumber}`),
+    );
     // Recorded first, so a retry finds the push even if the comment fails.
     await this.coordinator.setTaskReply(
       assignment.taskId,
@@ -605,13 +932,9 @@ export class GitHubPublisher {
       return false;
     }
     if (!description) return false;
+    const rawPull = await call<unknown>("GET", `/pulls/${number}`);
     const current =
-      (
-        await call<{ body?: string | null } | undefined>(
-          "GET",
-          `/pulls/${number}`,
-        )
-      )?.body ?? "";
+      rawPull === undefined ? "" : (PullBodySchema.parse(rawPull).body ?? "");
     // A note about the description isn't one: a run that wrote a line or
     // two after `PR description:` on a PR with a real description leaves it
     // alone, and its words go on the PR as a comment.
@@ -663,7 +986,12 @@ export class GitHubPublisher {
           unverified: notRun.slice(0, 10),
         },
       )
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        if (isPermissionError(error) || error instanceof z.ZodError) {
+          throw error;
+        }
+        return undefined;
+      });
   }
 
   /**
@@ -685,9 +1013,9 @@ export class GitHubPublisher {
     if (!given || isCutTitle(given)) return undefined;
     const title = titleFor(given, context.branchTypes).slice(0, 256);
     const call = this.repoCall(context);
-    const current = (
-      await call<{ title?: string } | undefined>("GET", `/pulls/${number}`)
-    )?.title;
+    const rawPull = await call<unknown>("GET", `/pulls/${number}`);
+    const current =
+      rawPull === undefined ? undefined : PullBodySchema.parse(rawPull).title;
     if (current === title) return undefined;
     await call("PATCH", `/pulls/${number}`, { title });
     await call("POST", `/issues/${number}/comments`, {
@@ -724,14 +1052,12 @@ export class GitHubPublisher {
       return { sha: commit, merged };
     } catch (error) {
       if (!(error instanceof GitHubError && error.status === 422)) throw error;
-      const ref = await call<{ object: { sha: string } }>(
-        "GET",
-        `/git/ref/heads/${context.headRef}`,
+      const ref = GitRefSchema.parse(
+        await call<unknown>("GET", `/git/ref/heads/${context.headRef}`),
       );
-      const head = await call<{
-        message: string;
-        parents: Array<{ sha: string }>;
-      }>("GET", `/git/commits/${ref.object.sha}`);
+      const head = GitCommitSchema.parse(
+        await call<unknown>("GET", `/git/commits/${ref.object.sha}`),
+      );
       if (head.message.includes(attempt.attemptId)) {
         return { sha: ref.object.sha, merged };
       }
@@ -779,10 +1105,16 @@ export class GitHubPublisher {
     if (parents.length !== 2 || parents[0]?.sha !== changes.baseSha) {
       return undefined;
     }
-    const compare = await call<{ files?: Array<{ filename: string }> }>(
+    const compare = await call<unknown>(
       "GET",
       `/compare/${changes.baseSha}...${headSha}`,
-    ).catch(() => undefined);
+    )
+      .then((raw) => CompareFilesSchema.parse(raw))
+      .catch((error: unknown) => {
+        if (isPermissionError(error) || error instanceof z.ZodError)
+          throw error;
+        return undefined;
+      });
     const touched = compare?.files;
     // The compare API lists at most 300 files; past that, don't guess.
     if (!touched || touched.length >= 300) return undefined;
@@ -855,14 +1187,14 @@ export class GitHubPublisher {
       ?.settings;
     const defaultBranch =
       settings?.base ??
-      (
-        await this.app.request<{ default_branch: string }>(
+      RepoInfoSchema.parse(
+        await this.app.request<unknown>(
           installationId,
           "GET",
           `/repos/${repository}`,
           undefined,
           repo,
-        )
+        ),
       ).default_branch;
     return {
       installationId,
@@ -892,12 +1224,14 @@ export class GitHubPublisher {
       const installationId =
         pr.installationId ?? (await this.app.installationFor(owner));
       const path = `/repos/${repository}/pulls/${number}`;
-      const current = await this.app.request<{ body?: string | null }>(
-        installationId,
-        "GET",
-        path,
-        undefined,
-        repo,
+      const current = PullBodySchema.parse(
+        await this.app.request<unknown>(
+          installationId,
+          "GET",
+          path,
+          undefined,
+          repo,
+        ),
       );
       if (current.body?.includes(SIBLINGS)) continue;
       const others = pulls.filter((p) => p !== pr).map((p) => p.ref);
@@ -917,16 +1251,18 @@ export class GitHubPublisher {
     attempt: AttemptRecord,
     changesRef?: string,
   ): Promise<ChangeSet> {
-    return JSON.parse(
-      (await this.artifacts.get(changesRef ?? attempt.changesRef!)).toString(
-        "utf8",
+    return StoredChanges.parse(
+      JSON.parse(
+        (await this.artifacts.get(changesRef ?? attempt.changesRef!)).toString(
+          "utf8",
+        ),
       ),
-    ) as ChangeSet;
+    );
   }
 
   private repoCall(context: PublishContext) {
     const repoPath = `/repos/${context.owner}/${context.repo}`;
-    return <T>(method: string, path: string, body?: unknown) =>
+    return <T>(method: string, path: string, body?: JsonValue) =>
       this.app.request<T>(
         context.installationId,
         method,

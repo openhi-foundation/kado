@@ -1,8 +1,9 @@
 import type { AgentAdapter, Discovery } from "./adapter";
-import { ClaudeCodeAdapter, type ClaudeCodeConfig } from "./claude-code";
-import { CodexAdapter, type CodexConfig } from "./codex";
+import { z } from "zod";
+import { ClaudeCodeAdapter, ClaudeCodeConfig } from "./claude-code";
+import { CodexAdapter, CodexConfig } from "./codex";
 import { FakeAgent } from "./fake";
-import { OpenCodeAdapter, type OpenCodeConfig } from "./opencode";
+import { OpenCodeAdapter, OpenCodeConfig } from "./opencode";
 
 export interface DiscoveredAgent {
   readonly adapter: AgentAdapter;
@@ -19,13 +20,16 @@ export class AdapterRegistry {
   public constructor(
     adapters: ReadonlyArray<AgentAdapter> = [new FakeAgent()],
   ) {
-    for (const adapter of adapters) this.register(adapter);
+    for (const adapter of adapters) {
+      this.register(adapter);
+    }
   }
 
   public register(adapter: AgentAdapter): void {
     if (this.adapters.has(adapter.id)) {
       throw new Error(`adapter ${adapter.id} is already registered`);
     }
+
     this.adapters.set(adapter.id, adapter);
   }
 
@@ -52,11 +56,13 @@ export class AdapterRegistry {
   }
 }
 
-export interface AgentsConfig {
-  readonly claude?: ClaudeCodeConfig;
-  readonly codex?: CodexConfig;
-  readonly opencode?: OpenCodeConfig;
-}
+/** Worker adapter configurations; fails closed on unknown adapter keys. */
+export const AgentsConfig = z.strictObject({
+  claude: ClaudeCodeConfig.optional(),
+  codex: CodexConfig.optional(),
+  opencode: OpenCodeConfig.optional(),
+});
+export type AgentsConfig = z.infer<typeof AgentsConfig>;
 
 /**
  * The adapters a real worker offers, in preference order when an assignment

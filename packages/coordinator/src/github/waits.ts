@@ -153,7 +153,9 @@ export class DependencyWaits {
     // It all landed, but the card stays in the ready column until the
     // working column has room, counting what this pass already resumed.
     const owner = String(task.source.context?.owner ?? "").toLowerCase();
-    const room = owner ? await this.coordinator.drinking(owner) : undefined;
+    const room = owner
+      ? await this.coordinator.pools.drinking(owner)
+      : undefined;
     if (room && room.used + (started.get(owner) ?? 0) >= room.limit) {
       if (!waiting.landed) {
         await this.coordinator.markWaitLanded(taskId, waiting.assignmentId);

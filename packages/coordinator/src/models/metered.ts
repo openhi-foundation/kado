@@ -1,4 +1,4 @@
-import type { Usage } from "@kado/protocol";
+import type { JsonValue, Usage } from "@kado/protocol";
 import { usageOf } from "./pricing";
 import type { ChatModel } from "../assistant/model";
 
@@ -25,8 +25,8 @@ export type ModelFor = (use: ModelUse) => Promise<ChatModel | undefined>;
 export const metered = (
   model: ChatModel,
   use: ModelUse,
-  count: (use: ModelUse, usage: Usage) => Promise<unknown>,
-  log: (line: Record<string, unknown>) => void = (line) =>
+  count: (use: ModelUse, usage: Usage) => Promise<void>,
+  log: (line: Record<string, JsonValue>) => void = (line) =>
     console.log(JSON.stringify(line)),
 ): ChatModel => ({
   ...(model.modelId ? { modelId: model.modelId } : {}),

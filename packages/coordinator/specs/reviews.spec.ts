@@ -2,13 +2,18 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "bun:test";
+import { z } from "zod";
 import {
+  CoordinatorError,
   FileArtifactStore,
   GitHubDeliveryTarget,
+  GitHubError,
   postReview,
+  pullFiles,
   REVIEW,
   reviewOf,
   reviewTask,
+  verifyPullHeadForReview,
   type Coordinator,
   type GitHubApp,
 } from "../src";
@@ -18,7 +23,9 @@ describe("reviews", () => {
     expect(REVIEW.test(" review this please")).toBe(true);
     expect(REVIEW.test("can you review?")).toBe(true);
     expect(REVIEW.test("please review")).toBe(true);
+    expect(REVIEW.test("review this PR")).toBe(true);
     expect(REVIEW.test("fix the review comments")).toBe(false);
+    expect(REVIEW.test("review comments from Alice need fixing")).toBe(false);
   });
 
   it("become a task with the PR's head checked out and its diff to read", async () => {
@@ -107,10 +114,15 @@ describe("reviews", () => {
       "```",
     ].join("\n");
     expect(reviewOf(message)).toEqual({
+      structured: true,
       summary: "Mostly good; one bug.",
       comments: [{ path: "src/a.ts", line: 3, body: "Off by one." }],
     });
-    expect(reviewOf("LGTM")).toEqual({ summary: "LGTM", comments: [] });
+    expect(reviewOf("LGTM")).toEqual({
+      structured: false,
+      summary: "LGTM",
+      comments: [],
+    });
   });
 
   it("are always posted as a comment, and move unplaceable lines into the summary", async () => {
@@ -146,6 +158,9 @@ describe("reviews", () => {
         path: string,
         body?: unknown,
       ) => {
+        if (method === "GET" && path.endsWith("/pulls/5")) {
+          return { state: "open", head: { sha: "abc" } };
+        }
         if (path.endsWith("/reviews")) {
           throw new Error("422 commit_id is stale");
         }
@@ -197,5 +212,120 @@ describe("reviews", () => {
         body: { body: "One bug.\n\n- `a.ts` line 3: Off by one." },
       },
     ]);
+  });
+
+  it("aborts postReview and delivery when headSha moved or PR closed concurrently", async () => {
+    const movedCalls: Array<{ method: string; path: string }> = [];
+    await expect(
+      verifyPullHeadForReview(
+        async () => ({ state: "open", head: { sha: "newer" } }),
+        5,
+        "abc",
+      ),
+    ).rejects.toThrow(CoordinatorError);
+
+    await expect(
+      postReview(
+        async (method, path) => {
+          movedCalls.push({ method, path });
+          return { state: "closed", head: { sha: "abc" } };
+        },
+        5,
+        "abc",
+        { summary: "Looks good", comments: [] },
+        { verify: true },
+      ),
+    ).rejects.toThrow(CoordinatorError);
+    expect(movedCalls.some((c) => c.method === "POST")).toBe(false);
+
+    const deliveryPosts: Array<{ path: string }> = [];
+    const app = {
+      servesRepository: () => true,
+      request: async (_i: number, method: string, path: string) => {
+        if (method === "GET" && path.endsWith("/pulls/5")) {
+          return { state: "open", head: { sha: "moved_sha" } };
+        }
+        deliveryPosts.push({ path });
+        return {};
+      },
+    } as unknown as GitHubApp;
+    const target = new GitHubDeliveryTarget(
+      app,
+      {
+        getAssignment: async () => ({
+          assignmentId: "asg_r",
+          state: "succeeded",
+          currentAttemptId: "att_r",
+          source: { context: { review: 1, pullNumber: 5, headSha: "abc" } },
+        }),
+        getAttempt: async () => ({
+          result: { kind: "no_changes", summary: "Stale review." },
+        }),
+        claimEvent: async () => true,
+      } as unknown as Coordinator,
+      new FileArtifactStore(await mkdtemp(join(tmpdir(), "kado-art-"))),
+    );
+    await expect(
+      target.deliver({
+        outboxId: "o",
+        taskId: "t",
+        assignmentId: "asg_r",
+        state: "succeeded",
+        source: {
+          kind: "github",
+          context: {
+            installationId: 1,
+            owner: "acme",
+            repo: "app",
+            defaultBranch: "main",
+            review: 1,
+            pullNumber: 5,
+          },
+        },
+      } as never),
+    ).rejects.toThrow(CoordinatorError);
+    expect(deliveryPosts).toEqual([]);
+  });
+
+  it("fails closed on malformed payloads, non-open reviewTask PRs, and 403 errors", async () => {
+    await expect(
+      pullFiles(async () => ({ bad: true }) as never, 5),
+    ).rejects.toThrow(z.ZodError);
+    await expect(
+      pullFiles(async () => {
+        throw new GitHubError(403, "Forbidden");
+      }, 5),
+    ).rejects.toThrow(GitHubError);
+    await expect(
+      reviewTask({
+        get: async <T>() =>
+          ({
+            title: "Closed",
+            html_url: "https://github.com/acme/app/pull/5",
+            state: "closed",
+            head: { sha: "c".repeat(40), ref: "fix/it" },
+            base: { ref: "main" },
+          }) as T,
+        installationId: 1,
+        owner: "acme",
+        repo: "app",
+        number: 5,
+        requestedBy: "kay",
+        deliveryId: "d3",
+      }),
+    ).rejects.toThrow(CoordinatorError);
+    await expect(
+      postReview(
+        async () => {
+          throw new GitHubError(403, "Forbidden");
+        },
+        5,
+        "abc",
+        {
+          summary: "Note",
+          comments: [{ path: "a.ts", line: 1, body: "bug" }],
+        },
+      ),
+    ).rejects.toThrow(GitHubError);
   });
 });

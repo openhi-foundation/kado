@@ -6,19 +6,26 @@ import {
   PutCommand,
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
-import type {
-  ApproveJoinBody,
-  DeviceStartResponse,
-  DeviceTokenResponse,
-  JoinRequestBody,
-  JoinRequestView,
-  JoinResult,
+import {
+  JOIN_STATUSES,
   ModelSize,
-  PoolChoice,
+  Versions,
+  type ApproveJoinBody,
+  type DeviceStartResponse,
+  type DeviceTokenResponse,
+  type JoinRequestBody,
+  type JoinRequestView,
+  type JoinResult,
+  type PoolChoice,
 } from "@kado/protocol";
+import { z } from "zod";
 import type { Coordinator } from "./coordinator";
 import { CoordinatorError, isConditionalFailure } from "./errors";
-import { ExchangeVerifier, exchangeConfigured, isExchangeToken } from "./exchange";
+import {
+  ExchangeVerifier,
+  exchangeConfigured,
+  isExchangeToken,
+} from "./exchange";
 import type { GitHubApp } from "./github/app";
 import { GitHubError } from "./github/app";
 import {
@@ -29,7 +36,7 @@ import {
   sha256,
   signState,
 } from "./ids";
-import { itemsOfType, key } from "./table";
+import { itemsOfType, key, storedRecord, storedRecords } from "./table";
 
 /** A sign-in from the CLI waits this long for the person to finish it. */
 export const DEVICE_LOGIN_TTL_MS = 15 * 60_000;
@@ -98,6 +105,18 @@ export const orgRoleCheck =
     }
   };
 
+/** Whether the Kado App is installed on an owner. */
+export const orgInstalledCheck =
+  (app: GitHubApp) =>
+  async (owner: string): Promise<boolean> => {
+    try {
+      await app.installationFor(owner);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
 /** The GitHub OAuth sign-in a browser goes through. */
 export interface BrowserSignIn {
   url(state: string): string;
@@ -113,6 +132,8 @@ export interface CliAccessOptions {
   /** Signs the sign-in's OAuth state; any server-side secret. */
   readonly stateKey: string;
   readonly role: OrgRoleCheck;
+  /** Whether the Kado App is installed on an owner; without it, no GitHub-only org counts as served. */
+  readonly installed?: (owner: string) => Promise<boolean>;
   /** Accepts OpenHI Gateway exchange JWTs as bearer tokens; off unless given or `KADO_OPENHI_JWKS_URL` is set. */
   readonly exchange?: ExchangeVerifier;
   /** Tells an organization's people a request is waiting, where it can. */
@@ -143,10 +164,31 @@ export interface Session {
   readonly login: string;
 }
 
-interface JoinItem extends Omit<JoinRequestView, "owners"> {
-  readonly versions: JoinRequestBody["versions"];
-  readonly owners: Array<string>;
-}
+/**
+ * A join request as stored: what the view shows, and the computer's
+ * versions. Rows from before sizes and local were asked lack them.
+ */
+const JoinItem = z.object({
+  requestId: z.string(),
+  login: z.string(),
+  pool: z.string(),
+  owners: z.array(z.string()),
+  sizes: z.array(ModelSize).optional(),
+  local: z.boolean().optional(),
+  localModel: z.string().optional(),
+  machineName: z.string(),
+  platform: z.string(),
+  versions: Versions,
+  status: z.enum(JOIN_STATUSES),
+  createdAt: z.string(),
+  decidedBy: z.string().optional(),
+  decidedAt: z.string().optional(),
+  workerId: z.string().optional(),
+});
+type JoinItem = z.infer<typeof JoinItem>;
+
+const readJoin = storedRecord(JoinItem, "join request");
+const readJoins = storedRecords(JoinItem, "join request");
 
 const html = (text: string) =>
   text.replace(
@@ -249,7 +291,7 @@ export class CliAccess {
     const login = await this.getDeviceLogin(code);
     if (!login || login.status !== "pending") {
       return form(
-        "<p>That code has expired or was already used. Run <code>kado auth login</code> again.</p>",
+        "<p>That code has expired or was already used. Run <code>kado login</code> again.</p>",
       );
     }
     const state = signState(
@@ -286,7 +328,7 @@ export class CliAccess {
     );
     const code = payload?.kind === "cli" ? payload.code : undefined;
     if (!code) {
-      return page(400, "Sign-in expired", "<p>Run kado auth login again.</p>");
+      return page(400, "Sign-in expired", "<p>Run kado login again.</p>");
     }
     if (!query.code) {
       return page(400, "Sign-in canceled", "<p>Nothing was signed in.</p>");
@@ -314,7 +356,7 @@ export class CliAccess {
         return page(
           400,
           "Sign-in expired",
-          "<p>That sign-in expired or was already used. Run kado auth login again.</p>",
+          "<p>That sign-in expired or was already used. Run <code>kado login</code> again.</p>",
         );
       }
       throw error;
@@ -340,7 +382,7 @@ export class CliAccess {
     if (login.expiresAt <= this.now().toISOString()) {
       throw new CoordinatorError(
         "bad_request",
-        "the sign-in expired; run kado auth login again",
+        "the sign-in expired; run kado login again",
       );
     }
     if (login.status !== "approved" || !login.login) {
@@ -401,7 +443,7 @@ export class CliAccess {
     if (session.expiresAt <= this.now().toISOString()) {
       throw new CoordinatorError(
         "unauthorized",
-        "the session expired; run kado auth login",
+        "the session expired; run kado login",
       );
     }
     return { sessionId: session.sessionId, login: session.login };
@@ -419,6 +461,16 @@ export class CliAccess {
   /* -------------------------------------------------------------------- */
   /* Joining a pool                                                       */
   /* -------------------------------------------------------------------- */
+
+  /** Whether the Kado App is installed on an owner, so Kado serves it. */
+  public installed(owner: string): Promise<boolean> {
+    return this.options.installed?.(owner) ?? Promise.resolve(false);
+  }
+
+  /** A person's standing in an organization. */
+  public roleOf(owner: string, login: string): Promise<OrgRole> {
+    return this.options.role(owner, login);
+  }
 
   /** Pools whose organizations this person belongs to, and where they're admin. */
   public async pools(login: string): Promise<Array<PoolChoice>> {
@@ -517,7 +569,11 @@ export class CliAccess {
     try {
       const enrolled = await this.options.coordinator.enrollMember(
         request,
-        { pool: request.pool, sizes: sizesOf(request), local: request.local },
+        {
+          pool: request.pool,
+          sizes: sizesOf(request),
+          local: request.local !== false,
+        },
         request.decidedBy ?? login,
       );
       await this.options.client.send(
@@ -533,7 +589,7 @@ export class CliAccess {
         ...enrolled,
         pool: request.pool,
         sizes: sizesOf(request),
-        local: request.local,
+        local: request.local !== false,
       };
     } catch (error) {
       await this.transition(requestId, "enrolled", "approved", {}).catch(
@@ -616,12 +672,12 @@ export class CliAccess {
   private async poolOwners(): Promise<Map<string, Array<string>>> {
     const c = this.options.coordinator;
     const active = new Set(
-      (await c.listPools())
+      (await c.pools.list())
         .filter((p) => p.status === "active")
         .map((p) => p.poolId),
     );
     const found = new Map<string, Array<string>>();
-    for (const owner of await c.listOwners()) {
+    for (const owner of await c.pools.listOwners()) {
       for (const pool of new Set([
         owner.poolId,
         ...Object.values(owner.sizes ?? {}),
@@ -676,15 +732,17 @@ export class CliAccess {
         Key: key.joinRequest(requestId),
       }),
     );
-    return Item as JoinItem | undefined;
+    return Item ? readJoin(Item) : undefined;
   }
 
   private async listJoins(): Promise<Array<JoinItem>> {
-    const items = (await itemsOfType(
-      this.options.client,
-      this.options.tableName,
-      "join_request",
-    )) as unknown as Array<JoinItem>;
+    const items = readJoins(
+      await itemsOfType(
+        this.options.client,
+        this.options.tableName,
+        "join_request",
+      ),
+    );
     return items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { App } from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import { describe, expect, it } from "bun:test";
+import { z } from "zod";
 import {
   DEFAULT_EGRESS,
   parseEgressSettings,
@@ -93,9 +94,16 @@ describe("kado:egress settings", () => {
     "puts dev and prod on the proxy, logging only",
     () => {
       for (const name of ["dev", "prod"]) {
-        const stage = JSON.parse(
-          readFileSync(join(__dirname, "..", "stages", `${name}.json`), "utf8"),
-        ) as Record<string, unknown>;
+        const stage = z
+          .record(z.string(), z.unknown())
+          .parse(
+            JSON.parse(
+              readFileSync(
+                join(__dirname, "..", "stages", `${name}.json`),
+                "utf8",
+              ),
+            ),
+          );
         expect(parseEgressSettings(stage["kado:egress"])).toMatchObject({
           mode: "proxy",
           enforce: false,

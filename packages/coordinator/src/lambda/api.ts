@@ -4,15 +4,17 @@ import type {
   APIGatewayProxyStructuredResultV2,
 } from "aws-lambda";
 import { Router } from "../router";
-import { installGfl } from "../workflows/gfl-loader";
+import { textValue } from "../text";
 import {
   getAccess,
   getAdminToken,
   getAssistantToolHost,
   getBoards,
   getChat,
+  getMcp,
   getCheckout,
   getCoordinator,
+  getEngineCards,
   getGuardReviewer,
   getIntegrations,
   getMembers,
@@ -22,6 +24,7 @@ import {
   getSecrets,
   loadDecoyKey,
 } from "./runtime";
+import { installGfl } from "../workflows/gfl-loader";
 
 installGfl();
 
@@ -29,8 +32,9 @@ const sqs = new SQSClient({});
 
 let router: Promise<Router> | undefined;
 
-const buildRouter = async () =>
-  new Router({
+const buildRouter = async () => {
+  const chat = await getChat();
+  return new Router({
     coordinator: getCoordinator(),
     adminToken: getAdminToken,
     integrations: await getIntegrations(),
@@ -44,7 +48,15 @@ const buildRouter = async () =>
     members: await getMembers(),
     secrets: getSecrets(),
     access: await getAccess(),
-    chat: await getChat(),
+    engine: getEngineCards(),
+    chat,
+    mcp: getMcp(chat),
+    mcpOrigins: [
+      process.env.KADO_API_ORIGIN ?? "",
+      ...(process.env.KADO_MCP_ALLOWED_ORIGINS ?? "").split(","),
+    ]
+      .map((o) => o.trim())
+      .filter(Boolean),
     ingressQueue: {
       send: async (envelope) => {
         await sqs.send(
@@ -56,6 +68,7 @@ const buildRouter = async () =>
       },
     },
   });
+};
 
 let routerBuiltAt = 0;
 
@@ -98,6 +111,6 @@ export const handler = async (
     body:
       headers["content-type"] === "application/json"
         ? JSON.stringify(result.body)
-        : String(result.body ?? ""),
+        : textValue.parse(result.body ?? ""),
   };
 };

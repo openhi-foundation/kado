@@ -1,0 +1,64 @@
+{
+  "overrides": [
+    {
+      "files": ["**/lib/domain/**", "**/lib/types/**", "**/lib/config/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["node:*", "fs", "child_process", "net", "http", "https"],
+                "message": "domain/, types/, config/ are pure: move I/O to io/."
+              },
+              {
+                "group": ["**/io/**", "**/print/**", "**/commands/**"],
+                "message": "Pure layers may not depend on io/, print/, or commands/."
+              }
+            ]
+          }
+        ],
+        "no-restricted-globals": ["error", "fetch", "process", "Bun", "console"]
+      }
+    },
+    {
+      "files": ["**/lib/print/**"],
+      "rules": {
+        "no-console": "off",
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/io/**", "**/domain/**", "**/commands/**"],
+                "message": "print/ renders data it is given; it does not fetch or compute."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/lib/io/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/domain/**", "**/print/**", "**/commands/**"],
+                "message": "io/ adapts the outside world; it does not compute, print, or orchestrate."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/bin/**"],
+      "rules": {
+        "no-console": "off"
+      }
+    }
+  ]
+}

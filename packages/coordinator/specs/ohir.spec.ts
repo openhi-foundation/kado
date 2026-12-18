@@ -1,6 +1,13 @@
 import type { OrgNote } from "@kado/protocol";
+import type { Goal } from "@openhi/types";
 import { describe, expect, it } from "bun:test";
-import { EXTENSION, fromResources, toResources, validate } from "../src";
+import {
+  EXTENSION,
+  fromResources,
+  toResources,
+  validate,
+  type StatementResources,
+} from "../src";
 
 const base: OrgNote = {
   id: "not_1",
@@ -16,6 +23,79 @@ const base: OrgNote = {
 };
 
 describe("statements as OHIR resources", () => {
+  it("reads a goal's text and status from the native Goal fields", () => {
+    const r = toResources({ ...base, status: "proposed" });
+    const goal = r.statement as Goal;
+    expect(goal.extension?.map((e) => e.url)).not.toContain(EXTENSION.text);
+    expect(goal.extension?.map((e) => e.url)).not.toContain(EXTENSION.status);
+    const edited: StatementResources = {
+      ...r,
+      statement: {
+        ...goal,
+        description: { text: "Native text" },
+        lifecycleStatus: "active",
+        extension: [
+          ...(goal.extension ?? []),
+          { url: EXTENSION.text, valueString: "Extension text" },
+          { url: EXTENSION.status, valueString: "proposed" },
+        ],
+      },
+    };
+    expect(fromResources(edited)).toMatchObject({
+      text: "Native text",
+      status: "active",
+    });
+  });
+
+  it("falls back to the extension text for a legacy goal without a description", () => {
+    const r = toResources(base);
+    const goal = r.statement as Goal;
+    const legacy: StatementResources = {
+      ...r,
+      statement: {
+        ...goal,
+        description: {},
+        extension: [
+          ...(goal.extension ?? []),
+          { url: EXTENSION.text, valueString: "Legacy text" },
+        ],
+      },
+    };
+    expect(fromResources(legacy).text).toBe("Legacy text");
+  });
+
+  it("lists a repeated owner once", () => {
+    const r = toResources({
+      ...base,
+      kind: "owner",
+      subject: "packages/cli",
+      text: "@sam owns it; @sam and @acme/web, @acme/web again",
+    });
+    const parties = (r.statement.extension ?? [])
+      .filter((e) => e.url === EXTENSION.party)
+      .map((e) => e.valueReference?.identifier?.value);
+    expect(parties).toEqual(["sam", "acme/web"]);
+    expect(r.teams?.map((t) => t.id)).toEqual(["gh-acme-web"]);
+  });
+
+  it("keeps every mentioned owner in responsible-party", () => {
+    const r = toResources({
+      ...base,
+      kind: "owner",
+      subject: "packages/cli",
+      text: "@sam and @ana approve, with @acme/release and @acme/web",
+    });
+    const parties = (r.statement.extension ?? [])
+      .filter((e) => e.url === EXTENSION.party)
+      .map((e) => e.valueReference?.identifier?.value);
+    expect(parties).toEqual(["sam", "ana", "acme/release", "acme/web"]);
+    expect(r.people.map((p) => p.identifier?.[0].value)).toEqual([
+      "sam",
+      "ana",
+    ]);
+    expect(r.teams?.map((t) => t.name)).toEqual(["acme/release", "acme/web"]);
+  });
+
   it("stores a goal as a Goal about the organization", () => {
     const r = toResources({ ...base, by: "sam" });
     expect(r.statement).toMatchObject({

@@ -15,41 +15,6 @@
       "type": "build"
     },
     {
-      "name": "@typescript-eslint/eslint-plugin",
-      "version": "^8",
-      "type": "build"
-    },
-    {
-      "name": "@typescript-eslint/parser",
-      "version": "^8",
-      "type": "build"
-    },
-    {
-      "name": "eslint-config-prettier",
-      "type": "build"
-    },
-    {
-      "name": "eslint-import-resolver-typescript",
-      "type": "build"
-    },
-    {
-      "name": "eslint-plugin-import",
-      "type": "build"
-    },
-    {
-      "name": "eslint-plugin-prettier",
-      "type": "build"
-    },
-    {
-      "name": "eslint",
-      "version": "^9",
-      "type": "build"
-    },
-    {
-      "name": "prettier",
-      "type": "build"
-    },
-    {
       "name": "typescript",
       "version": "~5.9.3",
       "type": "build"
@@ -66,21 +31,6 @@
     },
     {
       "name": "@aws-sdk/client-dynamodb",
-      "version": "^3.1152.0",
-      "type": "runtime"
-    },
-    {
-      "name": "@aws-sdk/client-ecs",
-      "version": "^3.1152.0",
-      "type": "runtime"
-    },
-    {
-      "name": "@aws-sdk/client-efs",
-      "version": "^3.1152.0",
-      "type": "runtime"
-    },
-    {
-      "name": "@aws-sdk/client-iam",
       "version": "^3.1152.0",
       "type": "runtime"
     },
@@ -142,6 +92,11 @@
     {
       "name": "@modelcontextprotocol/sdk",
       "version": "^1.32.2",
+      "type": "runtime"
+    },
+    {
+      "name": "@openhi/ours",
+      "version": "^0.1.1",
       "type": "runtime"
     },
     {

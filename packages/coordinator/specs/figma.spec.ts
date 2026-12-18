@@ -1,4 +1,6 @@
+import type { JsonValue } from "@kado/protocol";
 import { describe, expect, it } from "bun:test";
+import { z } from "zod";
 import { describeNode, Figma, figmaLinks } from "../src";
 import type { AssistantContext } from "../src/assistant/assistant";
 import { figmaTools } from "../src/assistant/figma-tools";
@@ -6,9 +8,20 @@ import { figmaTools } from "../src/assistant/figma-tools";
 const FILE = "BqceeCQCkDBFmgdJsuhsLM";
 const PAGE = `https://www.figma.com/design/${FILE}/Webpages`;
 const FRAME = `${PAGE}?node-id=2176-22915&t=abc`;
+const fileMetadata = {
+  name: "Webpages",
+  version: "42",
+  lastModified: "2026-10-30T00:00:00Z",
+};
 
 /** Figma's API as the fake sees it: one file with one frame. */
-const fakeFigma = (tokens: Record<string, string>) => {
+const fakeFigma = (
+  tokens: Record<string, string>,
+  imageResponse: JsonValue = {
+    images: { "2176:22915": "https://figma-alpha-api.s3/frame.png" },
+  },
+  readResponse?: JsonValue,
+) => {
   const calls: Array<{ path: string; token?: string }> = [];
   const fetcher = (async (input: string | URL, init?: RequestInit) => {
     const url = String(input);
@@ -26,46 +39,55 @@ const fakeFigma = (tokens: Record<string, string>) => {
       );
     }
     if (url.includes("/v1/images/")) {
-      return Response.json({
-        images: { "2176:22915": "https://figma-alpha-api.s3/frame.png" },
-      });
+      return Response.json(imageResponse);
+    }
+    if (readResponse !== undefined) {
+      return Response.json(readResponse);
     }
     if (url.includes("/nodes?")) {
       return Response.json({
-        name: "Webpages",
-        version: "42",
-        lastModified: "2026-10-30T00:00:00Z",
+        ...fileMetadata,
+        editorType: "figma",
         nodes: {
           "2176:22915": {
             document: {
               id: "2176:22915",
               name: "Sitemap",
               type: "FRAME",
-              absoluteBoundingBox: { width: 1440, height: 900 },
+              absoluteBoundingBox: { x: 0, y: 0, width: 1440, height: 900 },
               layoutMode: "VERTICAL",
               itemSpacing: 24,
               paddingTop: 32,
-              fills: [{ type: "SOLID", color: { r: 1, g: 1, b: 1, a: 1 } }],
+              fills: [
+                { type: "SOLID", color: { r: 1, g: 1, b: 1, a: 1 } },
+                { type: "IMAGE", imageRef: "example" },
+              ],
               children: [
                 {
                   id: "1:2",
                   name: "Title",
                   type: "TEXT",
                   characters: "Our customers",
-                  style: { fontFamily: "Inter", fontWeight: 700, fontSize: 48 },
+                  absoluteBoundingBox: null,
+                  style: {
+                    fontFamily: "Inter",
+                    fontWeight: 700,
+                    fontSize: 48,
+                    textAlignHorizontal: "LEFT",
+                  },
                   styles: { text: "S:1" },
                 },
               ],
             },
-            styles: { "S:1": { name: "Heading/H1" } },
+            styles: { "S:1": { name: "Heading/H1", styleType: "TEXT" } },
           },
+          "9:9": null,
         },
       });
     }
     return Response.json({
-      name: "Webpages",
-      version: "42",
-      lastModified: "2026-10-30T00:00:00Z",
+      ...fileMetadata,
+      editorType: "figma",
       document: {
         id: "0:0",
         name: "Document",
@@ -75,6 +97,7 @@ const fakeFigma = (tokens: Record<string, string>) => {
             id: "0:1",
             name: "Website",
             type: "CANVAS",
+            backgroundColor: { r: 1, g: 1, b: 1, a: 1 },
             children: [
               { id: "2176:22915", name: "Sitemap", type: "FRAME" },
               { id: "9:9", name: "loose rectangle", type: "RECTANGLE" },
@@ -89,6 +112,49 @@ const fakeFigma = (tokens: Record<string, string>) => {
     figma: new Figma(async (owner) => tokens[owner], fetcher),
   };
 };
+
+describe("Figma renders", () => {
+  it("validates image maps while allowing additive response fields", async () => {
+    const { figma } = fakeFigma(
+      { mercuryco: "figd_good" },
+      {
+        images: { "2176:22915": "https://example.com/frame.png", "9:9": null },
+        version: 1,
+      },
+    );
+    await expect(
+      figma.renders("figd_good", FILE, ["2176:22915", "9:9"]),
+    ).resolves.toEqual({
+      "2176:22915": "https://example.com/frame.png",
+      "9:9": null,
+    });
+  });
+
+  const emptyResponses: JsonValue[] = [{}, { images: null }];
+  it.each(emptyResponses)(
+    "uses an empty map when images are missing or null",
+    async (response) => {
+      const { figma } = fakeFigma({ mercuryco: "figd_good" }, response);
+      await expect(figma.renders("figd_good", FILE, [])).resolves.toEqual({});
+    },
+  );
+
+  it("rejects malformed image values", async () => {
+    const { figma } = fakeFigma(
+      { mercuryco: "figd_good" },
+      { images: { "2176:22915": 42 } },
+    );
+    await expect(figma.renders("figd_good", FILE, [])).rejects.toThrow();
+  });
+
+  it("preserves HTTP refusal status and message", async () => {
+    const { figma } = fakeFigma({});
+    await expect(figma.renders("figd_bad", FILE, [])).rejects.toMatchObject({
+      status: 403,
+      message: "Invalid token",
+    });
+  });
+});
 
 const context = (owners: Array<string>) =>
   ({
@@ -131,8 +197,8 @@ describe("Figma links", () => {
 });
 
 describe("the figma tool", () => {
-  const tool = (tokens: Record<string, string>) =>
-    figmaTools(fakeFigma(tokens).figma)[0];
+  const tool = (tokens: Record<string, string>, readResponse?: JsonValue) =>
+    figmaTools(fakeFigma(tokens, undefined, readResponse).figma)[0];
 
   it("describes a frame's layers for building it", async () => {
     const result = (await tool({ mercuryco: "figd_good" }).run(
@@ -164,6 +230,95 @@ describe("the figma tool", () => {
         },
       ],
     });
+  });
+
+  const missingNodes: JsonValue[] = [{}, { "2176:22915": null }];
+  it.each(missingNodes)(
+    "refuses an absent or null node entry",
+    async (nodes) => {
+      const response = { ...fileMetadata, nodes };
+      await expect(
+        tool({ mercuryco: "figd_good" }, response).run(
+          { url: FRAME },
+          context(["mercuryco"]),
+        ),
+      ).rejects.toThrow("Figma has no node 2176:22915 in that file");
+    },
+  );
+
+  const malformedNodeEntries: [string, JsonValue][] = [
+    ["missing document", {}],
+    ["null document", { document: null }],
+    [
+      "malformed child",
+      {
+        document: {
+          id: "2176:22915",
+          name: "Sitemap",
+          type: "FRAME",
+          children: [{ id: "1:2", type: "TEXT" }],
+        },
+      },
+    ],
+    [
+      "malformed style name",
+      {
+        document: { id: "2176:22915", name: "Sitemap", type: "FRAME" },
+        styles: { "S:1": { name: 42 } },
+      },
+    ],
+  ];
+  it.each(malformedNodeEntries)(
+    "rejects a node entry with %s",
+    async (_, entry) => {
+      const response = { ...fileMetadata, nodes: { "2176:22915": entry } };
+      await expect(
+        tool({ mercuryco: "figd_good" }, response).run(
+          { url: FRAME },
+          context(["mercuryco"]),
+        ),
+      ).rejects.toBeInstanceOf(z.ZodError);
+    },
+  );
+
+  it.each([PAGE, FRAME])(
+    "rejects malformed file metadata for %s",
+    async (url) => {
+      const response = {
+        ...fileMetadata,
+        version: 42,
+        document: { id: "0:0", name: "Document", type: "DOCUMENT" },
+        nodes: {
+          "2176:22915": {
+            document: { id: "2176:22915", name: "Sitemap", type: "FRAME" },
+          },
+        },
+      };
+      await expect(
+        tool({ mercuryco: "figd_good" }, response).run(
+          { url },
+          context(["mercuryco"]),
+        ),
+      ).rejects.toBeInstanceOf(z.ZodError);
+    },
+  );
+
+  it("rejects malformed pages in a file", async () => {
+    const response = {
+      ...fileMetadata,
+      document: {
+        id: "0:0",
+        name: "Document",
+        type: "DOCUMENT",
+        children: [{ name: "Website", type: "CANVAS" }],
+      },
+    };
+    await expect(
+      tool({ mercuryco: "figd_good" }, response).run(
+        { url: PAGE },
+        context(["mercuryco"]),
+      ),
+    ).rejects.toBeInstanceOf(z.ZodError);
   });
 
   it("says plainly when there's no token, or Figma refuses one", async () => {

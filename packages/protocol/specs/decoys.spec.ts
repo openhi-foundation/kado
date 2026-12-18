@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
   containsDecoy,
   isDecoy,
@@ -6,9 +6,13 @@ import {
   scanOutbound,
   setDecoyKey,
   DECOY_KEY_ENV,
+  decoyKeyFromEnv,
 } from "../src";
 
+const TEST_DECOY_KEY = "test-decoy-key-".padEnd(40, "k");
+
 describe("decoys", () => {
+  beforeEach(() => setDecoyKey(TEST_DECOY_KEY));
   afterEach(() => setDecoyKey(undefined));
 
   it("are fresh for each run and shaped like the real thing", () => {
@@ -71,7 +75,7 @@ describe("decoys", () => {
     };
     const alnum =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    const body = "ghp_abcdefghijklmnopqrstuvwxyz0123";
+    const body = ["ghp_", "abcdefghijklmnopqrstuvwxyz0123"].join("");
     let check = "";
     for (let i = 0; i < 6; i++) {
       check += alnum[hash32(`kado-decoy:github:${i}:${body}`) % 62];
@@ -104,26 +108,27 @@ describe("decoys", () => {
     for (const value of a.values) expect(isDecoy(value)).toBe(true);
   });
 
-  it("refuse a key under 32 bytes, set or from the environment", () => {
+  it("refuse a key under 32 bytes, set or from an environment", () => {
+    setDecoyKey(undefined);
     expect(() => setDecoyKey("short")).toThrow(/at least 32 bytes/);
-    process.env[DECOY_KEY_ENV] = "short";
-    try {
-      expect(() => makeDecoys()).toThrow(DECOY_KEY_ENV);
-      expect(() => makeDecoys()).not.toThrow(/short/);
-    } finally {
-      delete process.env[DECOY_KEY_ENV];
-    }
+    expect(() => decoyKeyFromEnv({ [DECOY_KEY_ENV]: "short" })).toThrow(
+      DECOY_KEY_ENV,
+    );
+    expect(() => makeDecoys()).toThrow(DECOY_KEY_ENV);
+    expect(() => makeDecoys()).not.toThrow(/short/);
   });
 
-  it("fail loudly, not with a random key, where the key's secret is named", () => {
-    process.env.KADO_DECOY_KEY_SECRET_ARN = "arn:secret";
-    try {
-      expect(() => makeDecoys()).toThrow("KADO_DECOY_KEY_SECRET_ARN");
-      setDecoyKey("installation-a-".padEnd(40, "x"));
-      expect(() => makeDecoys()).not.toThrow();
-    } finally {
-      delete process.env.KADO_DECOY_KEY_SECRET_ARN;
-    }
+  it("read the key from the environment a caller passes", () => {
+    expect(decoyKeyFromEnv({})).toBeUndefined();
+    const key = "installation-env-".padEnd(40, "x");
+    expect(decoyKeyFromEnv({ [DECOY_KEY_ENV]: key })).toBe(key);
+  });
+
+  it("fail closed when no key is configured", () => {
+    setDecoyKey(undefined);
+    expect(() => makeDecoys()).toThrow(DECOY_KEY_ENV);
+    expect(() => isDecoy("ghp_" + "a".repeat(36))).toThrow(DECOY_KEY_ENV);
+    expect(() => containsDecoy("ghp_" + "a".repeat(36))).toThrow(DECOY_KEY_ENV);
   });
 
   it("are not recognized when malformed, without throwing", () => {

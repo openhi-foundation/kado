@@ -70,11 +70,11 @@ const setup = async (
     await coordinator.linkOrg(org, TEAM, "someone");
     // As a cloud admin would, unless the test is about having no machines.
     if (opts.pooled !== false) {
-      await coordinator.putPool(
+      await coordinator.pools.put(
         "beta",
         PoolSettings.parse({ mode: "on-demand" }),
       );
-      await coordinator.assignOwner(org, "beta");
+      await coordinator.pools.assignOwner(org, "beta");
     }
   }
 
@@ -437,7 +437,7 @@ describe("onboarding in Slack", () => {
     });
     expect(linked.has("acme")).toBe(true);
     // Private beta: no machines until the Kado team assigns a pool.
-    expect(await coordinator.listOwners()).toEqual([]);
+    expect(await coordinator.pools.listOwners()).toEqual([]);
     expect(
       said().some(
         (t) =>
@@ -480,11 +480,11 @@ describe("onboarding in Slack", () => {
 
     // A cloud admin gives it a pool; the backstop moves onboarding on.
     expect(await connectWaitingWorkspaces(coordinator, s.store, s.api)).toBe(0);
-    await coordinator.putPool(
+    await coordinator.pools.put(
       "beta",
       PoolSettings.parse({ mode: "on-demand" }),
     );
-    await coordinator.assignOwner("acme", "beta");
+    await coordinator.pools.assignOwner("acme", "beta");
     expect(await connectWaitingWorkspaces(coordinator, s.store, s.api)).toBe(1);
     expect(said().at(-1)).toContain("You're connected.");
     expect(await coordinator.getOnboarding("T0NEW")).toMatchObject({
@@ -529,11 +529,11 @@ describe("onboarding in Slack", () => {
     });
 
     // An organization that already has machines: the team hears which.
-    await coordinator.putPool(
+    await coordinator.pools.put(
       "beta",
       PoolSettings.parse({ mode: "on-demand" }),
     );
-    await coordinator.assignOwner("acme", "beta");
+    await coordinator.pools.assignOwner("acme", "beta");
     await send("acme and nosuchorg");
     expect(
       said().some(
@@ -615,7 +615,7 @@ describe("cancel", () => {
     const { slack, coordinator, event, said, assignmentId, ts } =
       await started();
     await slack.normalize(event("cancel", { thread_ts: ts }));
-    expect(said().at(-1)).toBe("Canceling.");
+    expect(said().at(-1)).toBe("Stopping.");
     expect((await coordinator.getAssignment(assignmentId))?.state).toBe(
       "canceled",
     );
@@ -624,7 +624,13 @@ describe("cancel", () => {
       outbox.filter((o) => o.assignmentId === assignmentId).map((o) => o.state),
     ).toContain("canceled");
     await slack.normalize(event("cancel", { thread_ts: ts }));
-    expect(said().at(-1)).toBe("There's nothing running here to cancel.");
+    expect(said().at(-1)).toBe("Nothing of mine is running here.");
+  });
+
+  it("leaves a top-level stop alone: it isn't a reply in any task's thread", async () => {
+    const { slack, event, said } = await started();
+    await slack.normalize(event("stop"));
+    expect(said()).not.toContain("Nothing of mine is running here.");
   });
 
   it("lets someone else with write access cancel, and nobody without", async () => {
@@ -632,14 +638,16 @@ describe("cancel", () => {
     await s.coordinator.putSlackUser("U1", "reader");
     await s.slack.normalize(s.event("cancel", { thread_ts: s.ts, user: "U1" }));
     // U1 asked for it, so they may cancel even after their login changed.
-    expect(s.said().at(-1)).toBe("Canceling.");
+    expect(s.said().at(-1)).toBe("Stopping.");
 
     const t = await started();
     await t.coordinator.putSlackUser("UEXT", "reader");
     await t.slack.normalize(
       t.event("cancel", { thread_ts: t.ts, user: "UEXT" }),
     );
-    expect(t.said().at(-1)).toContain("Only whoever asked for this");
+    expect(t.said().at(-1)).toBe(
+      "Only whoever asked for this, or someone who can write to the repository, can stop it.",
+    );
   });
 
   it("cancels from the status message's button", async () => {
@@ -846,11 +854,11 @@ describe("private beta and the Kado team", () => {
       "I've let the Kado team know; someone will reply in this thread.",
     );
 
-    await coordinator.putPool(
+    await coordinator.pools.put(
       "acme-pool",
       PoolSettings.parse({ mode: "on-demand" }),
     );
-    await coordinator.assignOwner("acme", "acme-pool");
+    await coordinator.pools.assignOwner("acme", "acme-pool");
     expect((await slack.normalize(event("fix acme/app now")))?.kind).toBe(
       "converse",
     );
@@ -1139,7 +1147,7 @@ describe("talking with Kado", () => {
     const fetched: Array<string> = [];
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async (input: string | URL | Request) => {
-      fetched.push(String(input));
+      fetched.push(input instanceof Request ? input.url : String(input));
       return new Response("png", { headers: { "content-type": "image/png" } });
     }) as unknown as typeof fetch;
     try {
@@ -1285,7 +1293,7 @@ describe("talking with Kado", () => {
               content: [
                 {
                   text: JSON.stringify(request.messages).includes("logs")
-                    ? '{"intent":"talk","tier":"standard","machine":true}'
+                    ? '{"intent":"talk","tier":"medium","machine":true}'
                     : '{"intent":"talk","tier":"small","machine":false}',
                 },
               ],

@@ -1,4 +1,5 @@
-import { isTerminal } from "@kado/protocol";
+import { isTerminal, planPending } from "@kado/protocol";
+import { z } from "zod";
 import { syncWithBase } from "./base-sync";
 import { fixRunning } from "./fixes";
 import { issueImages } from "./images";
@@ -12,7 +13,7 @@ import type {
 } from "../coordinator";
 import { newId } from "../ids";
 import { spoken } from "../memory";
-import type { GitHubApp } from "./app";
+import { isPermissionError, type GitHubApp } from "./app";
 import {
   conversationSection,
   fetchBranchLog,
@@ -23,6 +24,78 @@ import { roleFromLabels } from "./labels";
 import { isKado, memberCheck } from "./members";
 import { contextForPull, onlyThisRepository, prDescription } from "./runs";
 
+const FollowUpPullSchema = z.looseObject({
+  head: z.looseObject({
+    ref: z.string().min(1),
+    sha: z.string().min(1),
+  }),
+  body: z.string().nullish(),
+  base: z.looseObject({ ref: z.string().min(1) }),
+  state: z.string().min(1),
+  labels: z.array(z.looseObject({ name: z.string() })).optional(),
+});
+
+const ReadyGatePullSchema = z.looseObject({
+  draft: z.boolean().optional(),
+  node_id: z.string().min(1).optional(),
+  state: z.string().min(1),
+  head: z.looseObject({
+    sha: z.string().min(1),
+    ref: z.string().optional(),
+  }),
+  mergeable: z.boolean().nullish(),
+  mergeable_state: z.string().optional(),
+});
+
+const ReadyGateReviewSchema = z.looseObject({
+  user: z.looseObject({ login: z.string().min(1) }).nullish(),
+  state: z.string().min(1),
+  author_association: z.string().optional(),
+  commit_id: z.string().optional(),
+});
+
+const CollaboratorPermissionSchema = z.looseObject({
+  permission: z.string().optional(),
+});
+
+const CheckRunEntrySchema = z.looseObject({
+  status: z.string().min(1),
+  conclusion: z.string().nullish(),
+});
+
+const CheckRunsPageSchema = z.looseObject({
+  check_runs: z.array(CheckRunEntrySchema),
+});
+
+const CombinedStatusSchema = z.looseObject({
+  state: z.string().optional(),
+  total_count: z.number().optional(),
+});
+
+const ReviewThreadsSchema = z.looseObject({
+  repository: z
+    .looseObject({
+      pullRequest: z
+        .looseObject({
+          reviewThreads: z.looseObject({
+            nodes: z.array(
+              z.looseObject({
+                id: z.string().min(1),
+                isResolved: z.boolean(),
+                comments: z.looseObject({
+                  nodes: z.array(z.looseObject({ databaseId: z.number() })),
+                }),
+              }),
+            ),
+          }),
+        })
+        .nullish(),
+    })
+    .nullish(),
+});
+
+type ReadyGateReview = z.infer<typeof ReadyGateReviewSchema>;
+
 /** How long Kado waits after feedback so a whole review lands as one run. */
 export const FOLLOW_UP_DELAY_MS = 2 * 60_000;
 /**
@@ -30,6 +103,44 @@ export const FOLLOW_UP_DELAY_MS = 2 * 60_000;
  * Kado hands it back to the people on it.
  */
 export const MAX_FOLLOW_UPS = 5;
+/** Marks a PR ready for review when the cap would hand it back in draft. */
+const READY = `mutation($id: ID!) {
+  markPullRequestReadyForReview(input: { pullRequestId: $id }) {
+    pullRequest { isDraft }
+  }
+}`;
+/**
+ * Rounds in a row that only merge the base branch in may skip the cap, before
+ * they count like any other: a merge that keeps failing, or a base that keeps
+ * moving, can't run forever.
+ */
+export const MAX_BASE_SYNCS = 3;
+/**
+ * A round whose whole feedback is the base-branch conflict item only merges
+ * the base in, so it doesn't count toward the cap. This relies on the
+ * conflict item's instructions: the run is told to merge and nothing else,
+ * and a push that isn't a real merge is reported as a failed merge, not kept.
+ * The queued kind is the signal; the run's diff isn't inspected.
+ */
+const baseSyncOnly = (
+  feedback: ReadonlyArray<Feedback>,
+  syncRuns: number | undefined,
+) =>
+  feedback.length > 0 &&
+  feedback.every((f) => f.kind === "conflict") &&
+  (syncRuns ?? 0) < MAX_BASE_SYNCS;
+/** Associations that can hold write access; the approver's permission is still confirmed. */
+const WRITERS = ["OWNER", "MEMBER", "COLLABORATOR"];
+/**
+ * What a claim that never started gives back, as recorded on the claim itself
+ * (not re-derived): a sync slot if it skipped the cap, a followup count if not.
+ */
+const giveBack = (f: FollowUpRecord) => ({
+  skippedCap: undefined,
+  ...(f.skippedCap
+    ? { syncRuns: Math.max(0, (f.syncRuns ?? 0) - 1) }
+    : { runs: Math.max(0, f.runs - 1) }),
+});
 /**
  * How long a finished run may still hold its PR before the backstop lets
  * it go: long enough for its delivery and that delivery's retries.
@@ -41,7 +152,14 @@ const CLAIM_PREFIX = "claim_";
 const FEEDBACK_CHARS = 4_000;
 
 /** "@kado stop" on a PR: leave it to the people on it. */
-export const STOP = /^\s*(stop|pause|hands off|leave (it|this))\b/i;
+export const STOP =
+  /^\s*(?:please\s+)?(?:(?:stop|pause)(?:\s+(?:working(?:\s+on\s+(?:this|it))?|following\s+up|here|on\s+(?:this|it)|this|it))?|hands\s+off|leave\s+(?:it|this)(?:\s+(?:alone|to\s+(?:me|us|the\s+team)))?)(?:\s+please)?\s*(?:$|[.,!;:-])/i;
+
+const mentions = (body: string, login: string) =>
+  new RegExp(
+    `(^|[^\\w-])@${login.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`,
+    "i",
+  ).test(body);
 
 const withoutMention = (body: string, login: string) =>
   body
@@ -101,7 +219,7 @@ export const followUpInstructions = (args: {
               `### Point ${i + 1}: @${f.author}${f.bot ? " (automated reviewer)" : ""}${f.kind === "review" && f.state ? ` (review: ${f.state.toLowerCase().replace(/_/g, " ")})` : ""}${f.path ? ` on \`${f.path}\`${f.line ? ` line ${f.line}` : ""}` : ""}`,
               "",
               f.body.length > FEEDBACK_CHARS
-                ? `${f.body.slice(0, FEEDBACK_CHARS)}…`
+                ? `${f.body.slice(0, FEEDBACK_CHARS)}\n\n[Truncated: showing first ${FEEDBACK_CHARS} of ${f.body.length} characters. Read the full comment on PR #${args.number} before concluding this point is complete.]`
                 : f.body,
               "",
             ],
@@ -127,11 +245,11 @@ export const followUpInstructions = (args: {
   ].join("\n");
 
 const POINT_LINE =
-  /^\s*[-*]?\s*\**Point\s+(\d+):?\**:?\s*(fixed|unchanged)\b\s*(?:[-–—:]\s*)?(.*?)\s*$/i;
+  /^\s*[-*]?\s*\**Point\s+(\d+)(?::\**|\**:)\s*(fixed|unchanged)\b\s*(?:[-–—:]\s*)?(.*?)\s*$/i;
 
 /**
- * The run's answer to each numbered point, and its message without those
- * lines.
+ * The run's answer to each numbered point outside fenced code blocks, and its
+ * message without those lines.
  */
 export const pointsOf = (
   text: string,
@@ -141,7 +259,17 @@ export const pointsOf = (
 } => {
   const points = new Map<number, { fixed: boolean; text: string }>();
   const kept: Array<string> = [];
+  let inFence = false;
   for (const line of text.split("\n")) {
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      inFence = !inFence;
+      kept.push(line);
+      continue;
+    }
+    if (inFence) {
+      kept.push(line);
+      continue;
+    }
     const match = POINT_LINE.exec(line);
     if (!match) {
       kept.push(line);
@@ -208,6 +336,9 @@ export class GitHubFollowUps {
       try {
         await this.coordinator.countTouch(repository, number, feedback.id);
       } catch (error) {
+        if (isPermissionError(error) || error instanceof z.ZodError) {
+          throw error;
+        }
         // Counting is for the report: it never stops the feedback's handling.
         this.log({
           msg: "kado.touch_count_failed",
@@ -222,13 +353,35 @@ export class GitHubFollowUps {
       runs: 0,
     };
     let clearWaiting = false;
+    const addressed = mentions(feedback.body, this.app.accountLogin);
     // The last run stopped to ask: a reply on the PR is the answer.
     // Only a person answers; a bot's finding is feedback for later.
+    // Plan approval on GitHub requires an explicit @mention.
     if (
       followUp.waiting &&
       !feedback.bot &&
       !STOP.test(withoutMention(feedback.body, this.app.accountLogin))
     ) {
+      const task = await this.coordinator.getTask(record.taskId);
+      const active = task
+        ? await this.coordinator.activeAssignment(task)
+        : undefined;
+      const waitingAssignment =
+        active?.state === "waiting_for_input"
+          ? active
+          : task?.waiting
+            ? await this.coordinator.getAssignment(task.waiting.assignmentId)
+            : undefined;
+      if (
+        ((waitingAssignment && planPending(waitingAssignment)) ||
+          Boolean(task?.waiting?.on?.length)) &&
+        !addressed
+      ) {
+        return false;
+      }
+      if (!addressed && /^\s*@[\w-]+/.test(feedback.body)) {
+        return false;
+      }
       const how = await this.coordinator.answer(
         record.taskId,
         withoutMention(feedback.body, this.app.accountLogin),
@@ -254,9 +407,6 @@ export class GitHubFollowUps {
       clearWaiting = true;
     }
     const text = withoutMention(feedback.body, this.app.accountLogin);
-    const addressed = feedback.body
-      .toLowerCase()
-      .includes(`@${this.app.accountLogin.toLowerCase()}`);
     if (addressed && STOP.test(text)) {
       await this.change(repository, number, (f) => ({
         ...f,
@@ -301,7 +451,7 @@ export class GitHubFollowUps {
             overLimit: false,
             // A person asking Kado by name is never a runaway loop: the cap
             // counts runs since the last time someone did.
-            ...(addressed && !feedback.bot ? { runs: 0 } : {}),
+            ...(addressed && !feedback.bot ? { runs: 0, syncRuns: 0 } : {}),
             pending: [...f.pending, feedback],
             dueAt: new Date(this.now() + FOLLOW_UP_DELAY_MS).toISOString(),
           },
@@ -336,7 +486,12 @@ export class GitHubFollowUps {
         { content: "eyes" },
         repository.split("/")[1],
       )
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        if (isPermissionError(error) || error instanceof z.ZodError) {
+          throw error;
+        }
+        return undefined;
+      });
   }
 
   /**
@@ -523,7 +678,7 @@ export class GitHubFollowUps {
               pending: [...(c.inFlight ?? []), ...c.pending],
               inFlight: undefined,
               assignmentId: undefined,
-              runs: Math.max(0, c.runs - 1),
+              ...giveBack(c),
             }
           : undefined,
       );
@@ -573,8 +728,19 @@ export class GitHubFollowUps {
       record.installationId ??
       (await this.app.installationFor(record.repository.split("/")[0]));
     const repo = record.repository.split("/")[1];
-    if (followUp.runs >= MAX_FOLLOW_UPS) {
+    if (
+      followUp.runs >= MAX_FOLLOW_UPS &&
+      !baseSyncOnly(followUp.pending, followUp.syncRuns)
+    ) {
       // The feedback stays queued: it runs when a person mentions Kado.
+      if (await this.readyIfApproved(installationId, record)) {
+        await this.change(record.repository, record.number, (f) => ({
+          ...f,
+          paused: true,
+          overLimit: true,
+        }));
+        return false;
+      }
       await this.change(record.repository, record.number, (f) => ({
         ...f,
         paused: true,
@@ -593,18 +759,14 @@ export class GitHubFollowUps {
       ? await this.coordinator.getAssignment(task.assignmentIds[0])
       : undefined;
     if (!task || !first) return false;
-    const pr = await this.app.request<{
-      head: { ref: string; sha: string };
-      body?: string | null;
-      base: { ref: string };
-      state: string;
-      labels?: Array<{ name: string }>;
-    }>(
-      installationId,
-      "GET",
-      `/repos/${record.repository}/pulls/${record.number}`,
-      undefined,
-      repo,
+    const pr = FollowUpPullSchema.parse(
+      await this.app.request<unknown>(
+        installationId,
+        "GET",
+        `/repos/${record.repository}/pulls/${record.number}`,
+        undefined,
+        repo,
+      ),
     );
     if (pr.state !== "open") return false;
     // A role label on the PR picks the role its follow-ups run in.
@@ -654,12 +816,22 @@ export class GitHubFollowUps {
         return undefined;
       }
       feedback = [...new Map(f.pending.map((p) => [p.id, p])).values()];
-      run = f.runs + 1;
+      const skipsCap = baseSyncOnly(feedback, f.syncRuns);
+      // A base-only round past the bound counts, but only a real round
+      // resets the bound, so it can't skip again.
+      const baseOnly = feedback.every((p) => p.kind === "conflict");
+      run = f.runs + (skipsCap ? 0 : 1);
       return {
         ...f,
         pending: [],
         inFlight: feedback,
         runs: run,
+        syncRuns: skipsCap
+          ? (f.syncRuns ?? 0) + 1
+          : baseOnly
+            ? (f.syncRuns ?? 0)
+            : 0,
+        skippedCap: skipsCap,
         assignmentId: claim,
         dueAt: new Date(this.now()).toISOString(),
       };
@@ -682,6 +854,160 @@ export class GitHubFollowUps {
     }
   }
 
+  /**
+   * A draft PR that is approved with green checks goes out of draft instead
+   * of being handed back. Returns whether it did.
+   */
+  private async readyIfApproved(
+    installationId: number,
+    record: PullRequestRecord,
+  ): Promise<boolean> {
+    const repo = record.repository.split("/")[1];
+    const get = (path: string) =>
+      this.app.request<unknown>(
+        installationId,
+        "GET",
+        `/repos/${record.repository}${path}`,
+        undefined,
+        repo,
+      );
+    const reviewPages = () =>
+      this.fetchPaginated(
+        get,
+        `/pulls/${record.number}/reviews`,
+        z.array(ReadyGateReviewSchema),
+      );
+    try {
+      const pr = ReadyGatePullSchema.parse(
+        await get(`/pulls/${record.number}`),
+      );
+      if (!isReadyCandidate(pr)) return false;
+      const latest = this.latestReviewVerdicts(
+        await reviewPages(),
+        pr.head.sha,
+      );
+      if (!(await this.hasWriteApproval(get, latest))) return false;
+      const green = await this.areChecksGreen(get, pr.head.sha);
+      if (!green) return false;
+      const stillValid = await this.confirmReadyPrecondition(
+        get,
+        record.number,
+        pr.head.sha,
+        reviewPages,
+      );
+      if (!stillValid) return false;
+      await this.app.graphql(installationId, READY, { id: pr.node_id });
+      await this.comment(
+        installationId,
+        record.repository,
+        record.number,
+        `I've followed up on this PR ${record.followUp!.runs} times, and it's approved with green checks, so I've marked it ready for review. Your feedback is kept: mention me and I'll pick it up.`,
+      );
+      return true;
+    } catch (error) {
+      if (isPermissionError(error) || error instanceof z.ZodError) throw error;
+      return false;
+    }
+  }
+
+  private async fetchPaginated<T>(
+    get: (path: string) => Promise<unknown>,
+    path: string,
+    schema: z.ZodType<Array<T>>,
+  ): Promise<Array<T>> {
+    const all: Array<T> = [];
+    for (let page = 1; ; page++) {
+      const items = schema.parse(
+        await get(`${path}?per_page=100&page=${page}`),
+      );
+      all.push(...items);
+      if (items.length < 100) return all;
+    }
+  }
+
+  private latestReviewVerdicts(
+    reviews: ReadonlyArray<ReadyGateReview>,
+    headSha: string,
+  ): Map<string, { state: string; writer: boolean }> {
+    const latest = new Map<string, { state: string; writer: boolean }>();
+    for (const r of reviews) {
+      if (!r.user || r.state === "PENDING" || r.state === "COMMENTED") {
+        continue;
+      }
+      const state =
+        r.state === "APPROVED" && r.commit_id !== headSha
+          ? "DISMISSED"
+          : r.state;
+      const writer =
+        WRITERS.includes(r.author_association ?? "") &&
+        !isKado(this.app, r.user.login);
+      latest.set(r.user.login, { state, writer });
+    }
+    return latest;
+  }
+
+  private async hasWriteApproval(
+    get: (path: string) => Promise<unknown>,
+    latest: ReadonlyMap<string, { state: string; writer: boolean }>,
+  ): Promise<boolean> {
+    if ([...latest.values()].some((v) => v.state === "CHANGES_REQUESTED")) {
+      return false;
+    }
+    for (const [login, v] of latest) {
+      if (v.state !== "APPROVED" || !v.writer) continue;
+      const { permission } = CollaboratorPermissionSchema.parse(
+        await get(`/collaborators/${login}/permission`),
+      );
+      if (["write", "maintain", "admin"].includes(permission ?? "")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async areChecksGreen(
+    get: (path: string) => Promise<unknown>,
+    headSha: string,
+  ): Promise<boolean> {
+    const runs: Array<z.infer<typeof CheckRunEntrySchema>> = [];
+    for (let page = 1; ; page++) {
+      const parsed = CheckRunsPageSchema.parse(
+        await get(`/commits/${headSha}/check-runs?per_page=100&page=${page}`),
+      );
+      runs.push(...parsed.check_runs);
+      if (parsed.check_runs.length < 100) break;
+    }
+    const status = CombinedStatusSchema.parse(
+      await get(`/commits/${headSha}/status`),
+    );
+    return (
+      runs.length > 0 &&
+      runs.every(
+        (c) =>
+          c.status === "completed" &&
+          ["success", "neutral", "skipped"].includes(c.conclusion ?? ""),
+      ) &&
+      (!status.total_count || status.state === "success")
+    );
+  }
+
+  private async confirmReadyPrecondition(
+    get: (path: string) => Promise<unknown>,
+    number: number,
+    expectedHeadSha: string,
+    reviewPages: () => Promise<Array<ReadyGateReview>>,
+  ): Promise<boolean> {
+    const live = ReadyGatePullSchema.parse(await get(`/pulls/${number}`));
+    if (!isReadyCandidate(live) || live.head.sha !== expectedHeadSha) {
+      return false;
+    }
+    const verdicts = this.latestReviewVerdicts(
+      await reviewPages(),
+      expectedHeadSha,
+    );
+    return this.hasWriteApproval(get, verdicts);
+  }
+
   /** Give a claimed PR's feedback back to the queue, so the next pass retries it. */
   private async unclaim(
     record: PullRequestRecord,
@@ -696,7 +1022,9 @@ export class GitHubFollowUps {
         pending: [...feedback.filter((x) => !queued.has(x.id)), ...f.pending],
         inFlight: undefined,
         assignmentId: undefined,
-        runs: Math.max(0, f.runs - 1),
+        // A round that never started gives back what its claim took: a sync
+        // slot for a base-only round, a followup count otherwise.
+        ...giveBack(f),
       };
     });
   }
@@ -871,8 +1199,8 @@ export class GitHubFollowUps {
           }
         : undefined,
     );
-    // Each line comment gets its answer in its own thread, resolved once
-    // its fix is pushed, the way a person closes out a review.
+    // Each line comment gets its answer in its own thread; threads are only
+    // resolved when a commit was actually pushed to the PR.
     const threaded = new Set<string>();
     // Changes made but not pushed (the branch moved): nothing is fixed on
     // the PR, so the threads stay as they are and the PR comment says why.
@@ -881,14 +1209,19 @@ export class GitHubFollowUps {
       for (const [index, feedback] of inFlight.entries()) {
         const point = points.get(index + 1);
         if (!point || feedback.kind !== "review_comment") continue;
-        const fixed = point.fixed && Boolean(pushedSha || !attempt?.changesRef);
+        const resolved = point.fixed && Boolean(pushedSha);
+        const replyBody = resolved
+          ? `Fixed${point.text ? `: ${point.text}` : "."} (${pushedSha!.slice(0, 7)})`
+          : point.fixed
+            ? `Not resolved (no commit was pushed)${point.text ? `: ${point.text}` : "."}`
+            : `Not changed${point.text ? `: ${point.text}` : "."}`;
         await this.answerThread(
           installationId,
           repository,
           number,
           feedback,
-          `${point.fixed ? "Fixed" : "Not changed"}${point.text ? `: ${point.text}` : "."}${point.fixed && pushedSha ? ` (${pushedSha.slice(0, 7)})` : ""}`,
-          fixed,
+          replyBody,
+          resolved,
         );
         threaded.add(feedback.id);
       }
@@ -942,19 +1275,13 @@ export class GitHubFollowUps {
       );
       if (!resolve) return;
       const [owner, name] = repository.split("/");
-      const data = await this.app.graphql<{
-        repository: {
-          pullRequest: {
-            reviewThreads: {
-              nodes: Array<{
-                id: string;
-                isResolved: boolean;
-                comments: { nodes: Array<{ databaseId: number }> };
-              }>;
-            };
-          } | null;
-        } | null;
-      }>(installationId, THREADS, { owner, name, number });
+      const data = ReviewThreadsSchema.parse(
+        await this.app.graphql<unknown>(installationId, THREADS, {
+          owner,
+          name,
+          number,
+        }),
+      );
       const thread = data.repository?.pullRequest?.reviewThreads.nodes.find(
         (t) => t.comments.nodes.some((c) => c.databaseId === id),
       );
@@ -962,6 +1289,7 @@ export class GitHubFollowUps {
         await this.app.graphql(installationId, RESOLVE, { id: thread.id });
       }
     } catch (error) {
+      if (isPermissionError(error) || error instanceof z.ZodError) throw error;
       // A thread that can't be answered still has the PR comment.
       this.log({
         msg: "kado.thread_reply_failed",
@@ -1027,6 +1355,13 @@ const THREADS = `query($owner: String!, $name: String!, $number: Int!) {
 const RESOLVE = `mutation($id: ID!) {
   resolveReviewThread(input: { threadId: $id }) { thread { id } }
 }`;
+
+const isReadyCandidate = (pr: z.infer<typeof ReadyGatePullSchema>): boolean =>
+  pr.state === "open" &&
+  Boolean(pr.draft) &&
+  Boolean(pr.node_id) &&
+  pr.mergeable !== false &&
+  pr.mergeable_state !== "dirty";
 
 const mentionsOf = (feedback: ReadonlyArray<Feedback>) =>
   [

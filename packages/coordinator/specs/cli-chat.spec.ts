@@ -1,16 +1,28 @@
-import { describe, expect, it } from "bun:test";
-import type { AssistantContext } from "../src/assistant/assistant";
-import type { ChatMessage } from "../src/assistant/model";
+import { tmpdir } from "node:os";
+import {
+  AssistantGitHub,
+  Coordinator,
+  createDocumentClient,
+  FileArtifactStore,
+  GitHubApp,
+  GitHubBoards,
+  LOCAL_AWS_CONFIG,
+  RepositoryAccess,
+} from "../src";
+import type { ProposalRecord } from "../src/coordinator";
+import { afterAll, beforeAll, describe, expect, it, jest } from "bun:test";
+import type { CliChatDeps } from "../src/cli-chat";
 import {
   API_GATEWAY_MAX_MS,
   CHAT_TURN_MS,
   chatDeadline,
   CliChat,
-  type CliChatDeps,
 } from "../src/cli-chat";
+import { Proposals } from "../src/assistant/proposals";
 import { ACTING_GRACE_MS, CoordinatorTurns } from "../src/assistant/turn";
 import { CoordinatorError } from "../src/errors";
 import type { KadoOrgScope } from "../src/kado-orgs";
+import { chatRace, memoryChats } from "./chat-race";
 
 const scope = (id: string, githubOrgs: Array<string>): KadoOrgScope => ({
   id,
@@ -27,24 +39,35 @@ const ORGS = [scope("acme", ["acme-co"]), scope("beta", ["beta-inc"])];
 /** sam belongs to acme; nobody else belongs to anything. */
 const MEMBERS: Record<string, Array<string>> = { sam: ["acme-co"] };
 
+const proposal = (id: string): ProposalRecord => ({
+  id,
+  team: "",
+  channel: "cli:sam:acme",
+  kind: "channel_default",
+  payload: { repository: "acme-co/app" },
+  summary: "Use acme-co/app",
+  threadTs: "",
+  user: "cli:sam",
+  createdAt: "2026-10-28T15:00:00Z",
+});
+const chatCoordinator = () =>
+  new Coordinator({
+    client: createDocumentClient({
+      ...LOCAL_AWS_CONFIG,
+      endpoint: "http://127.0.0.1:1",
+    }),
+    tableName: "chat",
+    artifacts: new FileArtifactStore(tmpdir()),
+  });
+
 const setup = (
-  answer?: (
-    args: Parameters<CliChatDeps["answer"]>[0],
-  ) => ReturnType<CliChatDeps["answer"]>,
+  answer?: CliChatDeps["answer"],
+  chats: CliChatDeps["chats"] = memoryChats().chats,
 ) => {
-  const chats = new Map<
-    string,
-    { messages: Array<ChatMessage>; startedBy: string; org?: string }
-  >();
   const turns: Array<Parameters<CliChatDeps["answer"]>[0]> = [];
   const applied: Array<{ id: string; by: unknown }> = [];
   const chat = new CliChat({
-    chats: {
-      getChat: async (c) => chats.get(c),
-      putChat: async (c, messages, user, org) => {
-        chats.set(c, { messages: [...messages], startedBy: user, org });
-      },
-    },
+    chats,
     orgs: {
       list: async () => ORGS,
       resolve: async (ref) =>
@@ -66,14 +89,38 @@ const setup = (
       apply: async (id, by) => {
         applied.push({ id, by });
         return {
-          proposal: { id } as never,
+          proposal: proposal(id),
           result: `Done: ${id}`,
         };
       },
     },
   });
-  return { chat, chats, turns, applied };
+  return { chat, turns, applied };
 };
+
+describe("CLI chat persistence", () => {
+  const raceChatTurns = chatRace({ beforeAll, afterAll });
+
+  it("retains concurrent chat and confirmation turns without repeating actions", async () => {
+    await raceChatTurns(
+      "cli:sam:race",
+      [
+        ["@sam: file it", "On it."],
+        ["(confirmed what you proposed)", "Done: prp_1"],
+      ],
+      async (store) => {
+        const { chat, turns, applied } = setup(undefined, store);
+        const request = { org: "acme", conversationId: "race" };
+        await Promise.all([
+          chat.chat("sam", { ...request, message: "file it" }),
+          chat.chat("sam", { ...request, confirm: ["prp_1"] }),
+        ]);
+        expect(turns).toHaveLength(1);
+        expect(applied.map(({ id }) => id)).toEqual(["prp_1"]);
+      },
+    );
+  });
+});
 
 describe("kado chat on the coordinator", () => {
   it("lists the orgs a person belongs to", async () => {
@@ -95,19 +142,14 @@ describe("kado chat on the coordinator", () => {
   });
 
   it("gives a turn CHAT_TURN_MS, ending before API Gateway's 29 second limit", async () => {
-    const delays: Array<number> = [];
-    const real = globalThis.setTimeout;
-    // Fire any long timer at once and note it: the turn's own time limit.
-    globalThis.setTimeout = ((fn: () => void, ms?: number) => {
-      delays.push(ms ?? 0);
-      return real(fn, (ms ?? 0) >= 10_000 ? 0 : ms);
-    }) as unknown as typeof setTimeout;
+    const started = Promise.withResolvers<void>();
+    const coordinator = chatCoordinator();
+    coordinator.budgetReached = async () => undefined;
+    coordinator.countTurnSpend = async () => true;
+    jest.useFakeTimers();
     try {
       const turns = new CoordinatorTurns({
-        coordinator: {
-          budgetReached: async () => false,
-          countTurnSpend: async () => undefined,
-        } as never,
+        coordinator,
         tools: [
           {
             spec: {
@@ -115,7 +157,10 @@ describe("kado chat on the coordinator", () => {
               description: "x",
               inputSchema: { type: "object" },
             },
-            run: () => new Promise(() => undefined),
+            run: () => {
+              started.resolve();
+              return new Promise(() => {});
+            },
           },
         ],
         model: async () => ({
@@ -137,17 +182,17 @@ describe("kado chat on the coordinator", () => {
       const { chat } = setup((args) =>
         turns.answer({ ...args, deadline: chatDeadline() }),
       );
-      const reply = await chat.chat("sam", { org: "acme", message: "file it" });
-      // The turn limit, not MIN_TURN_MS, bounded the tool; it ran out of
-      // time rather than being handed to a machine.
-      // The deadline is read from the clock, so allow a few ms of drift.
-      expect(
-        delays.some((d) => d <= CHAT_TURN_MS && d >= CHAT_TURN_MS - 50),
-      ).toBe(true);
+      const pending = chat.chat("sam", { org: "acme", message: "file it" });
+      await started.promise;
+      // The lookup itself must get the full turn, not just MIN_TURN_MS.
+      const before = Date.now();
+      jest.advanceTimersToNextTimer();
+      expect(Date.now() - before).toBe(CHAT_TURN_MS);
+      const reply = await pending;
       expect(reply.reply).not.toContain("needs a machine");
       expect(reply.conversationId).toStartWith("cht_");
     } finally {
-      globalThis.setTimeout = real;
+      jest.useRealTimers();
     }
     expect(CHAT_TURN_MS + ACTING_GRACE_MS).toBeLessThan(API_GATEWAY_MAX_MS);
   });
@@ -194,7 +239,7 @@ describe("kado chat on the coordinator", () => {
   it("gives the assistant who is asking, in which org", async () => {
     const { chat, turns } = setup();
     await chat.chat("sam", { org: "acme", message: "file a card for X" });
-    const context = turns[0].context as AssistantContext;
+    const context = turns[0].context;
     expect(context).toMatchObject({
       login: "sam",
       user: "cli:sam",
@@ -262,7 +307,7 @@ describe("kado chat on the coordinator", () => {
       .chat("sam", { org: "beta", message: "hello" })
       .catch((e: unknown) => e);
     expect(refused).toBeInstanceOf(CoordinatorError);
-    expect((refused as CoordinatorError).code).toBe("forbidden");
+    expect(refused).toHaveProperty("code", "forbidden");
     await expect(
       chat.chat("stranger", { org: "acme", message: "hello" }),
     ).rejects.toMatchObject({ code: "forbidden" });
@@ -293,7 +338,7 @@ describe("kado chat on the coordinator", () => {
     expect(done.reply).toBe("Done: prp_1");
     expect(applied[0]).toMatchObject({
       id: "prp_1",
-      by: { login: "sam", owners: ["acme-co"], channel: "cli:sam" },
+      by: { login: "sam", owners: ["acme-co"], channel: "cli:sam:acme" },
     });
   });
 
@@ -305,5 +350,74 @@ describe("kado chat on the coordinator", () => {
     }));
     const reply = await chat.chat("sam", { org: "acme", message: "run tests" });
     expect(reply.reply).toContain("it has to run the tests");
+  });
+});
+
+/** A store holding one proposal, made by sam in acme. */
+const held = () => {
+  const store = new Map([["prp_1", proposal("prp_1")]]);
+  const coordinator = chatCoordinator();
+  coordinator.takeProposal = async (id) => {
+    const saved = store.get(id);
+    store.delete(id);
+    return saved;
+  };
+  coordinator.putProposal = async (record) => {
+    store.set(record.id, record);
+  };
+  const app = new GitHubApp({
+    appId: "1",
+    privateKey: "unused",
+    webhookSecret: "unused",
+    accountLogin: "kado",
+    appSlug: "kado",
+    apiUrl: "http://127.0.0.1:1",
+  });
+  const boards = new GitHubBoards(app, coordinator);
+  const github = new AssistantGitHub(
+    app,
+    coordinator,
+    boards,
+    new RepositoryAccess(app),
+  );
+  github.canRead = async () => true;
+  const proposals = new Proposals(coordinator, github, boards);
+  return { store, proposals };
+};
+const chatWith = (proposals: Proposals) =>
+  new CliChat({
+    chats: memoryChats().chats,
+    orgs: {
+      list: async () => ORGS,
+      resolve: async (ref) =>
+        ORGS.find((o) => o.id === ref) ?? scope(ref, [ref]),
+    },
+    role: async (owner, login) =>
+      ["acme-co", "beta-inc"].includes(owner) && ["sam", "lee"].includes(login)
+        ? "member"
+        : "none",
+    answer: async () => ({ kind: "answered", text: "" }),
+    proposals,
+  });
+
+describe("confirming a proposal with the real Proposals", () => {
+  it("won't carry out another login's proposal", async () => {
+    const { store, proposals } = held();
+    const reply = await chatWith(proposals).chat("lee", {
+      org: "acme",
+      confirm: ["prp_1"],
+    });
+    expect(reply.reply).toContain("gone already");
+    expect(store.has("prp_1")).toBe(true);
+  });
+
+  it("won't carry out the same login's proposal from another org", async () => {
+    const { store, proposals } = held();
+    const reply = await chatWith(proposals).chat("sam", {
+      org: "beta",
+      confirm: ["prp_1"],
+    });
+    expect(reply.reply).toContain("gone already");
+    expect(store.has("prp_1")).toBe(true);
   });
 });

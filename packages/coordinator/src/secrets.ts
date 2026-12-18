@@ -14,9 +14,11 @@ import {
   SecretName,
   type SecretMetadata,
 } from "@kado/protocol";
+import { z } from "zod";
 import { CoordinatorError } from "./errors";
 import { orgOfOne, type KadoOrgResolver, type KadoOrgScope } from "./kado-orgs";
 import { key } from "./table";
+import { textValue } from "./text";
 
 /**
  * Where secret values are kept: Secrets Manager in the cloud, memory in
@@ -30,6 +32,9 @@ export interface SecretValues {
 
 const errorName = (error: unknown) =>
   (error as { name?: string } | undefined)?.name ?? "";
+
+/** A secret kept as a JSON object of text values, such as keys or tokens. */
+export const StringFields = z.record(z.string(), z.string());
 
 /**
  * Secrets Manager, one secret per login, named `<prefix>/<org>/<name>`
@@ -50,7 +55,7 @@ export class AwsSecretValues implements SecretValues {
       const result = await this.client.send(
         new GetSecretValueCommand({ SecretId: this.name(id) }),
       );
-      return JSON.parse(result.SecretString ?? "{}") as Record<string, string>;
+      return StringFields.parse(JSON.parse(result.SecretString ?? "{}"));
     } catch (error) {
       if (errorName(error) === "ResourceNotFoundException") return undefined;
       throw error;
@@ -161,7 +166,7 @@ const valueId = (scope: KadoOrgScope, name: string) =>
 /** Where a kept login's values are: as recorded, else where they always were. */
 const valueOf = (item: Record<string, unknown>) =>
   item.valueId
-    ? String(item.valueId)
+    ? textValue.parse(item.valueId)
     : `${String(item.owner).toLowerCase()}/${String(item.name)}`;
 
 /**
@@ -256,10 +261,10 @@ export class SecretStore {
       .map((item) => ({
         owner: String(item.owner),
         name: String(item.name),
-        description: String(item.description ?? ""),
+        description: textValue.parse(item.description ?? ""),
         fields: (item.fields as Array<string> | undefined) ?? [],
-        createdBy: String(item.createdBy ?? ""),
-        updatedAt: String(item.updatedAt ?? ""),
+        createdBy: textValue.parse(item.createdBy ?? ""),
+        updatedAt: textValue.parse(item.updatedAt ?? ""),
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
   }

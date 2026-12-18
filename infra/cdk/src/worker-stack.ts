@@ -46,6 +46,7 @@ import type { Bucket } from "aws-cdk-lib/aws-s3";
 import { type ISecret, Secret } from "aws-cdk-lib/aws-secretsmanager";
 import type { ITopic } from "aws-cdk-lib/aws-sns";
 import type { Construct } from "constructs";
+import { ROLE_PATH } from "@kado/aws";
 import {
   efsThroughputAlarm,
   egressAlarms,
@@ -98,12 +99,8 @@ export interface WorkerStackProps extends StackProps {
   readonly egressImage?: string;
 }
 
-const COORDINATOR_DIR = dirname(
-  require.resolve("@kado/coordinator/package.json"),
-);
+const AWS_DIR = dirname(require.resolve("@kado/aws/package.json"));
 const REPO_ROOT = join(__dirname, "..", "..", "..");
-/** Must match ROLE_PATH in @kado/coordinator's pool provisioner. */
-const POOL_ROLE_PATH = "/kado/pools/";
 
 /**
  * What every worker pool shares: the network (outbound only, no NAT), the
@@ -258,7 +255,7 @@ export class WorkerStack extends Stack {
     });
 
     const provisioner = new NodejsFunction(this, "Provisioner", {
-      entry: join(COORDINATOR_DIR, "src", "lambda", "pools.ts"),
+      entry: join(AWS_DIR, "src", "lambda", "pools.ts"),
       handler: "handler",
       runtime: Runtime.NODEJS_24_X,
       architecture: Architecture.ARM_64,
@@ -302,7 +299,7 @@ export class WorkerStack extends Stack {
     props.table.grantReadWriteData(provisioner);
     egress?.grantSync(provisioner);
 
-    const poolRoles = `arn:${this.partition}:iam::${this.account}:role${POOL_ROLE_PATH}${prefix}-pool-*`;
+    const poolRoles = `arn:${this.partition}:iam::${this.account}:role${ROLE_PATH}${prefix}-pool-*`;
     const clusterCondition = {
       ArnEquals: { "ecs:cluster": cluster.clusterArn },
     };
@@ -410,8 +407,8 @@ export class WorkerStack extends Stack {
           FilterCriteria.filter({
             dynamodb: {
               NewImage: {
-                type: { S: FilterRule.isEqual("assignment") },
-                state: { S: FilterRule.isEqual("queued") },
+                type: { S: ["assignment"] },
+                state: { S: ["queued"] },
                 poolId: { S: FilterRule.exists() },
               },
             },

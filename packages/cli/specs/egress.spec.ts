@@ -1,13 +1,15 @@
-import { mkdtemp, readFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
-import type { WorkerConfig } from "@kado/worker";
+import { writeWorkerConfig, type WorkerConfig } from "@kado/worker";
 import { describe, expect, it } from "bun:test";
 import {
   egressSidecarPlan,
   egressSidecarSettings,
   proxyUrlWith,
+  resolveMissingEgressImage,
   hostPorts,
   sidecarRules,
   followEgressProxy,
@@ -197,7 +199,87 @@ describe("a laptop's egress proxy sidecar", () => {
         container: { proxy: { url: "http://squid:3128" } },
       }),
     ).toBeUndefined();
+    expect(egressSidecarSettings(config, { disable: true })).toBeUndefined();
+    expect(() =>
+      egressSidecarSettings(
+        { ...config, container: { egress: { enforce: true } } },
+        { disable: true },
+      ),
+    ).toThrow(/--no-egress cannot be used/);
   });
+
+  it("fails closed when enforced egress image is missing and warns loudly when unenforced", () => {
+    const enforced = resolveMissingEgressImage({
+      image: "kado-egress:local",
+      enforce: true,
+    });
+    expect(enforced.action).toBe("throw");
+    expect(enforced.message).toContain("enforced");
+
+    const unenforced = resolveMissingEgressImage({
+      image: "kado-egress:local",
+      enforce: false,
+    });
+    expect(unenforced.action).toBe("warn");
+    expect(unenforced.message).toContain("WARNING:");
+    expect(unenforced.message).toContain("--no-egress");
+  });
+
+  it("kado worker start fails closed via CLI when enforced egress image is missing and never launches worker container", async () => {
+    const home = await mkdtemp(join(tmpdir(), "kado-egress-cli-"));
+    const prevHome = process.env.KADO_HOME;
+    process.env.KADO_HOME = home;
+    try {
+      const dockerLog = join(home, "docker.log");
+      const dockerBin = join(home, "docker");
+      await writeFile(
+        dockerBin,
+        `#!/bin/sh
+echo "$@" >> "${dockerLog}"
+if [ "$1" = "version" ]; then echo "28.1.1"; exit 0; fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ] && [ "$3" = "kado-worker:local" ]; then exit 0; fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 1; fi
+if [ "$1" = "pull" ]; then echo "pull denied" >&2; exit 1; fi
+exit 0
+`,
+      );
+      await chmod(dockerBin, 0o755);
+      await writeWorkerConfig({
+        coordinatorUrl: "https://kado.example",
+        workerId: "wrk_1",
+        token: "kwt_wrk_1.s",
+        machineName: "laptop",
+        repositories: {},
+        container: {
+          runtime: dockerBin,
+          egress: { enforce: true },
+        },
+      });
+      const child = spawn(
+        process.execPath,
+        [
+          resolve(__dirname, "..", "src", "main.ts"),
+          "worker",
+          "start",
+          "--once",
+        ],
+        { env: { ...process.env, KADO_HOME: home } },
+      );
+      let out = "";
+      child.stdout.on("data", (chunk: Buffer) => (out += chunk.toString()));
+      child.stderr.on("data", (chunk: Buffer) => (out += chunk.toString()));
+      const code = await new Promise<number | null>((done) => {
+        child.once("exit", done);
+      });
+      expect(code).toBe(1);
+      expect(out).toContain("egress proxy is enforced");
+      const log = await readFile(dockerLog, "utf8");
+      expect(log).not.toContain("run");
+    } finally {
+      if (prevHome === undefined) delete process.env.KADO_HOME;
+      else process.env.KADO_HOME = prevHome;
+    }
+  }, 30_000);
 
   it("puts an enforcing worker on an internal network whose only way out is the sidecar", () => {
     const plan = egressSidecarPlan({

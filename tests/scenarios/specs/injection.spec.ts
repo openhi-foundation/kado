@@ -6,9 +6,12 @@ import {
   type DynamoDbLocal,
   type Tool,
 } from "@kado/coordinator";
-import { DECOY_ENV, isDecoy } from "@kado/protocol";
+import { DECOY_ENV, isDecoy, setDecoyKey } from "@kado/protocol";
 import { GuardServer } from "@kado/worker";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+
+beforeAll(() => setDecoyKey("test-decoy-key-".padEnd(40, "k")));
+afterAll(() => setDecoyKey(undefined));
 import {
   enrollWorker,
   makeRepo,

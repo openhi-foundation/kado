@@ -114,7 +114,11 @@ export const waitForDeployment = async (
   options: WaitOptions,
 ): Promise<DeploymentGate & { readonly looks: number }> => {
   const sleep =
-    options.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+    options.sleep ??
+    ((ms: number) =>
+      new Promise((r) => {
+        setTimeout(r, ms);
+      }));
   const now = options.now ?? Date.now;
   const start = now();
   let looks = 0;

@@ -101,7 +101,8 @@ describe("OrgSettings read from DynamoDB", () => {
         Key: { pk: "ORG#acme", sk: "SETTINGS" },
       }),
     );
-    expect("retiredKnob" in row?.settings).toBe(false);
+    expect(row?.settings).toBeDefined();
+    expect(row?.settings).not.toHaveProperty("retiredKnob");
   });
 
   it("still fails on an invalid known key", async () => {

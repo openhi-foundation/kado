@@ -9,6 +9,7 @@ import {
   FunctionRuntime,
   Function as EdgeFunction,
   PriceClass,
+  SecurityPolicyProtocol,
   ViewerProtocolPolicy,
 } from "aws-cdk-lib/aws-cloudfront";
 import { S3BucketOrigin } from "aws-cdk-lib/aws-cloudfront-origins";
@@ -81,6 +82,7 @@ export class DataStack extends Stack {
     });
 
     this.artifacts = new Bucket(this, "Artifacts", {
+      versioned: true,
       blockPublicAccess: BlockPublicAccess.BLOCK_ALL,
       encryption: BucketEncryption.S3_MANAGED,
       enforceSSL: true,
@@ -91,6 +93,14 @@ export class DataStack extends Stack {
           expiration: Duration.days(props.artifactRetentionDays),
           abortIncompleteMultipartUploadAfter: Duration.days(1),
         },
+        // Versioning keeps what expiry "deletes"; drop it on the same clock.
+        {
+          id: "expire-noncurrent-artifacts",
+          noncurrentVersionExpiration: Duration.days(
+            props.artifactRetentionDays,
+          ),
+          expiredObjectDeleteMarker: true,
+        },
       ],
     });
 
@@ -100,6 +110,7 @@ export class DataStack extends Stack {
     // path is a 403, never a listing. Kept with the data so the bucket
     // policy CloudFront needs lives beside the bucket.
     this.screenshots = new Bucket(this, "Screenshots", {
+      versioned: true,
       blockPublicAccess: BlockPublicAccess.BLOCK_ALL,
       encryption: BucketEncryption.S3_MANAGED,
       enforceSSL: true,
@@ -109,6 +120,11 @@ export class DataStack extends Stack {
           id: "expire-screenshots",
           expiration: Duration.days(SCREENSHOT_RETENTION_DAYS),
           abortIncompleteMultipartUploadAfter: Duration.days(1),
+        },
+        {
+          id: "expire-noncurrent-screenshots",
+          noncurrentVersionExpiration: Duration.days(SCREENSHOT_RETENTION_DAYS),
+          expiredObjectDeleteMarker: true,
         },
       ],
     });
@@ -129,6 +145,7 @@ export class DataStack extends Stack {
     const cdn = new Distribution(this, "ScreenshotsCdn", {
       comment: "Kado QA screenshots",
       priceClass: PriceClass.PRICE_CLASS_100,
+      minimumProtocolVersion: SecurityPolicyProtocol.TLS_V1_2_2021,
       defaultBehavior: {
         ...behavior,
         functionAssociations: [
@@ -137,6 +154,11 @@ export class DataStack extends Stack {
       },
       additionalBehaviors: { "qa/*": behavior },
     });
+    // CloudFront rejects a minimum protocol version alongside the default
+    // *.cloudfront.net certificate, so the L2 construct omits it from the
+    // template; CloudFront applies TLSv1 there. The prop above takes effect
+    // once an alternate domain name with an ACM certificate (us-east-1) is
+    // attached.
     this.screenshotsDomain = cdn.distributionDomainName;
   }
 }

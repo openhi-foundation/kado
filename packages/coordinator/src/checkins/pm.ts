@@ -1,3 +1,5 @@
+import type { ReplenishPolicy } from "@kado/protocol";
+import { z } from "zod";
 import { dollars, monthName } from "../budget";
 
 /** A Fridge card is released when everything it waits on has landed. */
@@ -186,4 +188,422 @@ export const draftLimitRequest = (
     `Why: ${show(r, r.used)} used so far in ${month}, projected ${show(r, status.projected)} by the month's end.`,
     "For a person to approve or submit; Kado changes nothing itself.",
   ].join("\n");
+};
+
+const NAMED_PRIORITY: Record<string, number> = {
+  critical: 0,
+  urgent: 0,
+  high: 1,
+  "high-priority": 1,
+  medium: 2,
+  normal: 2,
+  low: 3,
+};
+
+const DEFAULT_BLOCKED_LABELS = new Set([
+  "blocked",
+  "kado:needs-help",
+  "status:blocked",
+  "status/blocked",
+]);
+
+export const normalizeLogin = (login: string): string =>
+  login
+    .trim()
+    .replace(/^@/, "")
+    .replace(/\[bot\]$/i, "")
+    .toLowerCase();
+
+/** What blocks an issue, as GitHub's `/dependencies/blocked_by` API lists it. */
+export const BlockedByList = z.array(
+  z.object({
+    number: z.number(),
+    state: z.string(),
+    state_reason: z.string().nullish(),
+    repository_url: z.string().optional(),
+    pull_request: z.object({ merged_at: z.string().nullish() }).optional(),
+  }),
+);
+
+/**
+ * Parse GitHub's `/dependencies/blocked_by` payload unconditionally (fail-closed
+ * on malformed non-array payloads) into all refs, open refs, and landed refs.
+ */
+export const parseBlockedBy = (
+  raw: unknown,
+  fallbackOwnerRepo: string,
+): {
+  readonly refs: Array<string>;
+  readonly open: Array<string>;
+  readonly landed: Set<string>;
+} => {
+  const refs: Array<string> = [];
+  const open: Array<string> = [];
+  const landed = new Set<string>();
+
+  for (const b of BlockedByList.parse(raw)) {
+    const where = b.repository_url?.split("/repos/")[1] ?? fallbackOwnerRepo;
+    const ref = `${where}#${b.number}`;
+    const done = b.pull_request
+      ? Boolean(b.pull_request.merged_at)
+      : b.state === "closed" && b.state_reason !== "not_planned";
+    refs.push(ref);
+
+    if (done) {
+      landed.add(ref);
+    } else {
+      open.push(ref);
+    }
+  }
+
+  return { refs, open, landed };
+};
+
+/** Open wait reasons derived from a task's `waiting` record, if any. */
+export const taskOpenWaits = (
+  task:
+    { readonly waiting?: { readonly on?: ReadonlyArray<string> } } | undefined,
+): Array<string> => {
+  if (!task?.waiting) {
+    return [];
+  }
+
+  return task.waiting.on?.length
+    ? [...task.waiting.on]
+    : ["waiting_for_answer"];
+};
+
+const labelPriority = (raw: string): number => {
+  const label = raw.trim().toLowerCase();
+  if (!label) {
+    return Number.POSITIVE_INFINITY;
+  }
+
+  const directP = /^p(\d+)$/.exec(label);
+  if (directP) {
+    return Number(directP[1]);
+  }
+
+  if (label in NAMED_PRIORITY) {
+    return NAMED_PRIORITY[label];
+  }
+
+  const prefixed = /^priority\s*[:/-]\s*(.+)$/.exec(label);
+  if (!prefixed) {
+    return Number.POSITIVE_INFINITY;
+  }
+
+  const value = prefixed[1].trim();
+  const numeric = /^p?(\d+)$/.exec(value);
+  if (numeric) {
+    return Number(numeric[1]);
+  }
+
+  return value in NAMED_PRIORITY
+    ? NAMED_PRIORITY[value]
+    : Number.POSITIVE_INFINITY;
+};
+
+/**
+ * Priority rank for a label set: lower numbers sort first (0 is highest),
+ * and cards without a priority label sort after all prioritized ones.
+ */
+export const priorityRank = (labels: ReadonlyArray<string>): number => {
+  let best = Number.POSITIVE_INFINITY;
+
+  for (const raw of labels) {
+    best = Math.min(best, labelPriority(raw));
+  }
+
+  return best;
+};
+
+export interface ReplenishCandidateInput {
+  readonly contentId: string;
+  readonly itemId: string;
+  /** Issue reference, e.g. "acme/app#12". */
+  readonly ref: string;
+  readonly number: number;
+  readonly title: string;
+  /** Issue body; missing or whitespace-only marks the card unscoped. */
+  readonly body?: string | null;
+  readonly state?: string;
+  readonly column?: string;
+  readonly labels: ReadonlyArray<string>;
+  readonly assignees: ReadonlyArray<string>;
+  /** Open blocking issue/PR refs (from `blocked_by` or task waits). */
+  readonly openWaitsOn?: ReadonlyArray<string>;
+}
+
+export interface SelectReplenishmentInput {
+  readonly policy: ReplenishPolicy | undefined;
+  readonly readyCount: number;
+  /** Remaining WIP slots (`limit - used`), or `Infinity` when unlimited. */
+  readonly idleWipSlots: number;
+  readonly overBudget: boolean;
+  /** Logins belonging to Kado so human assignees can be distinguished. */
+  readonly kadoLogins?: ReadonlyArray<string>;
+  /** Board-specific blocked label(s) checked alongside built-in defaults. */
+  readonly blockedLabels?: ReadonlyArray<string>;
+  readonly candidates: ReadonlyArray<ReplenishCandidateInput>;
+}
+
+export interface ReplenishCandidate {
+  readonly contentId: string;
+  readonly itemId: string;
+  readonly ref: string;
+  readonly number: number;
+  readonly title: string;
+  readonly fromColumn: string;
+  readonly priority: number;
+}
+
+export interface ReplenishmentProposal {
+  readonly board: string;
+  readonly targetColumn: string;
+  readonly readyCount: number;
+  readonly targetReadyCount: number;
+  readonly candidates: ReadonlyArray<ReplenishCandidate>;
+}
+
+export interface ReplenishmentMove extends ReplenishCandidate {
+  readonly board: string;
+  readonly targetColumn: string;
+}
+
+export interface ReplenishmentSweepResult {
+  readonly moved: ReadonlyArray<ReplenishmentMove>;
+  readonly proposed: ReadonlyArray<ReplenishmentProposal>;
+}
+
+const buildBlockedSet = (
+  extra: ReadonlyArray<string> | undefined,
+): Set<string> => {
+  const blocked = new Set(DEFAULT_BLOCKED_LABELS);
+
+  for (const label of extra ?? []) {
+    const key = label.trim().toLowerCase();
+    if (key) {
+      blocked.add(key);
+    }
+  }
+
+  return blocked;
+};
+
+const buildKadoSet = (
+  kadoLogins: ReadonlyArray<string> | undefined,
+): Set<string> =>
+  new Set((kadoLogins ?? []).map(normalizeLogin).filter(Boolean));
+
+const isUnblockedAndUnowned = (
+  card: Pick<
+    ReplenishCandidateInput,
+    "state" | "labels" | "assignees" | "openWaitsOn"
+  >,
+  blocked: ReadonlySet<string>,
+  kado: ReadonlySet<string>,
+): boolean => {
+  if (card.state !== undefined && card.state.toUpperCase() !== "OPEN") {
+    return false;
+  }
+
+  if (card.openWaitsOn?.length) {
+    return false;
+  }
+
+  if (card.labels.some((l) => blocked.has(l.trim().toLowerCase()))) {
+    return false;
+  }
+
+  return !card.assignees.some((a) => {
+    const login = normalizeLogin(a);
+    return Boolean(login) && !kado.has(login);
+  });
+};
+
+/**
+ * Whether a card sitting in a ready column counts toward `readyCount`: open,
+ * unblocked, and not assigned to a person.
+ */
+export const isReadyCardEligible = (
+  card: Pick<
+    ReplenishCandidateInput,
+    "state" | "labels" | "assignees" | "openWaitsOn"
+  >,
+  opts: {
+    readonly kadoLogins?: ReadonlyArray<string>;
+    readonly blockedLabels?: ReadonlyArray<string>;
+  } = {},
+): boolean =>
+  isUnblockedAndUnowned(
+    card,
+    buildBlockedSet(opts.blockedLabels),
+    buildKadoSet(opts.kadoLogins),
+  );
+
+type RankedCandidate = ReplenishCandidate & { readonly fromIndex: number };
+
+const compareRankedCandidates = (
+  a: RankedCandidate,
+  b: RankedCandidate,
+): number => {
+  if (a.priority !== b.priority) {
+    return a.priority - b.priority;
+  }
+
+  if (a.fromIndex !== b.fromIndex) {
+    return a.fromIndex - b.fromIndex;
+  }
+
+  if (a.number !== b.number) {
+    return a.number - b.number;
+  }
+
+  const byRef = a.ref.toLowerCase().localeCompare(b.ref.toLowerCase());
+  if (byRef !== 0) {
+    return byRef;
+  }
+
+  return a.contentId.localeCompare(b.contentId);
+};
+
+const deduplicateRanked = (
+  sorted: ReadonlyArray<RankedCandidate>,
+): Array<ReplenishCandidate> => {
+  const seenContent = new Set<string>();
+  const seenItem = new Set<string>();
+  const unique: Array<ReplenishCandidate> = [];
+
+  for (const { fromIndex: _fi, ...candidate } of sorted) {
+    if (
+      seenContent.has(candidate.contentId) ||
+      seenItem.has(candidate.itemId)
+    ) {
+      continue;
+    }
+
+    seenContent.add(candidate.contentId);
+    seenItem.add(candidate.itemId);
+    unique.push(candidate);
+  }
+
+  return unique;
+};
+
+/**
+ * Select eligible backlog cards to replenish a board's first ready column.
+ * Returns [] when replenishment is unset, the ready column is already at
+ * target, WIP has no idle slots, or the organization is over budget.
+ */
+export const selectReplenishmentCandidates = (
+  input: SelectReplenishmentInput,
+): Array<ReplenishCandidate> => {
+  const { policy, readyCount, idleWipSlots, overBudget } = input;
+  if (!policy || overBudget || !(idleWipSlots > 0)) {
+    return [];
+  }
+
+  const needed = Math.max(0, policy.targetReadyCount - Math.max(0, readyCount));
+  const cap = Math.min(
+    needed,
+    idleWipSlots,
+    policy.maxPerSweep ?? Number.POSITIVE_INFINITY,
+  );
+  if (!(cap > 0)) {
+    return [];
+  }
+
+  const fromOrder = new Map<string, number>();
+  for (const col of policy.from) {
+    const key = col.trim().toLowerCase();
+    if (key && !fromOrder.has(key)) {
+      fromOrder.set(key, fromOrder.size);
+    }
+  }
+  if (fromOrder.size === 0) {
+    return [];
+  }
+
+  const blocked = buildBlockedSet(input.blockedLabels);
+  const kado = buildKadoSet(input.kadoLogins);
+  const eligible: Array<RankedCandidate> = [];
+
+  for (const card of input.candidates) {
+    const fromColumn = card.column?.trim();
+    const fromIndex = fromColumn
+      ? fromOrder.get(fromColumn.toLowerCase())
+      : undefined;
+    if (fromColumn === undefined || fromIndex === undefined) {
+      continue;
+    }
+
+    if (!card.title.trim() || !card.body?.trim()) {
+      continue;
+    }
+
+    if (!isUnblockedAndUnowned(card, blocked, kado)) {
+      continue;
+    }
+
+    eligible.push({
+      contentId: card.contentId,
+      itemId: card.itemId,
+      ref: card.ref,
+      number: card.number,
+      title: card.title,
+      fromColumn,
+      priority: priorityRank(card.labels),
+      fromIndex,
+    });
+  }
+
+  const sorted = eligible.toSorted(compareRankedCandidates);
+  return deduplicateRanked(sorted).slice(0, Math.floor(cap));
+};
+
+export const REPLENISH_MARKER = "<!-- kado:replenish -->";
+
+/** Concise audit note posted on an issue moved by auto-replenishment. */
+export const replenishmentAuditNote = (args: {
+  readonly board: string;
+  readonly fromColumn: string;
+  readonly targetColumn: string;
+  readonly readyCount: number;
+  readonly targetReadyCount: number;
+  readonly idleWipSlots: number;
+}): string => {
+  const wip = Number.isFinite(args.idleWipSlots)
+    ? `${args.idleWipSlots} idle WIP slot${args.idleWipSlots === 1 ? "" : "s"}`
+    : "WIP open";
+  return [
+    REPLENISH_MARKER,
+    `Moved from \`${args.fromColumn}\` to \`${args.targetColumn}\` on ${args.board} (ready ${args.readyCount}/${args.targetReadyCount}, ${wip}).`,
+  ].join("\n");
+};
+
+/** Concise check-in summary string for a proposed batch promotion. */
+export const replenishmentProposalDetail = (
+  proposal: ReplenishmentProposal,
+): string =>
+  `to ${proposal.targetColumn} (${proposal.readyCount}/${proposal.targetReadyCount}): ${proposal.candidates.map((c) => c.ref).join(", ")}`;
+
+/**
+ * Returns the detail string to record for a `replenish_propose` check-in
+ * action, or undefined when the most recent recorded action is already identical.
+ */
+export const nextReplenishProposalDetail = (
+  latestAction:
+    { readonly action: string; readonly detail?: string } | undefined,
+  proposal: ReplenishmentProposal,
+): string | undefined => {
+  const detail = replenishmentProposalDetail(proposal);
+  if (
+    latestAction?.action === "replenish_propose" &&
+    latestAction.detail === detail.slice(0, 300)
+  ) {
+    return undefined;
+  }
+
+  return detail;
 };

@@ -1,26 +1,34 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  chmod,
   mkdir,
   mkdtemp,
   readFile,
-  readlink,
-  rename,
   rm,
   rmdir,
   stat,
-  symlink,
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { gunzipSync } from "node:zlib";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { DEFAULT_DIST_BASE } from "./hosted";
+import {
+  getHostAdapter,
+  legacyHost,
+  releaseAdapter,
+  resolveHostAdapter,
+} from "./platform/registry";
+import { switchCurrent as activateSymlink } from "./platform/posix-base";
+import { RELEASE_TARGETS, VERSION } from "./platform/types";
+import type {
+  HostOptions,
+  HostSelection,
+  ReleasePlatform,
+} from "./platform/types";
 
 /**
- * `kado update`: the same steps as install.sh, for a kado install.sh put
- * here. The published install.sh is the feed: its `KADO_...="..."` lines
+ * Both installers share one feed. The published install.sh's `KADO_...="..."` lines
  * name the newest version and each platform's file and SHA-256. It is
  * read, never run.
  */
@@ -28,30 +36,16 @@ export const installRoot = (
   env: Record<string, string | undefined> = process.env,
 ) => env.KADO_ROOT ?? join(homedir(), ".openhi", "kado");
 
-export type Platform =
-  "darwin-arm64" | "darwin-x64" | "linux-x64" | "linux-arm64";
-
+export type Platform = ReleasePlatform;
 export const platformOf = (
-  os: NodeJS.Platform = process.platform,
-  arch: string = process.arch,
-): Platform | undefined => {
-  const key = `${os}-${arch}`;
-  return (
-    {
-      "darwin-arm64": "darwin-arm64",
-      "darwin-x64": "darwin-x64",
-      "linux-x64": "linux-x64",
-      "linux-arm64": "linux-arm64",
-    } as const
-  )[key];
-};
+  os?: HostSelection,
+  arch?: string,
+): Platform | undefined => resolveHostAdapter(os).releasePlatform(arch);
 
 export interface Release {
   readonly version: string;
   readonly files: Partial<Record<Platform, { file: string; sha256: string }>>;
 }
-
-const VERSION = /^\d+\.\d+\.\d+$/;
 
 /** What a published install.sh names: the first of each `KADO_...="..."` line. */
 export const parseInstaller = (text: string): Release => {
@@ -67,18 +61,14 @@ export const parseInstaller = (text: string): Release => {
     );
   }
   const files: Release["files"] = {};
-  for (const platform of [
-    "darwin-arm64",
-    "darwin-x64",
-    "linux-x64",
-    "linux-arm64",
-  ] as const) {
+  for (const [platform, target] of RELEASE_TARGETS) {
+    const extension = getHostAdapter(target).updater.extension;
     const name = platform.toUpperCase().replace("-", "_");
     const file = values.get(`KADO_${name}_FILE`) ?? "";
     const sha256 = values.get(`KADO_${name}_SHA256`) ?? "";
     if (!file && !sha256) continue;
     if (
-      file !== `kado-${version}-${platform}.gz` ||
+      file !== `kado-${version}-${platform}.${extension}` ||
       !/^[0-9a-f]{64}$/.test(sha256)
     ) {
       throw new Error(
@@ -121,8 +111,7 @@ const alive = (pid: number) => {
 export const takeInstallLock = async (
   root: string,
   waitMs = 120_000,
-  sleep: (ms: number) => Promise<void> = (ms) =>
-    new Promise((wake) => setTimeout(wake, ms)),
+  sleep: (ms: number) => Promise<void> = delay,
 ): Promise<() => Promise<void>> => {
   const lock = join(root, ".install.lock");
   const deadline = Date.now() + waitMs;
@@ -159,29 +148,21 @@ export const takeInstallLock = async (
   };
 };
 
-/** The version `current` points at, if install.sh installed this kado. */
 export const activeVersion = async (
   root: string,
-): Promise<string | undefined> => {
-  try {
-    const target = await readlink(join(root, "current"));
-    return VERSION.test(target) ? target : undefined;
-  } catch {
-    return undefined;
-  }
-};
-
-/** Point `current` at a version: a new link renamed over the old one. */
-export const switchCurrent = async (root: string, version: string) => {
-  const temp = join(root, `.current.${process.pid}`);
-  await rm(temp, { force: true });
-  await symlink(version, temp);
-  await rename(temp, join(root, "current"));
-};
+  windows = false,
+): Promise<string | undefined> =>
+  legacyHost(windows).updater.activeVersion(root);
+export const switchCurrent = activateSymlink;
 
 export type UpdateOutcome =
   | { readonly kind: "latest"; readonly version: string }
-  | { readonly kind: "available"; readonly from: string; readonly to: string }
+  | {
+      readonly kind: "available";
+      readonly external?: boolean;
+      readonly from: string;
+      readonly to: string;
+    }
   | {
       readonly kind: "updated";
       readonly from: string;
@@ -189,8 +170,11 @@ export type UpdateOutcome =
       readonly restarted: boolean;
     };
 
-export interface UpdateOptions {
+export interface UpdateOptions extends Omit<HostOptions, "platform"> {
   readonly root?: string;
+  readonly bin?: string;
+  readonly executable?: string;
+  readonly runningVersion?: string;
   readonly base?: string;
   readonly fetcher?: typeof fetch;
   readonly platform?: Platform;
@@ -211,58 +195,126 @@ export interface UpdateOptions {
 const runVersion = (binary: string) =>
   (spawnSync(binary, ["--version"], { encoding: "utf8" }).stdout ?? "").trim();
 
+const restartAfterUpdate = ({ restart, log }: UpdateOptions) => {
+  try {
+    return restart?.() ?? false;
+  } catch (error) {
+    const warning = `Warning: kado was updated, but the worker service restart failed: ${String(error)}`;
+
+    if (log) {
+      log(warning);
+    } else {
+      process.stderr.write(`${warning}\n`);
+    }
+
+    return false;
+  }
+};
+
 export const update = async (
   options: UpdateOptions,
 ): Promise<UpdateOutcome> => {
   const root = options.root ?? installRoot();
+
   const configured =
     options.base ?? process.env.KADO_DIST_BASE ?? DEFAULT_DIST_BASE;
+
   const base = configured.replace(/\/+$/, "");
   const fetcher = options.fetcher ?? fetch;
-  const sleep =
-    options.sleep ??
-    ((ms: number) => new Promise((wake) => setTimeout(wake, ms)));
+  const sleep = options.sleep ?? delay;
   const log = options.log ?? (() => undefined);
-  if (!/^https:\/\//.test(base) && !/^file:\/\//.test(base)) {
+
+  if (!base.startsWith("https://") && !base.startsWith("file://")) {
     throw new Error(
       "KADO_DIST_BASE must be an https:// address (or file:// for a local copy)",
     );
   }
-  const from = await activeVersion(root);
+
+  const { platform: requested, ...host } = options;
+
+  const adapter = requested
+    ? releaseAdapter(requested, host)
+    : resolveHostAdapter(host);
+
+  const platform = adapter.releasePlatform();
+  const { updater } = adapter;
+
+  const exe = resolve(
+    options.bin ?? process.env.KADO_BIN ?? join(homedir(), ".local", "bin"),
+    updater.binaryName,
+  );
+
+  const managed = updater.isManaged({
+    exe,
+    executable: options.executable ?? process.execPath,
+  });
+
+  const installedVersion = managed
+    ? await updater.activeVersion(root)
+    : undefined;
+
+  const from =
+    installedVersion ??
+    (updater.allowExternalCheck && options.check
+      ? options.runningVersion
+      : undefined);
+
   if (!from) {
-    throw new Error(
-      `kado update only updates a kado that install.sh installed (no ${join(root, "current")}); install with curl -fsSL ${base}/kado/install.sh | sh`,
-    );
+    throw updater.unmanagedError(root, base);
   }
-  const platform = options.platform ?? platformOf();
+
   if (!platform) {
     throw new Error(
-      `kado is not published for ${process.platform} ${process.arch}`,
+      `kado is not published for ${adapter.os} ${options.arch ?? process.arch}`,
     );
   }
 
   const get = async (url: string): Promise<Buffer> => {
-    if (url.startsWith("file://")) return readFile(new URL(url));
+    if (url.startsWith("file://")) {
+      return readFile(new URL(url));
+    }
+
     const response = await fetcher(url);
-    if (!response.ok) throw new Error(`${url} answered ${response.status}`);
+
+    if (!response.ok) {
+      throw new Error(`${url} answered ${response.status}`);
+    }
+
     return Buffer.from(await response.arrayBuffer());
   };
+
   const release = parseInstaller(
     (await get(`${base}/kado/install.sh`)).toString("utf8"),
   );
+
+  if (!options.check) {
+    await updater.prepareUpdate(exe);
+  }
+
   const order = compareVersions(release.version, from);
-  if (order === 0) return { kind: "latest", version: from };
+
+  if (order === 0) {
+    return { kind: "latest", version: from };
+  }
+
   if (order < 0) {
     throw new Error(
       `the published kado (${release.version}) is older than this one (${from}); not going back`,
     );
   }
-  if (options.check) return { kind: "available", from, to: release.version };
+
   const entry = release.files[platform];
+
   if (!entry) {
     throw new Error(
       `kado ${release.version} was not published for ${platform}`,
     );
+  }
+
+  if (options.check) {
+    const available = { kind: "available", from, to: release.version } as const;
+
+    return installedVersion ? available : { ...available, external: true };
   }
 
   // Never while a run is under way: the restart would interrupt it.
@@ -272,59 +324,103 @@ export const update = async (
         "a run is in progress on this computer; try again when it finishes, or pass --wait",
       );
     }
+
     log("waiting for the run in progress to finish");
     await sleep(15_000);
   }
 
-  const release_ = await takeInstallLock(root);
+  const unlock = await takeInstallLock(root);
   const dest = join(root, release.version);
   let stage: string | undefined;
+
   try {
     if (await options.busy()) {
       throw new Error("a run started; try again when it finishes");
     }
+
     // Compared again under the lock: another update may have gone first.
-    const now = (await activeVersion(root)) ?? from;
+    const now = await updater.activeVersion(root);
+
+    if (!now) {
+      throw new Error("installation changed while waiting for the lock");
+    }
+
     if (compareVersions(release.version, now) <= 0) {
       return { kind: "latest", version: now };
     }
+
+    const { binaryName } = updater;
+
     const installed =
       (
         await readFile(join(dest, "KADO.sha256"), "utf8").catch(() => "")
-      ).trim() === entry.sha256 && (await exists(join(dest, "bin", "kado")));
+      ).trim() === entry.sha256 &&
+      (await exists(join(dest, "bin", binaryName)));
+
     if (!installed) {
       if (await exists(dest)) {
         throw new Error(
           `${dest} exists but is not this release: move it aside and try again`,
         );
       }
+
       stage = await mkdtemp(join(root, ".staging."));
       log(`downloading kado ${release.version}`);
-      const body = await get(`${base}/kado/${release.version}/${entry.file}`);
+
+      const body = await get(
+        `${base}/kado/releases/${release.version}/${entry.file}`,
+      );
+
       const got = createHash("sha256").update(body).digest("hex");
+
       if (got !== entry.sha256) {
         throw new Error(
           `the download is ${got}, not the published ${entry.sha256}; nothing changed`,
         );
       }
+
       await mkdir(join(stage, "tree", "bin"), { recursive: true });
-      const binary = join(stage, "tree", "bin", "kado");
-      await writeFile(binary, gunzipSync(body));
-      await chmod(binary, 0o755);
+      const binary = join(stage, "tree", "bin", binaryName);
+      await writeFile(binary, updater.extractBinary(body));
+      await updater.finalizeBinary(binary);
       const said = (options.versionOf ?? runVersion)(binary);
+
       if (said !== release.version) {
         throw new Error(
           `the downloaded kado says it is "${said}", not ${release.version}; nothing changed`,
         );
       }
+
       await writeFile(join(stage, "tree", "KADO.sha256"), `${entry.sha256}\n`);
-      await rename(join(stage, "tree"), dest);
+      const tree = join(stage, "tree");
+      await updater.moveStagedTree(tree, dest, sleep);
     }
-    await switchCurrent(root, release.version);
+
+    await updater.activateRelease({
+      root,
+      exe,
+      from: now,
+      version: release.version,
+      sha256: entry.sha256,
+      sleep,
+    });
   } finally {
-    if (stage) await rm(stage, { recursive: true, force: true });
-    await release_();
+    // The lock goes first: Windows can still hold the executable just run,
+    // and a stage that cannot be removed yet must not strand the lock or
+    // replace the error that brought us here.
+    await unlock();
+
+    if (stage) {
+      await rm(stage, {
+        recursive: true,
+        force: true,
+        maxRetries: 8,
+        retryDelay: 150,
+      }).catch(() => log(`could not remove ${stage}; delete it later`));
+    }
   }
-  const restarted = options.restart?.() ?? false;
+
+  const restarted = updater.shouldRestartService && restartAfterUpdate(options);
+
   return { kind: "updated", from, to: release.version, restarted };
 };

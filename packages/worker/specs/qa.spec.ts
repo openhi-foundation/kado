@@ -1,4 +1,11 @@
-import { chmod, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdtemp,
+  readFile,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -6,9 +13,14 @@ import {
   makeDecoys,
   MAX_SCREENSHOT_BYTES,
   MAX_SCREENSHOTS,
+  setDecoyKey,
   type AssignmentSpec,
 } from "@kado/protocol";
-import { describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
+beforeAll(() => setDecoyKey("test-decoy-key-".padEnd(40, "k")));
+afterAll(() => setDecoyKey(undefined));
+import { z } from "zod";
 import {
   screenshotFiles,
   secretsDotenv,
@@ -36,6 +48,21 @@ describe("QA runs", () => {
     expect(found[0].name).toBe("1-step.png");
     expect(found[1].name).toBe("2-step.png");
     expect(found.at(-1)?.name).toBe(`${MAX_SCREENSHOTS}-step.png`);
+  });
+
+  it("find a build run's PNG, JPEG and WebP files, skipping symlinks, without any QA setup", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "kado-build-shots-"));
+    await writeFile(join(dir, "a.png"), "png");
+    await writeFile(join(dir, "b.jpeg"), "jpeg");
+    await writeFile(join(dir, "c.webp"), "webp");
+    const outside = join(
+      await mkdtemp(join(tmpdir(), "kado-outside-")),
+      "outside.png",
+    );
+    await writeFile(outside, "secret");
+    await symlink(outside, join(dir, "d.png"));
+    const found = await screenshotFiles(dir);
+    expect(found.map((f) => f.name)).toEqual(["a.png", "b.jpeg", "c.webp"]);
   });
 
   it("find nothing when no screenshots were taken", async () => {
@@ -234,13 +261,15 @@ rl.on("line", (line) => {
     };
     try {
       expect(browser.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
-      const recorded = JSON.parse(await readFile(meta, "utf8")) as {
-        cwd: string;
-        args: Array<string>;
-        hasAws: boolean;
-        hasKadoToken: boolean;
-        hasAnthropicKey: boolean;
-      };
+      const recorded = z
+        .object({
+          cwd: z.string(),
+          args: z.array(z.string()),
+          hasAws: z.boolean(),
+          hasKadoToken: z.boolean(),
+          hasAnthropicKey: z.boolean(),
+        })
+        .parse(JSON.parse(await readFile(meta, "utf8")));
       expect(recorded.cwd).toContain("shots");
       expect(recorded.args).toContain("--no-webmcp");
       expect(recorded.args).toContain("--secrets");

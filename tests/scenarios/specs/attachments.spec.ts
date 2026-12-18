@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { FakeAgent } from "@kado/agents";
 import type { DynamoDbLocal } from "@kado/coordinator";
+import { StoredChanges } from "@kado/protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import {
   enrollWorker,
@@ -75,9 +76,9 @@ describe("images", () => {
       assignmentId,
       assignment.currentAttemptId!,
     ))!;
-    const changes = JSON.parse(await readFile(attempt.changesRef!, "utf8")) as {
-      files: Array<{ path: string }>;
-    };
+    const changes = StoredChanges.parse(
+      JSON.parse(await readFile(attempt.changesRef!, "utf8")),
+    );
     expect(changes.files.map((f) => f.path)).toEqual(["fix.txt"]);
   }, 60_000);
 });

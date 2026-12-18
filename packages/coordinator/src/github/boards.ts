@@ -4,6 +4,7 @@ import {
   type BoardSettings,
   type BoardState,
 } from "@kado/protocol";
+import type { JsonValue } from "@kado/protocol";
 import {
   boardName,
   type BoardRecord,
@@ -13,6 +14,7 @@ import {
   type ResolvedBoard,
 } from "../coordinator";
 import { CoordinatorError } from "../errors";
+import { boardOwner } from "../substrate/utils/strings";
 import { GitHubError, type GitHubApp } from "./app";
 
 interface Field {
@@ -190,8 +192,6 @@ export interface CardPlace {
   readonly rules?: string;
 }
 
-const ownerOf = (board: string) => board.slice(0, board.lastIndexOf("/"));
-
 /**
  * A user token for the account people assign issues to. An installation only
  * sees its own organization, so a card whose issue is elsewhere can be read
@@ -204,7 +204,7 @@ export interface AccountToken {
 
 export type Query = <T>(
   query: string,
-  variables: Record<string, unknown>,
+  variables: Record<string, JsonValue>,
 ) => Promise<T>;
 
 /** GitHub refused the account's token for this card, rather than failing. */
@@ -270,11 +270,6 @@ export class GitHubBoards {
   ) {}
 
   /**
-   * How to reach a card on this board whose issue belongs to `owner`: the
-   * board owner's installation for its own organization's issues, the
-   * account's token for others, or undefined when no token is connected.
-   */
-  /**
    * How to read and change a board's cards for an issue in `owner`: the
    * board owner's installation for its own issues, the account's token for
    * other organizations', or undefined when neither can.
@@ -283,9 +278,9 @@ export class GitHubBoards {
     board: BoardRecord,
     owner: string | undefined,
   ): Promise<{ query: Query; asAccount: boolean } | undefined> {
-    const boardOwner = ownerOf(board.board);
-    if (!owner || owner.toLowerCase() === boardOwner.toLowerCase()) {
-      const installationId = await this.app.installationFor(boardOwner);
+    const projectOwner = boardOwner(board.board);
+    if (!owner || owner.toLowerCase() === projectOwner.toLowerCase()) {
+      const installationId = await this.app.installationFor(projectOwner);
       return {
         query: (q, v) => this.app.graphql(installationId, q, v),
         asAccount: false,
@@ -310,7 +305,7 @@ export class GitHubBoards {
     const boards = await this.boardsFor(contentId);
     if (boards.length === 0) return [];
     const crossOrg = boards.filter(
-      (b) => ownerOf(b.board).toLowerCase() !== owner.toLowerCase(),
+      (b) => boardOwner(b.board).toLowerCase() !== owner.toLowerCase(),
     );
     if (crossOrg.length === 0 || (await this.account?.token())) return [];
     return crossOrg.map((b) => b.board);
@@ -412,19 +407,19 @@ export class GitHubBoards {
     return boards.filter((b) => items.some((i) => i.board === b.board));
   }
 
-  /**
-   * Where an issue's cards sit on the boards that gate work, with ready
-   * columns or rules. Empty when none do. Throws when GitHub can't be read.
-   */
   /** The boards an organization owns that start work only from ready columns. */
   public async readyBoardsOf(owner: string): Promise<Array<BoardRecord>> {
     return (await this.coordinator.listBoards()).filter(
       (b) =>
-        ownerOf(b.board).toLowerCase() === owner.toLowerCase() &&
+        boardOwner(b.board).toLowerCase() === owner.toLowerCase() &&
         Boolean(b.settings.ready?.length),
     );
   }
 
+  /**
+   * Where an issue's cards sit on the boards that gate work, with ready
+   * columns or rules. Empty when none do. Throws when GitHub can't be read.
+   */
   public async gatedPlaces(
     contentId: string,
     owner?: string,
@@ -489,7 +484,8 @@ export class GitHubBoards {
 
   /**
    * Move an issue's cards to the column each board names for this state.
-   * Never throws: a board that can't be updated is logged and skipped.
+   * Logs and skips board move errors unless `opts.throwOnError` is set
+   * (coordinator and board lookup errors still propagate).
    * Returns the cards this moved into a Testing column.
    */
   public async move(
@@ -583,7 +579,9 @@ export class GitHubBoards {
   }
 
   /**
-   * Put a card in a column its board's workflow names, on one board. Throws
+   * Put a card in a column its board's workflow or ready config names, on one
+   * board. Returns true if the card moved on GitHub, false if it was already
+   * there or skipped for a cross-org card without an account token. Throws
    * when GitHub can't be written, so a handoff that failed is retried.
    */
   public async moveToColumn(
@@ -591,15 +589,14 @@ export class GitHubBoards {
     board: string,
     column: string,
     owner?: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const item = (await this.coordinator.boardItems(contentId)).find(
       (i) => i.board === board,
     );
     const record = (await this.coordinator.listBoards()).find(
       (b) => b.board === board,
     );
-    const optionId = record?.project.options[column];
-    if (!item || !record || !optionId) {
+    if (!item || !record) {
       throw new CoordinatorError(
         "not_found",
         `${board} has no column "${column}" to move the card to`,
@@ -613,12 +610,26 @@ export class GitHubBoards {
         reason: "cross_org",
         column,
       });
-      return;
+      return false;
+    }
+    let optionId: string | undefined = record.project.options[column];
+    if (!optionId && record.settings.ready?.includes(column)) {
+      const field = await via.query<{
+        node: { options?: Array<{ id: string; name: string }> } | null;
+      }>(OPTIONS, { field: record.project.fieldId });
+      optionId = field.node?.options?.find((o) => o.name === column)?.id;
+    }
+    if (!optionId) {
+      throw new CoordinatorError(
+        "not_found",
+        `${board} has no column "${column}" to move the card to`,
+      );
     }
     const current = await via.query<{
       node: { fieldValueByName: { name?: string } | null } | null;
     }>(COLUMN, { item: item.itemId, name: record.settings.field });
-    if (current.node?.fieldValueByName?.name !== column) {
+    const moved = current.node?.fieldValueByName?.name !== column;
+    if (moved) {
       await via.query(MOVE, {
         project: record.project.projectId,
         item: item.itemId,
@@ -627,6 +638,7 @@ export class GitHubBoards {
       });
     }
     await this.coordinator.putBoardItem(contentId, board, item.itemId, column);
+    return moved;
   }
 
   /** Move one card; returns the column it's now in, if the board has one. */
@@ -713,7 +725,7 @@ export class GitHubBoards {
     board: string,
     settings: BoardSettings,
   ): Promise<ResolvedBoard> {
-    const owner = ownerOf(board);
+    const owner = boardOwner(board);
     const number = Number(board.slice(owner.length + 1));
     const installationId = await this.app.installationFor(owner);
     const data = await this.app.graphql<{
@@ -738,6 +750,12 @@ export class GitHubBoards {
       );
     }
     const options: Record<string, string> = {};
+    if (settings.replenish && !settings.ready?.length) {
+      throw new CoordinatorError(
+        "bad_request",
+        `${board} needs at least one ready column to replenish`,
+      );
+    }
     for (const column of settings.ready ?? []) {
       const option = status.options?.find((o) => o.name === column);
       if (!option) {
@@ -748,11 +766,12 @@ export class GitHubBoards {
       }
       options[column] = option.id;
     }
-    // Columns the board's workflow map names are the board designer's own;
-    // each must exist so a run can show its step by moving a card there.
+    // Columns the board's workflow map or replenish policy names must exist
+    // on the board so moves and sweeps never target missing options.
     const named = [
       ...Object.values(settings.columns),
       ...(settings.workflow ? workflowColumns(settings.workflow) : []),
+      ...(settings.replenish?.from ?? []),
     ];
     for (const column of named) {
       const option = status.options?.find((o) => o.name === column);
@@ -785,7 +804,7 @@ export class GitHubBoards {
   }
 
   private async backfill(board: string, project: ResolvedBoard) {
-    const installationId = await this.app.installationFor(ownerOf(board));
+    const installationId = await this.app.installationFor(boardOwner(board));
     let indexed = 0;
     let unreadable = 0;
     let seen = 0;

@@ -1,3 +1,5 @@
+import type { JsonValue } from "@kado/protocol";
+
 /**
  * Kado's security lines: one JSON line per guard decision (`kado.guard`)
  * and per decoy found (`kado.decoy_hit`), which CloudWatch metric filters
@@ -11,9 +13,9 @@ export type SecurityLine =
       readonly msg: "kado.guard";
       readonly decision: string;
       readonly rule: string;
-      readonly [field: string]: unknown;
+      readonly [field: string]: JsonValue;
     }
-  | { readonly msg: "kado.decoy_hit"; readonly [field: string]: unknown };
+  | { readonly msg: "kado.decoy_hit"; readonly [field: string]: JsonValue };
 
 const stdout = (line: string) => {
   process.stdout.write(`${line}\n`);

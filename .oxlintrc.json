@@ -1,0 +1,165 @@
+{
+  "extends": [
+    "./lint/shared/presets/base.oxlintrc.json",
+    "./lint/shared/presets/bun-cli.oxlintrc.json"
+  ],
+  "ignorePatterns": [
+    "**/node_modules/**",
+    "**/lib/**",
+    "**/cdk.out/**",
+    "**/*.d.ts",
+    "dist/**",
+    "lint/shared/**",
+    "web/**",
+    ".projen/**",
+    ".agents/**",
+    ".claude/**",
+    ".codex/**",
+    ".opencode/**"
+  ],
+  "rules": {
+    "anti-slop/no-array-filter-map": "warn",
+    "anti-slop/no-chained-type-assertions": "warn",
+    "anti-slop/no-conditional-empty-object-spread": "warn",
+    "anti-slop/no-hand-rolled-json-parsing": "warn",
+    "anti-slop/no-known-value-widening": "warn",
+    "anti-slop/no-object-parameters": "warn",
+    "anti-slop/no-runtime-typeof": "warn",
+    "anti-slop/no-shape-in-symbol-names": "warn",
+    "anti-slop/no-unknown-in-contracts": "warn",
+    "anti-slop/no-unknown-parameters": "warn",
+    "anti-slop/no-unknown-returns": "warn",
+    "anti-slop/no-unsafe-dictionary-type": "warn",
+    "anti-slop/no-write-only-sink": "warn",
+    "anti-slop/prefer-zod4-idioms": "warn",
+    "anti-slop/require-readable-spacing": "warn",
+    "anti-slop/require-safety-comment-for-type-assertion": "warn",
+    "atomic/loop-body-delegates": "warn",
+    "atomic/no-conditional-in-test": "warn",
+    "atomic/switch-case-router": "warn",
+    "complexity": [
+      "warn",
+      5
+    ],
+    "curly": "warn",
+    "import/consistent-type-specifier-style": [
+      "warn",
+      "prefer-top-level"
+    ],
+    "import/no-unassigned-import": [
+      "warn",
+      {
+        "allow": [
+          "**/*.css"
+        ]
+      }
+    ],
+    "landmines/max-files-per-directory": "warn",
+    "landmines/no-cold-import-in-test": "warn",
+    "landmines/no-cold-start-in-test": "warn",
+    "landmines/no-conditional-expect": "warn",
+    "landmines/no-elapsed-time-bound": "warn",
+    "landmines/no-fixed-sleep": "warn",
+    "landmines/no-flake-masking": "warn",
+    "landmines/no-inline-hex-encoding": "warn",
+    "landmines/no-prefix-cluster": "warn",
+    "landmines/no-unsignaled-poll": "warn",
+    "max-classes-per-file": [
+      "warn",
+      1
+    ],
+    "max-depth": [
+      "warn",
+      2
+    ],
+    "max-lines-per-function": [
+      "warn",
+      {
+        "max": 40,
+        "skipBlankLines": true,
+        "skipComments": true
+      }
+    ],
+    "max-nested-callbacks": [
+      "warn",
+      2
+    ],
+    "max-params": [
+      "warn",
+      3
+    ],
+    "max-statements": [
+      "warn",
+      12
+    ],
+    "no-console": "warn",
+    "no-control-regex": "warn",
+    "no-new": "warn",
+    "no-param-reassign": "warn",
+    "no-underscore-dangle": [
+      "warn",
+      {
+        "allow": [
+          "__typename"
+        ]
+      }
+    ],
+    "no-unused-vars": "warn",
+    "oxc/no-accumulating-spread": "warn",
+    "oxc/no-barrel-file": [
+      "warn",
+      {
+        "threshold": 0
+      }
+    ],
+    "prefer-const": "warn",
+    "typescript/consistent-type-imports": "warn",
+    "typescript/no-import-type-side-effects": "warn",
+    "typescript/no-misused-spread": "warn",
+    "typescript/no-non-null-assertion": "warn",
+    "typescript/no-unnecessary-boolean-literal-compare": "warn",
+    "typescript/no-unnecessary-template-expression": "warn",
+    "typescript/no-unnecessary-type-arguments": "warn",
+    "typescript/no-unnecessary-type-assertion": "warn",
+    "typescript/no-unnecessary-type-conversion": "warn",
+    "typescript/no-unnecessary-type-parameters": "warn",
+    "typescript/no-unsafe-type-assertion": "warn",
+    "typescript/no-useless-default-assignment": "warn",
+    "typescript/require-array-sort-compare": "warn",
+    "typescript/unbound-method": "warn",
+    "unicorn/consistent-function-scoping": "warn",
+    "unicorn/no-array-reverse": "warn",
+    "unicorn/no-array-sort": [
+      "warn",
+      {
+        "allowAfterSpread": true
+      }
+    ],
+    "unicorn/no-new-array": "warn",
+    "unicorn/no-useless-spread": "warn",
+    "unicorn/prefer-array-flat-map": "warn",
+    "unicorn/prefer-at": "warn",
+    "unicorn/prefer-number-properties": "warn",
+    "unicorn/prefer-response-static-json": "warn",
+    "unicorn/prefer-set-has": "warn",
+    "unicorn/prefer-string-replace-all": "warn",
+    "unicorn/prefer-string-starts-ends-with": "warn",
+    "unicorn/prefer-structured-clone": "warn",
+    "web-platform/prefer-abort-signal-timeout": "warn",
+    "web-platform/prefer-url-can-parse": "warn"
+  },
+  "overrides": [
+    {
+      "files": [
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.test.mjs",
+        "**/*.spec.ts",
+        "**/*.spec.tsx"
+      ],
+      "rules": {
+        "atomic/no-conditional-in-test": "warn"
+      }
+    }
+  ]
+}

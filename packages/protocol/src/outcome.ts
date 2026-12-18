@@ -1,15 +1,16 @@
 import { z } from "zod";
+import { Artifact } from "./artifacts";
 import type { AssignmentState } from "./lifecycle";
 
 /**
  * What an attempt produced, as reported by the worker. The coordinator maps it
- * to an assignment state; it never infers success from a heartbeat.
+ * to an assignment state; it never infers success from a heartbeat. Work may
+ * produce a change to a repository, an artifact such as a document or report,
+ * or nothing at all.
  */
 export const OUTCOME_KINDS = [
   "changes",
   "no_changes",
-  /** Only sent by older workers, which ran validation commands. */
-  "validation_failed",
   "agent_failed",
   "needs_permission",
   "refused",
@@ -19,6 +20,11 @@ export const OUTCOME_KINDS = [
    * its work is saved, and the answer continues it.
    */
   "needs_input",
+  /**
+   * The run produced an artifact, such as a document or report, rather than
+   * a change to a repository.
+   */
+  "artifact",
 ] as const;
 
 export const OutcomeKind = z.enum(OUTCOME_KINDS);
@@ -29,9 +35,14 @@ export const Outcome = z.object({
   // A review's final message carries the whole review, inline comments
   // and all; everything else stays short.
   summary: z.string().max(60_000),
-  /** The PR title the agent chose, following the repository's rules. */
+  /**
+   * The artifact the run produced, when its result is a document, report
+   * or other non-code output. A coding run reports its commits instead.
+   */
+  artifact: Artifact.optional(),
+  /** The result's title: a PR title for coding work, an artifact title otherwise. */
   title: z.string().min(1).max(200).optional(),
-  /** The PR description the agent wrote, whole (GitHub's limit). */
+  /** The result's description: a PR body for coding work. */
   description: z.string().min(1).max(65_536).optional(),
   /** The agent wrote a PR description over the limit; it was dropped. */
   descriptionTooLong: z.boolean().optional(),
@@ -44,9 +55,7 @@ export interface Classification {
 }
 
 /**
- * Map a reported outcome to the assignment's terminal state. Older workers
- * also send the results of validation commands; those are ignored, since the
- * agent checks its own work and the repository's CI runs on the PR.
+ * Map a reported outcome to the assignment's terminal state.
  */
 export const classifyOutcome = (outcome: Outcome): Classification => {
   const done = (state: AssignmentState, reason: string): Classification => ({
@@ -59,8 +68,8 @@ export const classifyOutcome = (outcome: Outcome): Classification => {
       return done("succeeded", "changes produced");
     case "no_changes":
       return done("succeeded", "no changes needed");
-    case "validation_failed":
-      return done("failed", "validation failed");
+    case "artifact":
+      return done("succeeded", "artifact produced");
     case "agent_failed":
       return done("failed", "agent failed");
     case "needs_permission":

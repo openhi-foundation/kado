@@ -27,28 +27,32 @@
               ".engine": ":kado",
               ".lead-max-rounds": 3,
               ".lead-handles-stops": true,
-              ".pm-grooms": true
+              ".pm-grooms": true,
+              ".hold-unverified": true,
+              ".wait-ready-checks": true,
+              ".lead-budget-skip": ":ask",
+              ".base-updates": ":failure"
             },
             "model": [
               {
                 "id": "1",
                 "type": "wait",
                 "title": "Card is ready for work",
-                "lane": "pm",
+                "swimlane": "pm",
                 "edges": [{ "target": "2" }]
               },
               {
                 "id": "2",
                 "type": "task",
                 "title": "Implement the card and open or update its pull request",
-                "lane": "engineer",
-                "edges": [{ "target": "3" }]
+                "swimlane": "engineer",
+                "edges": [{ "target": "10" }]
               },
               {
                 "id": "3",
                 "type": "decision",
                 "title": "Lead reviews the pull request before asking a person",
-                "lane": "lead",
+                "swimlane": "lead",
                 "yes-label": "ready",
                 "no-label": "findings",
                 "maybe-label": "escalate",
@@ -62,7 +66,7 @@
                 "id": "4",
                 "type": "decision",
                 "title": "Approve this revision?",
-                "lane": "reviewer",
+                "swimlane": "reviewer",
                 "edges": [
                   { "target": "5", "label": "yes" },
                   { "target": "2", "label": "no" }
@@ -72,14 +76,14 @@
                 "id": "5",
                 "type": "wait",
                 "title": "Await authorized merge",
-                "lane": "delivery-system",
+                "swimlane": "delivery-system",
                 "edges": [{ "target": "6" }]
               },
               {
                 "id": "6",
                 "type": "decision",
                 "title": "Test the merged change in Testing",
-                "lane": "acceptance-owner",
+                "swimlane": "acceptance-owner",
                 "edges": [
                   { "target": "7", "label": "yes" },
                   { "target": "2", "label": "no" }
@@ -89,7 +93,31 @@
                 "id": "7",
                 "type": "milestone",
                 "title": "Card closed",
-                "lane": "pm"
+                "swimlane": "pm"
+              },
+              {
+                "id": "8",
+                "type": "decision",
+                "title": "Did the Reviewer pass the Jr Engineer's pull request?",
+                "swimlane": "reviewer",
+                "edges": [
+                  { "target": "3", "label": "yes" },
+                  { "target": "9", "label": "no" }
+                ]
+              },
+              {
+                "id": "10",
+                "type": "task",
+                "title": "Update the branch from its base when checks fail",
+                "swimlane": "engineer",
+                "edges": [{ "target": "8" }]
+              },
+              {
+                "id": "9",
+                "type": "task",
+                "title": "Sr Engineer takes over the pull request",
+                "swimlane": "engineer",
+                "edges": [{ "target": "3" }]
               }
             ]
           }

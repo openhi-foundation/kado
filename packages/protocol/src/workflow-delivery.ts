@@ -1,7 +1,16 @@
-import type { BoardSettings } from "./boards";
+import { z } from "zod";
+import type { BoardSettings, BoardState } from "./boards";
+import {
+  GflBoolean,
+  gflKeyword,
+  normalizeGflVars,
+  readPrimaryStepAction,
+  unquoteGflLiteral,
+} from "./gfl-values";
+import type { JsonValue } from "./messages";
 import {
   gflName,
-  laneKey,
+  swimlaneKey,
   resolveVersion,
   roleHolders,
   type GflNode,
@@ -18,41 +27,211 @@ export const SOFTWARE_DELIVERY = "software-delivery";
 /** Default maximum Lead PR review rounds before escalating to a person. */
 export const DEFAULT_LEAD_MAX_ROUNDS = 3;
 
+const BASE_UPDATES = ["failure", "behind", "never"] as const;
+const CardSteps = z.partialRecord(
+  z.enum(["queued", "working", "review", "testing", "stuck"]),
+  z.string(),
+);
+
 /**
  * Runtime lifecycle policy derived from a resolved `software-delivery` GFL
  * workflow. Pinned on a task when work starts so editing the org's workflow
  * changes new runs without altering cards already in flight.
  */
-export interface DeliveryPolicy {
+export const DeliveryPolicy = z.object({
   /** Whether the Lead reviews PRs before asking a person. */
-  readonly leadReview: boolean;
+  leadReview: z.boolean(),
   /** Maximum rounds of Lead findings before escalating to a person (0 = always escalate). */
-  readonly leadMaxRounds: number;
+  leadMaxRounds: z.number(),
   /** Whether the Lead tries to answer worker questions/stops before escalating. */
-  readonly leadHandlesStops: boolean;
-  /** Whether the PM lane is active for grooming / check-ins. */
-  readonly pmGrooms: boolean;
+  leadHandlesStops: z.boolean(),
+  /** Whether the PM swimlane is active for grooming / check-ins. */
+  pmGrooms: z.boolean(),
   /** Whether entering Testing runs automated QA. */
-  readonly qaOnTesting: boolean;
-  /** People configured to sign off on PRs (holders of the `reviewer` lane). */
-  readonly signOffHolders: ReadonlyArray<string>;
-}
+  qaOnTesting: z.boolean(),
+  /** People configured to sign off on PRs (holders of the `reviewer` swimlane). */
+  signOffHolders: z.array(z.string()).readonly(),
+  /** When the update-base step brings a PR up to date with its base; `never` without that step. */
+  baseUpdates: z.enum(BASE_UPDATES).default("failure"),
+  /** Whether a PR with a required check that hasn't run stays a draft with nobody asked. */
+  holdUnverified: z.boolean().default(true),
+  /** Whether the full suite (`ready_checks`) must finish before people are asked, once the Lead reads PRs. */
+  waitReadyChecks: z.boolean().default(true),
+  /** What happens when the Lead can't read a PR for its budget: leave the PR to a person, or hold it. */
+  leadBudgetSkip: z.enum(["ask", "hold"]).default("ask"),
+  /** Whether a Jr Engineer's PR waits on the Reviewer, and a Sr Engineer takes over when it blocks. */
+  juniorGate: z.boolean().default(false),
+  /**
+   * The step each board state's column maps to, from the workflow's
+   * step-to-column map. Cards move only to states the workflow maps.
+   * Absent on tasks pinned before the map was pinned: the built-in map.
+   */
+  cards: CardSteps.optional(),
+});
+export type DeliveryPolicy = z.infer<typeof DeliveryPolicy>;
+
+/** When Kado brings a pull request up to date with its base. */
+export type BaseUpdates = DeliveryPolicy["baseUpdates"];
+
+/** What a PR does when the Lead can't read it for its budget. */
+export type LeadBudgetSkip = DeliveryPolicy["leadBudgetSkip"];
+
+/** Board states a delivery workflow drives, each with the step its column shows. */
+export type CardSteps = z.infer<typeof CardSteps>;
+
+/** The PR validation phases the board follows. */
+export type CardPhase =
+  | "unconfigured"
+  | "unvalidated"
+  | "draft_checks"
+  | "ready_checks"
+  | "failed"
+  | "validated";
+
+/** The built-in workflow's map: every state shown, by the built-in step ids' roles. */
+export const DEFAULT_CARDS: CardSteps = {
+  queued: "ready",
+  working: "implement",
+  review: "review",
+  testing: "test",
+  stuck: "implement",
+};
+
+/**
+ * The board states the workflow's step-to-column map covers, each with its
+ * step. `columns` maps step ids to column names; `boardColumns` names the
+ * column of each board state. A state whose column maps no step isn't here.
+ */
+export const deliveryCards = (
+  columns: Readonly<Record<string, string>>,
+  boardColumns: Partial<Record<BoardState, string>> = {},
+): CardSteps | undefined => {
+  const stepOf = (state: BoardState) => {
+    const column = boardColumns[state]?.toLowerCase();
+    if (!column) return undefined;
+    return Object.entries(columns).find(
+      ([, name]) => name.toLowerCase() === column,
+    )?.[0];
+  };
+  const cards: CardSteps = {};
+  for (const state of ["queued", "working", "review", "testing"] as const) {
+    const id = stepOf(state);
+    if (id) cards[state] = id;
+  }
+  // A stuck card is the working step, failed.
+  const stuck = stepOf("stuck") ?? cards.working;
+  if (stuck) cards.stuck = stuck;
+  // No map to pin: callers fall back to the built-in one.
+  return Object.keys(cards).length ? cards : undefined;
+};
+
+/** A board state, if the pinned step-to-column map shows it. */
+export const cardState = (
+  policy: Pick<DeliveryPolicy, "cards"> | undefined,
+  state: BoardState,
+): BoardState | undefined =>
+  (policy?.cards ?? DEFAULT_CARDS)[state as keyof CardSteps]
+    ? state
+    : undefined;
+
+/**
+ * Where a PR's card goes in this phase, from the pinned step-to-column map:
+ * Review once the PR is out of draft (checks that run only on some changes
+ * may never report, so waiting on them would leave the card in Working for
+ * good), Stuck when checks failed, else Working. Undefined where the
+ * workflow maps no column for it.
+ */
+export const cardFor = (
+  policy: Pick<DeliveryPolicy, "cards"> | undefined,
+  phase: CardPhase,
+): BoardState | undefined => {
+  const cards = policy?.cards ?? DEFAULT_CARDS;
+  switch (phase) {
+    case "validated":
+    case "unvalidated":
+    case "ready_checks":
+      return cards.review ? "review" : undefined;
+    case "failed":
+      return cards.stuck ? "stuck" : undefined;
+    default:
+      return cards.working ? "working" : undefined;
+  }
+};
+
+/** Where a merged task's card goes: Testing, when the workflow maps a step to it. */
+export const testingCard = (
+  policy: Pick<DeliveryPolicy, "cards"> | undefined,
+): BoardState | undefined =>
+  (policy?.cards ?? DEFAULT_CARDS).testing ? "testing" : undefined;
+
+const stepVariableCall = (
+  variables: ResolvedWorkflow["steps"][number]["variables"],
+): string | undefined => {
+  const normalized = normalizeGflVars(variables);
+  const candidate = normalized["kado-step"] ?? normalized.action;
+
+  return typeof candidate === "string" ? candidate : undefined;
+};
+
+const hasExplicitBinding = (step: ResolvedWorkflow["steps"][number]): boolean =>
+  Boolean(step.action?.calls) ||
+  Boolean(step.actions?.some((a) => a.calls)) ||
+  stepVariableCall(step.variables) !== undefined;
+
+const stepBinding = (
+  step: ResolvedWorkflow["steps"][number],
+): string | undefined => {
+  const raw = readPrimaryStepAction(step) ?? stepVariableCall(step.variables);
+
+  return raw !== undefined
+    ? gflKeyword(unquoteGflLiteral(raw)).toLowerCase()
+    : undefined;
+};
+
+/** The step that brings a branch up to date with its base. */
+const updateBaseStep = (workflow: Pick<ResolvedWorkflow, "steps">) =>
+  workflow.steps.find(
+    (s) => s.kind === "task" && stepBinding(s) === "kado:update-base",
+  ) ??
+  workflow.steps.find(
+    (s) =>
+      s.kind === "task" && !hasExplicitBinding(s) && /\bbase\b/i.test(s.title),
+  );
+
+/** The decision where the Reviewer passes or blocks a Jr Engineer's PR. */
+const juniorGateStep = (workflow: Pick<ResolvedWorkflow, "steps">) =>
+  workflow.steps.find(
+    (s) =>
+      s.kind === "decision" &&
+      s.role === "reviewer" &&
+      stepBinding(s) === "kado:junior-review",
+  ) ??
+  workflow.steps.find(
+    (s) =>
+      s.kind === "decision" &&
+      s.role === "reviewer" &&
+      !hasExplicitBinding(s) &&
+      /\bjr\b|junior/i.test(s.title),
+  );
 
 /** Workflow version and derived policy pinned on a task at creation time. */
-export interface PinnedDeliveryWorkflow {
-  readonly name: string;
-  readonly version: string;
-  readonly policy: DeliveryPolicy;
-}
+export const PinnedDeliveryWorkflow = z.object({
+  name: z.string(),
+  version: z.string(),
+  policy: DeliveryPolicy,
+});
+export type PinnedDeliveryWorkflow = z.infer<typeof PinnedDeliveryWorkflow>;
 
 const rawVar = (
   workflow: Pick<ResolvedWorkflow, "variables">,
   name: string,
-): unknown => {
+): JsonValue | undefined => {
   const want = gflName(name).toLowerCase();
-  for (const [k, v] of Object.entries(workflow.variables ?? {})) {
-    if (gflName(k).toLowerCase() === want) return v;
+
+  for (const [k, v] of Object.entries(normalizeGflVars(workflow.variables))) {
+    if (k.toLowerCase() === want) return v;
   }
+
   return undefined;
 };
 
@@ -61,14 +240,9 @@ const boolVar = (
   name: string,
   fallback: boolean,
 ): boolean => {
-  const v = rawVar(workflow, name);
-  if (typeof v === "boolean") return v;
-  if (typeof v === "string") {
-    const s = gflName(v).toLowerCase();
-    if (s === "true") return true;
-    if (s === "false") return false;
-  }
-  return fallback;
+  const parsed = GflBoolean.safeParse(rawVar(workflow, name));
+
+  return parsed.success ? parsed.data : fallback;
 };
 
 const intVar = (
@@ -79,7 +253,8 @@ const intVar = (
   max: number,
 ): number => {
   const v = rawVar(workflow, name);
-  const s = typeof v === "string" ? gflName(v).trim() : undefined;
+  const s =
+    typeof v === "string" ? gflKeyword(unquoteGflLiteral(v)) : undefined;
   const n = typeof v === "number" ? v : s ? Number(s) : Number.NaN;
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.trunc(n)));
@@ -89,7 +264,10 @@ const intVar = (
  * Derive the live delivery lifecycle policy from a resolved GFL workflow
  * (either the built-in default or an organization's edited version).
  */
-export const deliveryPolicy = (workflow: ResolvedWorkflow): DeliveryPolicy => {
+export const deliveryPolicy = (
+  workflow: ResolvedWorkflow,
+  cards?: CardSteps,
+): DeliveryPolicy => {
   const hasLeadLane = workflow.lanes.some((l) => l.role === "lead");
   const leadReview = workflow.steps.some(
     (s) => s.role === "lead" && (s.kind === "decision" || s.kind === "task"),
@@ -106,6 +284,25 @@ export const deliveryPolicy = (workflow: ResolvedWorkflow): DeliveryPolicy => {
     (s) => s.role === "qa" || s.role === "acceptance-owner",
   );
   const signOffHolders = roleHolders(workflow, "reviewer");
+  const mode = rawVar(workflow, "base-updates");
+  const named =
+    typeof mode === "string"
+      ? gflKeyword(unquoteGflLiteral(mode)).toLowerCase()
+      : "";
+  const baseUpdates: BaseUpdates = updateBaseStep(workflow)
+    ? (BASE_UPDATES as readonly string[]).includes(named)
+      ? (named as BaseUpdates)
+      : "failure"
+    : "never";
+  const holdUnverified = boolVar(workflow, "hold-unverified", true);
+  const waitReadyChecks = boolVar(workflow, "wait-ready-checks", true);
+  const skip = rawVar(workflow, "lead-budget-skip");
+  const leadBudgetSkip: LeadBudgetSkip =
+    typeof skip === "string" &&
+    gflKeyword(unquoteGflLiteral(skip)).toLowerCase() === "hold"
+      ? "hold"
+      : "ask";
+  const juniorGate = Boolean(juniorGateStep(workflow));
   return {
     leadReview,
     leadMaxRounds,
@@ -113,6 +310,12 @@ export const deliveryPolicy = (workflow: ResolvedWorkflow): DeliveryPolicy => {
     pmGrooms,
     qaOnTesting,
     signOffHolders,
+    baseUpdates,
+    holdUnverified,
+    waitReadyChecks,
+    leadBudgetSkip,
+    juniorGate,
+    ...(cards ? { cards } : {}),
   };
 };
 
@@ -127,7 +330,7 @@ interface Draft {
   readonly key: string;
   readonly title: string;
   readonly type: GflNode["type"];
-  readonly lane: string;
+  readonly swimlane: string;
   readonly labels?: Partial<Record<GflPort, string>>;
   readonly next: ReadonlyArray<[GflPort | undefined, string]>;
 }
@@ -136,18 +339,18 @@ const draft = (
   key: string,
   title: string,
   type: Draft["type"],
-  lane: string,
+  swimlane: string,
   ...next: Array<[GflPort | undefined, string]>
-): Draft => ({ key, title, type, lane, next });
+): Draft => ({ key, title, type, swimlane, next });
 
 const labeledDraft = (
   key: string,
   title: string,
   type: Draft["type"],
-  lane: string,
+  swimlane: string,
   labels: Partial<Record<GflPort, string>>,
   ...next: Array<[GflPort | undefined, string]>
-): Draft => ({ key, title, type, lane, labels, next });
+): Draft => ({ key, title, type, swimlane, labels, next });
 
 /**
  * Today's board and repository flags written as a GFL workflow object: the
@@ -163,6 +366,7 @@ export const softwareDelivery = (
   const testing = Boolean(board?.columns?.testing);
   const rebase =
     flags.baseUpdates !== undefined && flags.baseUpdates !== "never";
+  const baseUpdates = flags.baseUpdates;
   const afterReview = testing ? "test" : "done";
   const drafts: Draft[] = [
     draft(
@@ -203,7 +407,7 @@ export const softwareDelivery = (
       "Implement the card and open or update its pull request",
       "task",
       "Engineer",
-      [undefined, rebase ? "update-base" : "lead-review"],
+      [undefined, rebase ? "update-base" : "junior-review"],
     ),
     ...(rebase
       ? [
@@ -214,7 +418,7 @@ export const softwareDelivery = (
               : "Update the branch from its base when checks fail",
             "task",
             "Engineer",
-            [undefined, "lead-review"],
+            [undefined, "junior-review"],
           ),
         ]
       : []),
@@ -253,14 +457,31 @@ export const softwareDelivery = (
         ]
       : []),
     draft("done", "Card closed", "milestone", "PM"),
+    // A Jr Engineer's PR waits on the Reviewer before the Lead reads it; a
+    // blocking review hands it to a Sr Engineer. Other PRs pass straight on.
+    draft(
+      "junior-review",
+      "Did the Reviewer pass the Jr Engineer's pull request?",
+      "decision",
+      "Reviewer",
+      ["yes", "lead-review"],
+      ["no", "takeover"],
+    ),
+    draft(
+      "takeover",
+      "Sr Engineer takes over the pull request",
+      "task",
+      "Engineer",
+      [undefined, "lead-review"],
+    ),
   ];
   const ids = new Map(drafts.map((d, i) => [d.key, String(i + 1)]));
-  const lanes = [...new Set(drafts.map((d) => d.lane))];
+  const swimlanes = [...new Set(drafts.map((d) => d.swimlane))];
   const model: GflNode[] = drafts.map((d) => ({
     id: ids.get(d.key)!,
     type: d.type,
     title: d.title,
-    lane: laneKey(d.lane),
+    swimlane: swimlaneKey(d.swimlane),
     ...(d.labels?.yes ? { "yes-label": d.labels.yes } : {}),
     ...(d.labels?.no ? { "no-label": d.labels.no } : {}),
     ...(d.labels?.maybe ? { "maybe-label": d.labels.maybe } : {}),
@@ -290,13 +511,17 @@ export const softwareDelivery = (
             type: "blueprint",
             key: SOFTWARE_DELIVERY,
             title: "Software delivery",
-            swimlanes: lanes.map((name) => ({ name })),
+            swimlanes: swimlanes.map((name) => ({ name })),
             outputs: { ".code": ":change" },
             variables: {
               ".engine": ":kado",
               ".lead-max-rounds": DEFAULT_LEAD_MAX_ROUNDS,
               ".lead-handles-stops": true,
               ".pm-grooms": true,
+              ...(rebase ? { ".base-updates": baseUpdates } : {}),
+              ".hold-unverified": true,
+              ".wait-ready-checks": true,
+              ".lead-budget-skip": "ask",
             },
             model,
           },

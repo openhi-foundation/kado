@@ -29,14 +29,14 @@
                 "id": "1",
                 "type": "task",
                 "title": "Draft the brief",
-                "lane": "designer",
+                "swimlane": "designer",
                 "edges": [{ "target": "2" }]
               },
               {
                 "id": "2",
                 "type": "decision",
                 "title": "Approve this brief?",
-                "lane": "reviewer",
+                "swimlane": "reviewer",
                 "edges": [
                   { "target": "3", "label": "yes" },
                   { "target": "1", "label": "no" }
@@ -47,7 +47,7 @@
                 "id": "3",
                 "type": "milestone",
                 "title": "Brief accepted",
-                "lane": "reviewer"
+                "swimlane": "reviewer"
               }
             ]
           }
@@ -71,14 +71,14 @@
                 "id": "1",
                 "type": "task",
                 "title": "Write the checklist",
-                "lane": "operations-owner",
+                "swimlane": "operations-owner",
                 "edges": [{ "target": "2" }]
               },
               {
                 "id": "2",
                 "type": "decision",
                 "title": "Sign off the checklist?",
-                "lane": "operations-owner",
+                "swimlane": "operations-owner",
                 "edges": [
                   { "target": "3", "label": "yes" },
                   { "target": "1", "label": "no" }
@@ -90,7 +90,7 @@
                 "id": "3",
                 "type": "milestone",
                 "title": "Checklist signed off",
-                "lane": "operations-owner"
+                "swimlane": "operations-owner"
               }
             ]
           }

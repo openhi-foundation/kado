@@ -1,11 +1,12 @@
-import type { ModelCatalog } from "@kado/protocol";
-import { BedrockChatModel, type ChatModel } from "../assistant/model";
+import { z } from "zod";
+import { type ChatModel } from "../assistant/model";
 
 /** API keys for providers that need one, from Kado's model keys secret. */
-export interface ModelKeys {
-  readonly anthropic?: string;
-  readonly openai?: string;
-}
+export const ModelKeys = z.object({
+  anthropic: z.string().optional(),
+  openai: z.string().optional(),
+});
+export type ModelKeys = z.infer<typeof ModelKeys>;
 
 const textOf = (content: ReadonlyArray<unknown>) =>
   content
@@ -111,20 +112,3 @@ export class OpenAIChatModel implements ChatModel {
     };
   }
 }
-
-/** The router's model, from wherever the catalog says it's served. */
-export const routerModel = (
-  catalog: ModelCatalog,
-  keys: ModelKeys,
-): ChatModel => {
-  const { provider, model, baseUrl } = catalog.router;
-  switch (provider) {
-    case "bedrock":
-      return new BedrockChatModel(model);
-    case "anthropic":
-      if (!keys.anthropic) throw new Error("no Anthropic API key is stored");
-      return new AnthropicChatModel(model, keys.anthropic, baseUrl);
-    case "openai":
-      return new OpenAIChatModel(model, keys.openai, baseUrl);
-  }
-};

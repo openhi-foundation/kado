@@ -1,3 +1,4 @@
+import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -340,20 +341,164 @@ afterAll(async () => {
   await dynamo?.stop();
 });
 
-const coordinatorFor = async () => {
+const applyPageLimit = <T extends { readonly Limit?: number }>(
+  input: T,
+  pageLimit: number | undefined,
+): T =>
+  pageLimit === undefined || input.Limit !== undefined
+    ? input
+    : { ...input, Limit: pageLimit };
+
+const attachQueryPaging = (
+  client: DynamoDBDocumentClient,
+  pageLimit?: number,
+) => {
+  const startKeys: Array<unknown> = [];
+
+  client.middlewareStack.add(
+    (next, context) => async (args) => {
+      if (context.commandName !== "QueryCommand") {
+        return next(args);
+      }
+
+      const input = args.input;
+
+      if (!("KeyConditionExpression" in input)) {
+        return next(args);
+      }
+
+      startKeys.push(input.ExclusiveStartKey);
+
+      return next({ ...args, input: applyPageLimit(input, pageLimit) });
+    },
+    { step: "initialize", name: "query-paging" },
+  );
+
+  return startKeys;
+};
+
+const pagedCoordinatorFor = async (pageLimit?: number) => {
   const tableName = `kado-pools-${++tables}`;
   await createTable(dynamo.endpoint, tableName);
-  return new Coordinator({
-    client: createDocumentClient({
-      ...LOCAL_AWS_CONFIG,
-      endpoint: dynamo.endpoint,
-    }),
+  const client = createDocumentClient({
+    ...LOCAL_AWS_CONFIG,
+    endpoint: dynamo.endpoint,
+  });
+  const startKeys = attachQueryPaging(client, pageLimit);
+  const clock = { nowMs: Date.UTC(2026, 0, 1) };
+  const coordinator = new Coordinator({
+    client,
+    tableName,
+    artifacts: new FileArtifactStore(
+      await mkdtemp(join(tmpdir(), "kado-art-")),
+    ),
+    now: () => new Date(clock.nowMs),
+    leaseMs: 60_000,
+  });
+
+  return { coordinator, startKeys, clock };
+};
+
+const createSizedTask = (
+  c: Coordinator,
+  deliveryId: string,
+  instructions: string,
+) =>
+  c.createTask({
+    source: { kind: "operator", deliveryId },
+    title: deliveryId,
+    instructions,
+    repository: "acme/app",
+  });
+
+const claimAndStartNext = async (
+  c: Coordinator,
+  worker: Awaited<ReturnType<Coordinator["authenticateWorker"]>>,
+) => {
+  const claimed = await c.claim(worker, claimAny);
+  const lease = claimed.lease;
+
+  if (!claimed.assignment || !lease) {
+    throw new Error("expected queued assignment");
+  }
+
+  await c.start(worker, claimed.assignment.assignmentId, {
+    attemptId: lease.attemptId,
+    generation: lease.generation,
+  });
+
+  return {
+    assignmentId: claimed.assignment.assignmentId,
+    attemptId: lease.attemptId,
+    generation: lease.generation,
+  };
+};
+
+const appendSizedEvent = (
+  c: Coordinator,
+  args: {
+    readonly worker: Awaited<ReturnType<Coordinator["authenticateWorker"]>>;
+    readonly assignmentId: string;
+    readonly attemptId: string;
+    readonly generation: number;
+    readonly eventId: string;
+    readonly payload: string;
+  },
+) =>
+  c.appendEvents(args.worker, args.assignmentId, {
+    attemptId: args.attemptId,
+    generation: args.generation,
+    events: [
+      {
+        eventId: args.eventId,
+        type: "agent.started",
+        at: "2026-01-01T00:00:00.000Z",
+        data: { payload: args.payload },
+      },
+    ],
+  });
+
+const clientCoordinatorFor = async () => {
+  const tableName = `kado-pools-${++tables}`;
+  await createTable(dynamo.endpoint, tableName);
+  const client = createDocumentClient({
+    ...LOCAL_AWS_CONFIG,
+    endpoint: dynamo.endpoint,
+  });
+  const coordinator = new Coordinator({
+    client,
     tableName,
     artifacts: new FileArtifactStore(
       await mkdtemp(join(tmpdir(), "kado-art-")),
     ),
   });
+
+  return { coordinator, client };
 };
+
+const interceptFirstCommand = (
+  client: DynamoDBDocumentClient,
+  commandName: string,
+  onHit: () => Promise<void>,
+): void => {
+  let triggered = false;
+
+  client.middlewareStack.add(
+    (next, context) => async (args) => {
+      if (context.commandName !== commandName || triggered) {
+        return next(args);
+      }
+
+      triggered = true;
+      await onHit();
+
+      return next(args);
+    },
+    { step: "initialize", name: `race-${commandName}` },
+  );
+};
+
+const coordinatorFor = async () => (await clientCoordinatorFor()).coordinator;
 
 const claimAny = {
   capabilities: [],
@@ -367,12 +512,12 @@ const versions = { protocol: PROTOCOL_VERSION, worker: "test", adapters: {} };
 describe("routing work to pools", () => {
   it("gives each pool only its owners' work and leaves the rest to laptops", async () => {
     const c = await coordinatorFor();
-    await c.putPool("mercury", settings({ mode: "on-demand" }));
-    await c.putPool("openhi", settings({ mode: "dedicated" }));
+    await c.pools.put("mercury", settings({ mode: "on-demand" }));
+    await c.pools.put("openhi", settings({ mode: "dedicated" }));
     // An enterprise: several organizations share one pool.
-    await c.assignOwner("mercuryco", "mercury");
-    await c.assignOwner("Mercury-Labs", "mercury");
-    await c.assignOwner("openhi-foundation", "openhi");
+    await c.pools.assignOwner("mercuryco", "mercury");
+    await c.pools.assignOwner("Mercury-Labs", "mercury");
+    await c.pools.assignOwner("openhi-foundation", "openhi");
 
     const task = (repository: string, deliveryId: string) =>
       c.createTask({
@@ -385,11 +530,11 @@ describe("routing work to pools", () => {
     await task("mercury-labs/api", "m2");
     await task("openhi-foundation/openhi", "o1");
     await task("someone-else/thing", "x1");
-    expect(await c.queuedCount("mercury")).toBe(2);
-    expect(await c.queuedCount("openhi")).toBe(1);
+    expect(await c.pools.queuedCount("mercury")).toBe(2);
+    expect(await c.pools.queuedCount("openhi")).toBe(1);
 
     const worker = async (poolId: string) => {
-      const { token } = await c.enrollSlot(poolId, 1, versions);
+      const { token } = await c.pools.enrollSlot(poolId, 1, versions);
       return c.authenticateWorker(token);
     };
     const mercury = await worker("mercury");
@@ -417,18 +562,18 @@ describe("routing work to pools", () => {
     expect(await drain(openhi)).toEqual(["o1"]);
     expect(await drain(laptop)).toEqual(["x1"]);
     expect(await drain(mercury)).toEqual(["m1", "m2"]);
-    expect(await c.leasedCount("mercury")).toBe(2);
+    expect(await c.pools.leasedCount("mercury")).toBe(2);
   });
 
   it("sends each job to the pool for its size, or the next larger one", async () => {
     const c = await coordinatorFor();
     for (const id of ["acme-small", "acme-large", "acme"]) {
-      await c.putPool(id, settings({ mode: "on-demand" }));
+      await c.pools.put(id, settings({ mode: "on-demand" }));
     }
-    await c.assignOwner("acme", "acme");
-    await c.assignOwner("acme", "acme-small", "small");
-    await c.assignOwner("acme", "acme-large", "large");
-    expect(await c.getOwner("acme")).toMatchObject({
+    await c.pools.assignOwner("acme", "acme");
+    await c.pools.assignOwner("acme", "acme-small", "small");
+    await c.pools.assignOwner("acme", "acme-large", "large");
+    expect(await c.pools.getOwner("acme")).toMatchObject({
       poolId: "acme",
       sizes: { small: "acme-small", large: "acme-large" },
     });
@@ -458,34 +603,36 @@ describe("routing work to pools", () => {
       "large",
     ]);
     // No medium pool: the next larger one.
-    expect(await where("fix", { tier: "standard" })).toEqual([
+    expect(await where("fix", { tier: "medium" })).toEqual([
       "acme-large",
       "large",
     ]);
     // Without its size pools, everything goes to the default.
-    await c.unassignOwner("acme", "large");
-    expect(await where("fix-2", { tier: "standard" })).toEqual([
+    await c.pools.unassignOwner("acme", "large");
+    expect(await where("fix-2", { tier: "medium" })).toEqual([
       "acme",
       "medium",
     ]);
-    await expect(c.removePool("acme-small")).rejects.toThrow(/unassign/);
+    await expect(c.pools.remove("acme-small")).rejects.toThrow(/unassign/);
     expect(taskSize("review", undefined)).toBe("medium");
     expect(taskSize("code", "small")).toBe("small");
+    expect(taskSize("code", "tiny")).toBe("small");
+    expect(taskSize("code", "huge")).toBe("large");
   });
 
   it("moves a run past its time limit to the default pool when that's where the next size runs", async () => {
     const c = await coordinatorFor();
-    await c.putPool("acme", settings({ mode: "on-demand" }));
-    await c.putPool("acme-medium", settings({ mode: "on-demand" }));
-    await c.assignOwner("acme", "acme");
-    await c.assignOwner("acme", "acme-medium", "medium");
+    await c.pools.put("acme", settings({ mode: "on-demand" }));
+    await c.pools.put("acme-medium", settings({ mode: "on-demand" }));
+    await c.pools.assignOwner("acme", "acme");
+    await c.pools.assignOwner("acme", "acme-medium", "medium");
     const { assignmentId } = await c.createTask({
       source: { kind: "operator", deliveryId: "slow-2" },
       title: "slow",
       instructions: "{}",
       repository: "acme/app",
     });
-    const { token } = await c.enrollSlot("acme-medium", 1, versions);
+    const { token } = await c.pools.enrollSlot("acme-medium", 1, versions);
     const worker = await c.authenticateWorker(token);
     const claim = await c.claim(worker, claimAny);
     const lease = {
@@ -505,18 +652,18 @@ describe("routing work to pools", () => {
 
   it("moves a run that reached its time limit up to the next size", async () => {
     const c = await coordinatorFor();
-    await c.putPool("acme-medium", settings({ mode: "on-demand" }));
-    await c.putPool("acme-large", settings({ mode: "on-demand" }));
-    await c.assignOwner("acme", "acme-medium");
-    await c.assignOwner("acme", "acme-medium", "medium");
-    await c.assignOwner("acme", "acme-large", "large");
+    await c.pools.put("acme-medium", settings({ mode: "on-demand" }));
+    await c.pools.put("acme-large", settings({ mode: "on-demand" }));
+    await c.pools.assignOwner("acme", "acme-medium");
+    await c.pools.assignOwner("acme", "acme-medium", "medium");
+    await c.pools.assignOwner("acme", "acme-large", "large");
     const { assignmentId } = await c.createTask({
       source: { kind: "operator", deliveryId: "slow" },
       title: "slow",
       instructions: "{}",
       repository: "acme/app",
     });
-    const { token } = await c.enrollSlot("acme-medium", 1, versions);
+    const { token } = await c.pools.enrollSlot("acme-medium", 1, versions);
     const worker = await c.authenticateWorker(token);
     const claim = await c.claim(worker, claimAny);
     await c.start(worker, assignmentId, {
@@ -535,13 +682,13 @@ describe("routing work to pools", () => {
       reason:
         "previous run reached its time limit; continuing from its work on a large machine",
     });
-    expect(await c.queuedCount("acme-large")).toBe(1);
+    expect(await c.pools.queuedCount("acme-large")).toBe(1);
   });
 
   it("tells someone waiting when every machine is busy, and with what", async () => {
     const c = await coordinatorFor();
-    await c.putPool("acme", settings({ mode: "on-demand", slots: 1 }));
-    await c.assignOwner("acme", "acme");
+    await c.pools.put("acme", settings({ mode: "on-demand", slots: 1 }));
+    await c.pools.assignOwner("acme", "acme");
     const create = (deliveryId: string, title: string, kind?: "converse") =>
       c.createTask({
         source: { kind: "operator", deliveryId },
@@ -561,7 +708,7 @@ describe("routing work to pools", () => {
     await c.requestCancel(first.assignmentId);
     // The pool's one machine takes a migration; a chat turn then waits.
     await create("big", "Migrate to Vitest");
-    const { token } = await c.enrollSlot("acme", 1, versions);
+    const { token } = await c.pools.enrollSlot("acme", 1, versions);
     const worker = await c.authenticateWorker(token);
     await c.claim(worker, { ...claimAny });
     const chat = await create("chat-2", "check in here", "converse");
@@ -575,7 +722,7 @@ describe("routing work to pools", () => {
       "_Every machine I have here is busy (Migrate to Vitest); I'll answer as soon as one is free…_",
     );
     // Another organization sharing the pool hears it's busy, not with what.
-    await c.assignOwner("globex", "acme");
+    await c.pools.assignOwner("globex", "acme");
     const theirs = await c.createTask({
       source: { kind: "operator", deliveryId: "chat-3" },
       title: "hi",
@@ -596,11 +743,11 @@ describe("routing work to pools", () => {
 
   it("keeps a slot for conversations: other work never holds the last one", async () => {
     const c = await coordinatorFor();
-    await c.putPool(
+    await c.pools.put(
       "acme",
       settings({ mode: "on-demand", slots: 3, conversationSlots: 1 }),
     );
-    await c.assignOwner("acme", "acme");
+    await c.pools.assignOwner("acme", "acme");
     for (const id of ["code-1", "code-2", "code-3"]) {
       await c.createTask({
         source: { kind: "operator", deliveryId: id },
@@ -611,7 +758,7 @@ describe("routing work to pools", () => {
     }
     const workers = [];
     for (const n of [1, 2, 3]) {
-      const { token } = await c.enrollSlot("acme", n, versions);
+      const { token } = await c.pools.enrollSlot("acme", n, versions);
       workers.push(await c.authenticateWorker(token));
     }
     expect((await c.claim(workers[0], claimAny)).assignment?.title).toBe(
@@ -622,7 +769,7 @@ describe("routing work to pools", () => {
     );
     // Two code runs hold every slot not kept for conversations.
     expect((await c.claim(workers[2], claimAny)).assignment).toBeNull();
-    expect(await c.queuedCount("acme", "other")).toBe(1);
+    expect(await c.pools.queuedCount("acme", "other")).toBe(1);
 
     // A conversation turn takes the kept slot, past the waiting code run.
     await c.createTask({
@@ -632,14 +779,14 @@ describe("routing work to pools", () => {
       repository: "acme/_conversation",
       kind: "converse",
     });
-    expect(await c.queuedCount("acme", "conversations")).toBe(1);
+    expect(await c.pools.queuedCount("acme", "conversations")).toBe(1);
     const claimed = await c.claim(workers[2], claimAny);
     expect(claimed.assignment).toMatchObject({
       kind: "converse",
       title: "create a card in the Fridge",
     });
-    expect(await c.leasedCount("acme", "conversations")).toBe(1);
-    expect(await c.leasedCount("acme", "other")).toBe(2);
+    expect(await c.pools.leasedCount("acme", "conversations")).toBe(1);
+    expect(await c.pools.leasedCount("acme", "other")).toBe(2);
 
     // Laptops, outside any pool, keep nothing back.
     const { code } = await c.createGrant();
@@ -666,8 +813,8 @@ describe("routing work to pools", () => {
 
   it("finds a conversation behind a full page of code runs it has no room for", async () => {
     const c = await coordinatorFor();
-    await c.putPool("acme", settings({ mode: "on-demand", slots: 2 }));
-    await c.assignOwner("acme", "acme");
+    await c.pools.put("acme", settings({ mode: "on-demand", slots: 2 }));
+    await c.pools.assignOwner("acme", "acme");
     const create = (id: string, kind?: "converse") =>
       c.createTask({
         source: { kind: "operator", deliveryId: id },
@@ -679,7 +826,9 @@ describe("routing work to pools", () => {
     for (let i = 0; i < 26; i++) await create(`code-${i}`);
     await create("chat", "converse");
     const slotWorker = async (n: number) =>
-      c.authenticateWorker((await c.enrollSlot("acme", n, versions)).token);
+      c.authenticateWorker(
+        (await c.pools.enrollSlot("acme", n, versions)).token,
+      );
     const first = await slotWorker(1);
     expect((await c.claim(first, claimAny)).assignment?.title).toBe("code-0");
     const second = await slotWorker(2);
@@ -688,13 +837,30 @@ describe("routing work to pools", () => {
 
   it("refuses to remove a pool that still serves owners", async () => {
     const c = await coordinatorFor();
-    await c.putPool("acme", settings({ mode: "on-demand" }));
-    await c.assignOwner("acme", "acme");
-    await expect(c.removePool("acme")).rejects.toThrow(/unassign/);
-    await c.unassignOwner("acme");
-    await c.removePool("acme");
-    expect((await c.getPool("acme"))?.status).toBe("removing");
-    await expect(c.assignOwner("acme", "acme")).rejects.toThrow(/no pool/);
+    await c.pools.put("acme", settings({ mode: "on-demand" }));
+    await c.pools.assignOwner("acme", "acme");
+    await expect(c.pools.remove("acme")).rejects.toThrow(/unassign/);
+    await c.pools.unassignOwner("acme");
+    await c.pools.remove("acme");
+    expect((await c.pools.get("acme"))?.status).toBe("removing");
+    await expect(c.pools.assignOwner("acme", "acme")).rejects.toThrow(
+      /no pool/,
+    );
+  });
+
+  it("omits sizes when unassigning the last size override and clears poolOwners", async () => {
+    const c = await coordinatorFor();
+    await c.pools.put("acme", settings({ mode: "on-demand" }));
+    await c.pools.put("acme-large", settings({ mode: "on-demand" }));
+    await c.pools.assignOwner("acme", "acme");
+    await c.pools.assignOwner("acme", "acme-large", "large");
+    expect(await c.pools.ownersFor("acme-large")).toEqual(["acme"]);
+
+    await c.pools.unassignOwner("acme", "large");
+
+    const owner = await c.pools.getOwner("acme");
+    expect(owner?.sizes).toBeUndefined();
+    expect(await c.pools.ownersFor("acme-large")).toEqual([]);
   });
 
   it("lets one provisioner pass hold the lock at a time", async () => {
@@ -704,6 +870,83 @@ describe("routing work to pools", () => {
     expect(await c.acquireLock("pools", 60_000)).toBeUndefined();
     await c.releaseLock("pools", first!);
     expect(await c.acquireLock("pools", 60_000)).toBeDefined();
+  });
+
+  it("paginates queuedCount, leasedCount, expireLeases, and describeAssignment past DynamoDB's 1 MB page cap", async () => {
+    const { coordinator: c, startKeys, clock } = await pagedCoordinatorFor();
+    await c.pools.put(
+      "acme",
+      settings({ mode: "on-demand", slots: 5, conversationSlots: 0 }),
+    );
+    await c.pools.assignOwner("acme", "acme");
+
+    const largeInstructions = "x".repeat(300_000);
+    for (const i of [0, 1, 2, 3, 4]) {
+      await createSizedTask(c, `big-${i}`, largeInstructions);
+    }
+
+    startKeys.length = 0;
+    expect(await c.pools.queuedCount("acme")).toBe(5);
+    expect(startKeys.some(Boolean)).toBe(true);
+
+    const { token } = await c.pools.enrollSlot("acme", 1, versions);
+    const worker = await c.authenticateWorker(token);
+    const leases = [];
+    for (const _ of [0, 1, 2, 3, 4]) {
+      leases.push(await claimAndStartNext(c, worker));
+    }
+
+    startKeys.length = 0;
+    expect(await c.pools.leasedCount("acme")).toBe(5);
+    expect(startKeys.some(Boolean)).toBe(true);
+
+    const largeEventPayload = "e".repeat(300_000);
+    for (const i of [0, 1, 2, 3, 4]) {
+      await appendSizedEvent(c, {
+        worker,
+        ...leases[0],
+        eventId: `evt-${i}`,
+        payload: largeEventPayload,
+      });
+    }
+
+    startKeys.length = 0;
+    const described = await c.describeAssignment(leases[0].assignmentId);
+    expect(described.attempts).toHaveLength(1);
+    expect(described.events).toHaveLength(5);
+    expect(startKeys.some(Boolean)).toBe(true);
+
+    clock.nowMs += 120_000;
+    startKeys.length = 0;
+    expect(await c.expireLeases()).toBe(5);
+    expect(startKeys.some(Boolean)).toBe(true);
+  });
+
+  it("paginates pendingOutbox across multiple ExclusiveStartKey pages", async () => {
+    const { coordinator: c, startKeys, clock } = await pagedCoordinatorFor(2);
+    await c.pools.put(
+      "acme",
+      settings({ mode: "on-demand", slots: 5, conversationSlots: 0 }),
+    );
+    await c.pools.assignOwner("acme", "acme");
+
+    for (const i of [0, 1, 2, 3, 4]) {
+      await createSizedTask(c, `obx-${i}`, "{}");
+    }
+
+    const { token } = await c.pools.enrollSlot("acme", 1, versions);
+    const worker = await c.authenticateWorker(token);
+    for (const _ of [0, 1, 2, 3, 4]) {
+      await claimAndStartNext(c, worker);
+    }
+
+    clock.nowMs += 120_000;
+    expect(await c.expireLeases()).toBe(5);
+
+    startKeys.length = 0;
+    const outbox = await c.pendingOutbox();
+    expect(outbox).toHaveLength(15);
+    expect(startKeys.filter(Boolean).length).toBeGreaterThanOrEqual(7);
   });
 });
 
@@ -773,9 +1016,15 @@ describe("provisioning a pool", () => {
   it("builds an on-demand pool, then starts a container only for queued work", async () => {
     const c = await coordinatorFor();
     const cloud = new FakeCloud();
-    const provisioner = new Provisioner({ coordinator: c, cloud });
-    await c.putPool("acme", settings({ mode: "on-demand", slots: 2 }));
-    await c.assignOwner("acme", "acme");
+    const provisioner = new Provisioner({
+      pools: c.pools,
+      revokeWorker: (id) => c.revokeWorker(id),
+      localHeadStart: (id) => c.localHeadStart(id),
+      queuedImages: (id) => c.queuedImages(id),
+      cloud,
+    });
+    await c.pools.put("acme", settings({ mode: "on-demand", slots: 2 }));
+    await c.pools.assignOwner("acme", "acme");
 
     await provisioner.reconcile("acme");
     expect(cloud.calls).toEqual([
@@ -784,7 +1033,7 @@ describe("provisioning a pool", () => {
       "role:acme",
       "task-definition:img:1",
     ]);
-    const built = (await c.getPool("acme"))!;
+    const built = (await c.pools.get("acme"))!;
     expect(Object.keys(built.resources.slotWorkers!)).toEqual(["1", "2"]);
     const slotOne = cloud.secrets.get("arn:secret:acme")!["1"];
     // Tokens live in the secret, never in the pool record.
@@ -803,15 +1052,21 @@ describe("provisioning a pool", () => {
     });
     await provisioner.reconcile("acme");
     expect(cloud.calls).toEqual(["start:1"]);
-    expect((await c.getPool("acme"))!.resources.running).toBe(0);
+    expect((await c.pools.get("acme"))!.resources.running).toBe(0);
   });
 
   it("starts a container for a waiting conversation while code fills the other slots", async () => {
     const c = await coordinatorFor();
     const cloud = new FakeCloud();
-    const provisioner = new Provisioner({ coordinator: c, cloud });
-    await c.putPool("acme", settings({ mode: "on-demand", slots: 3 }));
-    await c.assignOwner("acme", "acme");
+    const provisioner = new Provisioner({
+      pools: c.pools,
+      revokeWorker: (id) => c.revokeWorker(id),
+      localHeadStart: (id) => c.localHeadStart(id),
+      queuedImages: (id) => c.queuedImages(id),
+      cloud,
+    });
+    await c.pools.put("acme", settings({ mode: "on-demand", slots: 3 }));
+    await c.pools.assignOwner("acme", "acme");
     await provisioner.reconcile("acme");
     for (const id of ["code-1", "code-2", "code-3"]) {
       await c.createTask({
@@ -826,7 +1081,7 @@ describe("provisioning a pool", () => {
     // Code gets two containers; the third slot is kept.
     expect(cloud.calls).toEqual(["start:1", "start:2"]);
     for (const n of [1, 2]) {
-      const { token } = await c.enrollSlot("acme", n, versions);
+      const { token } = await c.pools.enrollSlot("acme", n, versions);
       await c.claim(await c.authenticateWorker(token), claimAny);
     }
     cloud.calls.length = 0;
@@ -847,8 +1102,14 @@ describe("provisioning a pool", () => {
   it("rolls a dedicated pool onto a new image and removes it cleanly", async () => {
     const c = await coordinatorFor();
     const cloud = new FakeCloud();
-    const provisioner = new Provisioner({ coordinator: c, cloud });
-    await c.putPool("acme", settings({ mode: "dedicated", slots: 1 }));
+    const provisioner = new Provisioner({
+      pools: c.pools,
+      revokeWorker: (id) => c.revokeWorker(id),
+      localHeadStart: (id) => c.localHeadStart(id),
+      queuedImages: (id) => c.queuedImages(id),
+      cloud,
+    });
+    await c.pools.put("acme", settings({ mode: "dedicated", slots: 1 }));
     await provisioner.reconcile("acme");
     await provisioner.reconcile("acme");
     expect(cloud.tasks.map((t) => t.slot)).toEqual([1]);
@@ -866,14 +1127,49 @@ describe("provisioning a pool", () => {
       "arn:td:acme:img:2",
     ]);
 
-    const slotWorker = (await c.getPool("acme"))!.resources.slotWorkers!["1"];
-    await c.removePool("acme");
+    const slotWorker = (await c.pools.get("acme"))!.resources.slotWorkers!["1"];
+    await c.pools.remove("acme");
     await provisioner.reconcile("acme");
     expect(cloud.calls.at(-1)).toMatch(/^stop:/);
     cloud.tasks = [];
     await provisioner.reconcile("acme");
     expect(cloud.calls.at(-1)).toBe("delete:acme");
-    expect(await c.getPool("acme")).toBeUndefined();
+    expect(await c.pools.get("acme")).toBeUndefined();
     expect((await c.getWorker(slotWorker))?.revokedAt).toBeDefined();
+  });
+
+  it("retries setPoolResources on concurrent write without losing resources", async () => {
+    const { coordinator: c, client } = await clientCoordinatorFor();
+    await c.pools.put("acme", settings({ mode: "on-demand", slots: 1 }));
+
+    interceptFirstCommand(client, "UpdateItemCommand", async () => {
+      await c.pools.setResources("acme", {
+        secretArn: "arn:secret:concurrent",
+      });
+    });
+
+    await c.pools.setResources("acme", { roleArn: "arn:role:mine" });
+    expect((await c.pools.get("acme"))?.resources).toEqual({
+      secretArn: "arn:secret:concurrent",
+      roleArn: "arn:role:mine",
+    });
+  });
+
+  it("retries assignOwner on concurrent size assignment without losing sizes", async () => {
+    const { coordinator: c, client } = await clientCoordinatorFor();
+    await c.pools.put("acme", settings({ mode: "on-demand" }));
+    await c.pools.put("acme-small", settings({ mode: "on-demand" }));
+    await c.pools.put("acme-large", settings({ mode: "on-demand" }));
+    await c.pools.assignOwner("acme", "acme");
+
+    interceptFirstCommand(client, "PutItemCommand", async () => {
+      await c.pools.assignOwner("acme", "acme-small", "small");
+    });
+
+    await c.pools.assignOwner("acme", "acme-large", "large");
+    expect((await c.pools.getOwner("acme"))?.sizes).toEqual({
+      small: "acme-small",
+      large: "acme-large",
+    });
   });
 });

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { Coordinator, CreateTaskInput } from "./coordinator";
 import { CoordinatorError } from "./errors";
 
@@ -16,6 +17,14 @@ export interface IngressEnvelope {
   readonly receivedAt: string;
   readonly payload: unknown;
 }
+
+/** An envelope as queued; its payload is read by the integration it names. */
+export const QueuedEnvelope = z.object({
+  source: z.string(),
+  deliveryId: z.string(),
+  receivedAt: z.string(),
+  payload: z.unknown(),
+});
 
 /** An answer given at once instead of queueing, such as Slack's URL check. */
 export interface IngressReply {
@@ -97,7 +106,9 @@ export class IngressProcessor {
     const batchItemFailures: Array<{ itemIdentifier: string }> = [];
     for (const record of records) {
       try {
-        const envelope = JSON.parse(record.body) as IngressEnvelope;
+        const envelope: IngressEnvelope = QueuedEnvelope.parse(
+          JSON.parse(record.body),
+        );
         const integration = this.registry.get(envelope.source);
         const task = await integration.normalize(envelope);
         if (task && !(await integration.claim?.(task))) {

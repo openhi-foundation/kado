@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { RoleDefinition } from "./roles";
 
 /**
  * Writing to Figma for a Kado org's Designer. Figma's REST API only reads,
@@ -38,6 +39,21 @@ export type FigmaWriteMethod = (typeof FIGMA_WRITE_METHODS)[number];
 export const MAX_FIGMA_FRAMES_PER_CALL = 6;
 export const MAX_FIGMA_FRAME_SIDE = 4000;
 
-/** The `figma_write` tool is only for the Designer role. */
-export const mayWriteFigma = (role: string | undefined): boolean =>
-  role?.toLowerCase() === "designer";
+/** Whether a role may call `figma_write`; explicit capability overrides role name. */
+export const mayWriteFigma = (
+  role: string | Pick<RoleDefinition, "name" | "canWriteFigma"> | undefined,
+): boolean => {
+  if (!role) {
+    return false;
+  }
+
+  if (typeof role === "string") {
+    return role.toLowerCase() === "designer";
+  }
+
+  if (role.canWriteFigma !== undefined) {
+    return role.canWriteFigma;
+  }
+
+  return role.name.toLowerCase() === "designer";
+};

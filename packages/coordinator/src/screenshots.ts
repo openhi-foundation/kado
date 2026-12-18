@@ -77,6 +77,17 @@ export interface PostedScreenshot {
 }
 
 /**
+ * Whether `ref` is an object directly under `prefix`, the store's own upload
+ * prefix for this assignment: the whole prefix, then one file name, with no
+ * `..`, empty or nested segments.
+ */
+export const isOwnUpload = (ref: string, prefix: string): boolean => {
+  if (!ref.startsWith(prefix)) return false;
+  const file = ref.slice(prefix.length);
+  return file !== "" && file !== ".." && file !== "." && !file.includes("/");
+};
+
+/**
  * A run's screenshots, read from the artifact store and checked (only this
  * assignment's uploads, an allowed image type, five megabytes at most,
  * twelve at most), then published under `qa/<32 random hex>/<n>-<name>`
@@ -93,7 +104,9 @@ export const publishScreenshots = async (args: {
   const folder = (args.random ?? (() => randomBytes(16).toString("hex")))();
   const posted: Array<PostedScreenshot> = [];
   for (const shot of args.screenshots.slice(0, MAX_SCREENSHOTS)) {
-    if (!shot.ref.includes(`/uploads/${args.assignmentId}/`)) {
+    if (
+      !isOwnUpload(shot.ref, args.artifacts.uploadPrefix(args.assignmentId))
+    ) {
       args.log?.({ msg: "kado.screenshot_refused", reason: "not this run's" });
       continue;
     }

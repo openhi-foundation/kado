@@ -4,7 +4,9 @@
  */
 export const DEFAULT_DIST_BASE = "https://dist.openhi.org";
 
-/** The installation `kado auth login` signs in to unless told otherwise. */
+export const WINGET_UPGRADE_COMMAND = "winget upgrade --id OpenHI.Kado --exact";
+
+/** The installation `kado login` signs in to unless told otherwise. */
 export const DEFAULT_INSTALLATION_URL = "https://api.kado.openhi.org";
 
 /** A hostname (https assumed) or a full URL, as `KADO_HOST` and `--url` take. */

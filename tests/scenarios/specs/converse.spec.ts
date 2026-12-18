@@ -40,7 +40,7 @@ describe("conversation turns", () => {
     const laptop = await enrollWorker(stack, {
       name: "laptop",
       conversationsFor: ["acme"],
-      models: { fake: { small: "tiny-model", standard: "mid-model" } },
+      models: { fake: { small: "tiny-model", medium: "mid-model" } },
       agent,
     });
     expect(await laptop.worker.runOnce()).toMatchObject({

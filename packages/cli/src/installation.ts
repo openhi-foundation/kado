@@ -1,41 +1,45 @@
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   GetSecretValueCommand,
   SecretsManagerClient,
 } from "@aws-sdk/client-secrets-manager";
 import { kadoHome } from "@kado/worker";
+import type { JsonValue } from "@kado/protocol";
+import { z } from "zod";
+import { writePrivate } from "./profiles";
 
 /**
  * What an operator's CLI knows about the installation it manages. The
  * operator token is read from Secrets Manager with the operator's own AWS
  * credentials; only a local installation keeps it in this file.
  */
-export interface Installation {
-  readonly name: string;
-  readonly url?: string;
-  readonly region?: string;
-  readonly profile?: string;
-  readonly adminSecretArn?: string;
-  readonly gitHubSecretArn?: string;
+export const Installation = z.object({
+  name: z.string(),
+  url: z.string().optional(),
+  region: z.string().optional(),
+  profile: z.string().optional(),
+  adminSecretArn: z.string().optional(),
+  gitHubSecretArn: z.string().optional(),
   /** The optional account user token, for cross-organization board cards. */
-  readonly gitHubAccountSecretArn?: string;
+  gitHubAccountSecretArn: z.string().optional(),
   /** The Slack app's signing secret and OAuth client. */
-  readonly slackSecretArn?: string;
+  slackSecretArn: z.string().optional(),
   /** Bot tokens by workspace, written when a workspace installs the app. */
-  readonly slackInstallsSecretArn?: string;
+  slackInstallsSecretArn: z.string().optional(),
   /** API keys for model providers other than Bedrock. */
-  readonly modelKeysSecretArn?: string;
+  modelKeysSecretArn: z.string().optional(),
   /** Read-only Figma tokens by organization. */
-  readonly figmaSecretArn?: string;
+  figmaSecretArn: z.string().optional(),
   /** ContextNest nest keys by Kado org and connection label. */
-  readonly contextNestSecretArn?: string;
+  contextNestSecretArn: z.string().optional(),
   /** Present when the installation runs worker pools. */
-  readonly agentCredentialsSecretArn?: string;
+  agentCredentialsSecretArn: z.string().optional(),
   /** CDK context for every deploy, such as kado:cloudWorker=fargate. */
-  readonly context?: Record<string, string>;
-  readonly adminToken?: string;
-}
+  context: z.record(z.string(), z.string()).optional(),
+  adminToken: z.string().optional(),
+});
+export type Installation = z.infer<typeof Installation>;
 
 export const installationPath = (home = kadoHome()) =>
   join(home, "installation.json");
@@ -44,9 +48,9 @@ export const readInstallation = async (
   home = kadoHome(),
 ): Promise<Installation | undefined> => {
   try {
-    return JSON.parse(
-      await readFile(installationPath(home), "utf8"),
-    ) as Installation;
+    return Installation.parse(
+      JSON.parse(await readFile(installationPath(home), "utf8")),
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
@@ -58,11 +62,7 @@ export const writeInstallation = async (
   home = kadoHome(),
 ): Promise<string> => {
   const path = installationPath(home);
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, `${JSON.stringify(installation, null, 2)}\n`, {
-    mode: 0o600,
-  });
-  await chmod(path, 0o600);
+  await writePrivate(path, installation);
   return path;
 };
 
@@ -107,12 +107,22 @@ export class AdminClient {
     );
   }
 
+  /** A client for a specific installation, such as the one just deployed. */
+  public static async forInstallation(
+    installation: Installation & { url: string },
+  ): Promise<AdminClient> {
+    return new AdminClient(
+      installation.url,
+      await resolveAdminToken(installation),
+    );
+  }
+
   private constructor(
     private readonly url: string,
     private readonly token: string,
   ) {}
 
-  public async call<T = Record<string, unknown>>(
+  public async call<T = Record<string, JsonValue>>(
     method: string,
     path: string,
     body?: unknown,
@@ -125,9 +135,11 @@ export class AdminClient {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    const json = (await response.json()) as Record<string, unknown>;
+    const json = (await response.json()) as Record<string, JsonValue>;
     if (!response.ok) {
-      throw new Error(String(json.message ?? response.statusText));
+      throw new Error(
+        z.string().catch(response.statusText).parse(json.message),
+      );
     }
     return json as T;
   }

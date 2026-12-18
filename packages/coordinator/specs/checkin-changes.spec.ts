@@ -1,5 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import {
+  blockedSummary,
+  postedRecently,
+  promptDetail,
+  promptSentBy,
+  retryInProgress,
+  withoutRepeats,
   compareCheckin,
   fitCheckin,
   dmText,
@@ -169,5 +175,95 @@ describe("urgent items", () => {
     ).toBe(
       "Prod is blocked on this. OK to merge? I'd merge it first. <https://x/1|a/b#1 Fix prod>",
     );
+  });
+});
+
+describe("blocked summary", () => {
+  const now = new Date("2026-12-11T09:00:00Z");
+  const cards = [
+    { item: "acme/app#2", since: "2026-12-09T09:00:00Z" },
+    { item: "acme/app#1", since: "2026-12-08T09:00:00Z" },
+    { item: "acme/app#3", since: "2026-12-11T01:00:00Z" },
+  ];
+
+  it("lists cards blocked over 24h, one line each, oldest first", () => {
+    expect(blockedSummary(cards, now, true)).toEqual([
+      "<https://github.com/acme/app/issues/1|app#1> reply",
+      "<https://github.com/acme/app/issues/2|app#2> reply",
+    ]);
+  });
+
+  it("gives nothing in later check-ins of the day", () => {
+    expect(blockedSummary(cards, now, false)).toEqual([]);
+  });
+});
+
+describe("repeat suppression", () => {
+  const now = new Date("2026-12-11T15:09:00Z");
+  const running = {
+    updatedAt: "2026-12-11T15:00:00Z",
+    finished: false,
+    retry: true,
+  };
+  const previous = { at: "2026-12-11T14:00:00Z", assignmentId: "asg_prev" };
+  const prompt = (at: string, by = "asg_other") => ({
+    action: "prompt",
+    at,
+    detail: promptDetail(by, "ask"),
+  });
+
+  it("reads back the check-in run a prompt's detail names", () => {
+    expect(promptSentBy(promptDetail("asg_1", "ask"), "asg_1")).toBe(true);
+    expect(promptSentBy(promptDetail("asg_1", "ask"), "asg_2")).toBe(false);
+  });
+
+  it("doesn't repeat an item posted as a standalone prompt since the last check-in", () => {
+    expect(
+      postedRecently([prompt("2026-12-11T15:06:00Z")], now, previous),
+    ).toBe(true);
+    const skip = new Set(["a/b#1"]);
+    expect(
+      withoutRepeats([{ item: "A/b#1" }, { item: "a/b#2" }], skip),
+    ).toEqual([{ item: "a/b#2" }]);
+  });
+
+  it("uses the last report as the window start, whatever the cadence", () => {
+    const longAgo = { at: "2026-12-10T09:00:00Z" };
+    expect(postedRecently([prompt("2026-12-10T12:00:00Z")], now, longAgo)).toBe(
+      true,
+    );
+    expect(
+      postedRecently([prompt("2026-12-11T13:00:00Z")], now, previous),
+    ).toBe(false);
+  });
+
+  it("doesn't count DMs, nudges or the last check-in's own prompts", () => {
+    expect(
+      postedRecently(
+        [
+          { action: "dm", at: "2026-12-11T15:06:00Z" },
+          { action: "nudge", at: "2026-12-11T15:06:00Z" },
+          prompt("2026-12-11T14:05:00Z", "asg_prev"),
+        ],
+        now,
+        previous,
+      ),
+    ).toBe(false);
+  });
+
+  it("asks nothing of an active in-progress retry", () => {
+    expect(retryInProgress(running, now)).toBe(true);
+  });
+
+  it("ignores an old retry when the current run isn't one", () => {
+    expect(retryInProgress({ ...running, retry: false }, now)).toBe(false);
+  });
+
+  it("still escalates a retry that failed or stalled", () => {
+    expect(retryInProgress({ ...running, finished: true }, now)).toBe(false);
+    expect(
+      retryInProgress({ ...running, updatedAt: "2026-12-11T10:00:00Z" }, now),
+    ).toBe(false);
+    expect(retryInProgress("none", now)).toBe(false);
   });
 });

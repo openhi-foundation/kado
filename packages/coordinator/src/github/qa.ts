@@ -5,9 +5,11 @@ import {
   type DeploymentView,
   type WaitOptions,
   type QaPlan,
+  JsonValue,
   type RepositorySettings,
   type SecretMetadata,
 } from "@kado/protocol";
+import { z } from "zod";
 import type {
   Coordinator,
   CreateTaskInput,
@@ -19,7 +21,7 @@ import type { PostedScreenshot } from "../screenshots";
 import type { SecretStore } from "../secrets";
 import type { GitHubApp } from "./app";
 import type { TestingEntry } from "./boards";
-import type { RepoGet } from "./reviews";
+import { jsonBlocksOf, pullFiles, type RepoGet } from "./reviews";
 
 /**
  * "test this", "can you QA this?", "please qa it" once Kado's name is out.
@@ -27,14 +29,16 @@ import type { RepoGet } from "./reviews";
  * it"), so it counts only when it's about this.
  */
 export const QA =
-  /^\s*(?:(?:can|could)\s+you\s+|please\s+)?(?:qa\b|test\s+(?:this|it|that)\b)/i;
+  /^\s*(?:(?:can|could)\s+you\s+|please\s+)?(?:qa(?:\s+(?:this|it|that))?|test\s+(?:this|it|that))(?:\s+(?:on|in|only\s+in|using|with|please)\b|\s*(?:$|[.!?,:\n\r]))/i;
+
+const QA_PREFIX =
+  /^\s*(?:@[\w-]+\s+)?(?:(?:can|could)\s+you\s+|please\s+)?(?:qa(?:\s+(?:this|it|that))?|test\s+(?:this|it|that))(?:\s+please)?[\s.!?,:-]*/i;
 
 /**
- * The numbered steps in what someone asked, such as a comment saying
- * "@kado qa this" and then "1. Open the Default workspace", as a QA plan:
- * each numbered line is a step (lines indented under it carry on), and
- * whatever else they said, past the request itself, is its notes.
- * Undefined when there are no numbered steps.
+ * The numbered steps and notes in what someone asked, such as a comment saying
+ * "@kado qa this only in Safari" and "1. Open the Default workspace", as a QA
+ * plan. Strips only the leading QA request phrase so trailing constraints stay
+ * in `notes`. Undefined when there are neither steps nor notes.
  */
 export const qaPlanOf = (text: string): QaPlan | undefined => {
   const steps: Array<string> = [];
@@ -52,12 +56,20 @@ export const qaPlanOf = (text: string): QaPlan | undefined => {
       if (line.trim()) rest.push(line.trim());
     }
   }
-  if (!steps.length) return undefined;
-  // The line asking for QA isn't a note.
-  if (rest.length && QA.test(rest[0].replace(/^@[\w-]+\s*/, ""))) {
-    rest.shift();
+  // Strip only the leading QA trigger phrase so trailing constraints stay.
+  if (rest.length) {
+    const cleaned = rest[0].replace(/^@[\w-]+\s*/, "");
+    if (QA.test(cleaned)) {
+      const remainder = cleaned.replace(QA_PREFIX, "").trim();
+      if (remainder) {
+        rest[0] = remainder;
+      } else {
+        rest.shift();
+      }
+    }
   }
   const notes = rest.join("\n").trim().slice(0, 5_000);
+  if (!steps.length && !notes) return undefined;
   return {
     steps: steps.slice(0, MAX_QA_STEPS).map((s) => s.slice(0, 2_000)),
     ...(notes ? { notes } : {}),
@@ -128,15 +140,27 @@ const CARD_ISSUE = `query($id: ID!) {
   }
 }`;
 
-/** Files that can't change what QA sees: docs, CI configuration and tests. */
-const untestable = (path: string): boolean =>
-  /(^|\/)(docs?|tests?|__tests__|specs?|e2e|\.github|\.circleci)\//i.test(
-    path,
-  ) ||
-  /\.(md|mdx|rst|txt)$/i.test(path) ||
-  /(^|\/)(README|LICENSE|CHANGELOG|CODEOWNERS)[^/]*$/i.test(path) ||
-  /\.(spec|test)\.[cm]?[jt]sx?$/i.test(path) ||
-  /(^|\/)(\.gitlab-ci\.yml|\.travis\.yml|Jenkinsfile)$/.test(path);
+/** Website content directories where Markdown/MDX renders live pages. */
+const WEB_CONTENT_PATH = /(^|\/)(web|site|sites|pages|app|content)\//i;
+
+/**
+ * Files that can't change what QA sees: internal docs, CI configuration, and
+ * tests. MDX files and website content directories remain testable so site
+ * changes (such as web/content/index.mdx) are not skipped.
+ */
+export const untestable = (path: string): boolean => {
+  if (/\.mdx$/i.test(path)) return false;
+  if (WEB_CONTENT_PATH.test(path) && /\.md$/i.test(path)) return false;
+  return (
+    /(^|\/)(docs?|tests?|__tests__|specs?|e2e|\.github|\.circleci)\//i.test(
+      path,
+    ) ||
+    /\.(md|rst|txt)$/i.test(path) ||
+    /(^|\/)(README|LICENSE|CHANGELOG|CODEOWNERS)[^/]*$/i.test(path) ||
+    /\.(spec|test)\.[cm]?[jt]sx?$/i.test(path) ||
+    /(^|\/)(\.gitlab-ci\.yml|\.travis\.yml|Jenkinsfile)$/.test(path)
+  );
+};
 
 interface TimelineEvent {
   readonly event?: string;
@@ -191,7 +215,13 @@ export const acceptanceCriteria = (body: string): string | undefined => {
   );
   if (start < 0) return undefined;
   const level = /^\s*(#{1,6})\s/.exec(lines[start])?.[1].length;
-  const section: Array<string> = [];
+  const inline = lines[start]
+    .replace(
+      /^\s*(?:#{1,6}\s*|\*\*)?\s*acceptance criteria\b(?:\*\*)?\s*:?\s*(?:\*\*)?\s*/i,
+      "",
+    )
+    .trim();
+  const section: Array<string> = inline ? [inline] : [];
   for (const line of lines.slice(start + 1)) {
     const heading = /^\s*(#{1,6})\s/.exec(line);
     if (heading && (!level || heading[1].length <= level)) break;
@@ -398,7 +428,7 @@ export const qaTask = async (args: {
     ].join("\n"),
     repository,
     baseRef: info.default_branch,
-    ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+    ...(args.attachments?.length ? { attachments: [...args.attachments] } : {}),
     ...(args.plan && (args.plan.steps.length || args.plan.notes)
       ? { qaPlan: args.plan }
       : {}),
@@ -409,12 +439,18 @@ export const qaTask = async (args: {
  * What a step ended as. `fail` is a product failure and `blocked` an
  * environment or setup blocker; `not-verified` wasn't exercised.
  */
-export type QaResult = "pass" | "fail" | "blocked" | "not-verified";
+export const QaResult = z.enum(["pass", "fail", "blocked", "not-verified"]);
+export type QaResult = z.infer<typeof QaResult>;
 
 /** The names agents write for each result, besides its own. */
 const RESULT_NAMES: Record<string, QaResult> = {
   pass: "pass",
+  passed: "pass",
+  ok: "pass",
   fail: "fail",
+  failed: "fail",
+  failure: "fail",
+  error: "fail",
   "product-failure": "fail",
   "product failure": "fail",
   blocked: "blocked",
@@ -422,40 +458,61 @@ const RESULT_NAMES: Record<string, QaResult> = {
   "not-verified": "not-verified",
   "not verified": "not-verified",
   unverified: "not-verified",
+  skipped: "not-verified",
+  inconclusive: "not-verified",
+  unknown: "not-verified",
 };
 
 const resultOf = (value: unknown): QaResult | undefined =>
   RESULT_NAMES[String(value).trim().toLowerCase()];
 
-export interface QaStep {
-  readonly step: string;
-  readonly result: QaResult;
-  readonly screenshot?: string;
-  readonly note?: string;
+export const QaStep = z.strictObject({
+  step: z.string(),
+  result: QaResult,
+  screenshot: z.string().optional(),
+  note: z.string().optional(),
   /** What the evidence is: live, ci, spec or mock. */
-  readonly evidence?: string;
+  evidence: z.string().optional(),
   /** The root prerequisite behind a blocked or unverified step; steps sharing one are listed once. */
-  readonly blocker?: string;
-}
+  blocker: z.string().optional(),
+});
+export type QaStep = z.infer<typeof QaStep>;
 
-export interface QaLearned {
-  readonly subject: string;
-  readonly text: string;
-  readonly repository?: string;
-}
+export const QaLearned = z.strictObject({
+  subject: z.string(),
+  text: z.string(),
+  repository: z.string().optional(),
+});
+export type QaLearned = z.infer<typeof QaLearned>;
 
-export interface QaReport {
-  readonly summary: string;
-  readonly steps: ReadonlyArray<QaStep>;
-  readonly needs: ReadonlyArray<string>;
-  readonly learned: ReadonlyArray<QaLearned>;
+export const QaTruncatedCounts = z.strictObject({
+  pass: z.number(),
+  fail: z.number(),
+  blocked: z.number(),
+  "not-verified": z.number(),
+});
+export type QaTruncatedCounts = z.infer<typeof QaTruncatedCounts>;
+
+export const QaReport = z.strictObject({
+  summary: z.string(),
+  steps: z.array(QaStep).readonly(),
+  /** Counts of parsed steps omitted past the 30-step display cap, included in verdict math. */
+  truncated: QaTruncatedCounts.optional(),
+  needs: z.array(z.string()).readonly(),
+  /** Explicit login requirement flag from structured QA output, when provided. */
+  needsLogin: z.boolean().optional(),
+  learned: z.array(QaLearned).readonly(),
   /** The commit and environment tested, and CI or deployment links. */
-  readonly commit?: string;
-  readonly environment?: string;
-  readonly links?: ReadonlyArray<string>;
-}
+  commit: z.string().optional(),
+  environment: z.string().optional(),
+  links: z.array(z.string()).readonly().optional(),
+});
+export type QaReport = z.infer<typeof QaReport>;
 
-const text = (value: unknown, max: number): string | undefined =>
+/** A QA agent's JSON block: each field is checked where it's used. */
+const ReportBlock = z.record(z.string(), JsonValue);
+
+const text = (value: JsonValue | undefined, max: number): string | undefined =>
   typeof value === "string" && value.trim()
     ? value.trim().slice(0, max)
     : undefined;
@@ -463,38 +520,74 @@ const text = (value: unknown, max: number): string | undefined =>
 /**
  * The report a QA agent wrote: the last JSON block in its message with a
  * `summary`. Without one, the whole message is the summary.
+ * Unrecognized step results are kept as `not-verified` (never silently
+ * dropped), and steps past the 30-step display limit still count toward the
+ * verdict so failures can never disappear behind truncation.
  */
 export const qaReportOf = (message: string): QaReport => {
-  const blocks = [...message.matchAll(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/g)]
-    .map((m) => m[1])
-    .reverse();
-  for (const block of blocks) {
+  for (const block of jsonBlocksOf(message)) {
     try {
-      const parsed = JSON.parse(block) as Record<string, unknown>;
+      const parsed = ReportBlock.parse(JSON.parse(block));
       const summary = text(parsed.summary, 20_000);
       if (!summary) continue;
-      const list = (value: unknown) =>
-        Array.isArray(value) ? (value as Array<unknown>) : [];
+      const list = (value: JsonValue | undefined) =>
+        Array.isArray(value) ? value : [];
+      const allSteps: Array<QaStep> = [];
+      for (const rawStep of list(parsed.steps)) {
+        const s = (rawStep ?? {}) as Record<string, JsonValue>;
+        const step = text(s.step, 500);
+        if (!step) continue;
+        const rawResult =
+          typeof s.result === "string"
+            ? s.result.trim()
+            : typeof s.result === "number" || typeof s.result === "boolean"
+              ? String(s.result)
+              : s.result && typeof s.result === "object"
+                ? JSON.stringify(s.result)
+                : "";
+        if (!rawResult) continue;
+        const mapped = resultOf(rawResult);
+        const result: QaResult = mapped ?? "not-verified";
+        const screenshot = text(s.screenshot, 100);
+        const existingNote = text(s.note, 1_000);
+        const note = mapped
+          ? existingNote
+          : [
+              existingNote,
+              `Unrecognized step result: "${rawResult.slice(0, 60)}"`,
+            ]
+              .filter(Boolean)
+              .join(" ")
+              .slice(0, 1_000);
+        const evidence = text(s.evidence, 20);
+        const blocker = text(s.blocker, 300);
+        allSteps.push({
+          step,
+          result,
+          ...(screenshot ? { screenshot } : {}),
+          ...(note ? { note } : {}),
+          ...(evidence ? { evidence } : {}),
+          ...(blocker ? { blocker } : {}),
+        });
+      }
+      const steps = allSteps.slice(0, 30);
+      const overflow = allSteps.slice(30);
+      const truncated: QaTruncatedCounts | undefined = overflow.length
+        ? {
+            pass: overflow.filter((s) => s.result === "pass").length,
+            fail: overflow.filter((s) => s.result === "fail").length,
+            blocked: overflow.filter((s) => s.result === "blocked").length,
+            "not-verified": overflow.filter((s) => s.result === "not-verified")
+              .length,
+          }
+        : undefined;
       return {
         summary,
-        steps: list(parsed.steps)
-          .map((s) => (s ?? {}) as Record<string, unknown>)
-          .filter((s) => text(s.step, 500) && resultOf(s.result))
-          .slice(0, 30)
-          .map((s) => {
-            const screenshot = text(s.screenshot, 100);
-            const note = text(s.note, 1_000);
-            const evidence = text(s.evidence, 20);
-            const blocker = text(s.blocker, 300);
-            return {
-              step: text(s.step, 500)!,
-              result: resultOf(s.result)!,
-              ...(screenshot ? { screenshot } : {}),
-              ...(note ? { note } : {}),
-              ...(evidence ? { evidence } : {}),
-              ...(blocker ? { blocker } : {}),
-            };
-          }),
+        steps,
+        ...(truncated ? { truncated } : {}),
+        ...(typeof parsed.needsLogin === "boolean"
+          ? { needsLogin: parsed.needsLogin }
+          : {}),
         ...(text(parsed.commit, 60)
           ? { commit: text(parsed.commit, 60)! }
           : {}),
@@ -510,7 +603,7 @@ export const qaReportOf = (message: string): QaReport => {
           .filter((n): n is string => Boolean(n))
           .slice(0, 10),
         learned: list(parsed.learned)
-          .map((l) => (l ?? {}) as Record<string, unknown>)
+          .map((l) => (l ?? {}) as Record<string, JsonValue>)
           .filter((l) => text(l.subject, 200) && text(l.text, 500))
           .slice(0, 5)
           .map((l) => {
@@ -606,12 +699,27 @@ const stepLines = (
   });
 };
 
-/** The verdict a report opens with, from its steps. */
+/** Total steps across displayed and overflow steps. */
+const countFor = (report: QaReport, r: QaResult): number =>
+  report.steps.filter((s) => s.result === r).length +
+  (report.truncated?.[r] ?? 0);
+
+const totalSteps = (report: QaReport): number =>
+  report.steps.length +
+  (report.truncated
+    ? report.truncated.pass +
+      report.truncated.fail +
+      report.truncated.blocked +
+      report.truncated["not-verified"]
+    : 0);
+
+/** The verdict a report opens with, computed across all parsed steps. */
 export const qaVerdict = (report: QaReport): string | undefined => {
-  if (!report.steps.length) return undefined;
-  const n = (r: QaResult) => report.steps.filter((s) => s.result === r).length;
+  const total = totalSteps(report);
+  if (!total) return undefined;
+  const n = (r: QaResult) => countFor(report, r);
   if (n("fail")) {
-    return `Product failure in ${n("fail")} of ${report.steps.length} steps`;
+    return `Product failure in ${n("fail")} of ${total} steps`;
   }
   if (n("blocked")) {
     return "Blocked, no product failure observed: see what's needed below";
@@ -622,13 +730,35 @@ export const qaVerdict = (report: QaReport): string | undefined => {
   return "Pass";
 };
 
+const LOGIN_NEED =
+  /\b(log ?in|sign[- ]?in|credential|password|account|user ?name)s?\b/i;
+const NEGATED_LOGIN_NEED =
+  /\b(?:no|not|without|doesn't|does\s+not|don't|do\s+not)\b.{0,24}\b(?:log ?in|sign[- ]?in|credential|password|account|user ?name)s?\b/i;
+
 /** Whether a report asks for a login, so Slack offers to add one. */
-export const needsLogin = (report: QaReport): boolean =>
-  report.needs.some((n) =>
-    /\b(log ?in|sign[- ]?in|credential|password|account|user ?name)s?\b/i.test(
-      n,
-    ),
+export const needsLogin = (report: QaReport): boolean => {
+  if (typeof report.needsLogin === "boolean") return report.needsLogin;
+  return report.needs.some(
+    (n) => LOGIN_NEED.test(n) && !NEGATED_LOGIN_NEED.test(n),
   );
+};
+
+/**
+ * Whether a GitHub QA comment carries Kado's structured Pass verdict header.
+ * Checks only the anchored header block right after `<!-- kado:qa -->` so
+ * quoted text inside a summary or step note cannot spoof a passing verdict.
+ */
+export const qaCommentPassed = (body: string): boolean => {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  if (lines[0]?.trim() !== "<!-- kado:qa -->") return false;
+  return (
+    lines[1]?.startsWith("**QA report**") && lines[3] === "**Verdict: Pass.**"
+  );
+};
+
+/** Strip Kado HTML comment markers from untrusted report text before posting. */
+const stripQaMarker = (value: string): string =>
+  value.replace(/<!--\s*kado:[^>]*-->/gi, "");
 
 /**
  * The QA report as one GitHub comment: the summary, each step with its
@@ -649,9 +779,7 @@ export const qaCommentBody = (args: {
     shown.add(shot.name);
     return `![${alt.replace(/[[\]]/g, "")}](${shot.url})`;
   };
-  const counts = RESULTS.map(
-    (r) => [r, report.steps.filter((s) => s.result === r).length] as const,
-  )
+  const counts = RESULTS.map((r) => [r, countFor(report, r)] as const)
     .filter(([, n]) => n > 0)
     .map(([r, n]) => `${n} ${LABEL[r].toLowerCase()}`)
     .join(", ");
@@ -670,8 +798,8 @@ export const qaCommentBody = (args: {
     ...(tested.length ? ["", `Tested ${tested.join(", ")}.`] : []),
     ...(report.links?.length ? ["", ...report.links.map((l) => `- ${l}`)] : []),
     "",
-    report.summary,
-    ...(steps.length ? ["", "**Steps**", "", ...steps] : []),
+    stripQaMarker(report.summary),
+    ...(steps.length ? ["", "**Steps**", "", ...steps.map(stripQaMarker)] : []),
     ...(rest.length
       ? [
           "",
@@ -730,7 +858,7 @@ export class QaStarter {
     private readonly coordinator: Coordinator,
     private readonly memory?: OrgMemoryProvider,
     private readonly secrets?: SecretStore,
-    private readonly log: (line: Record<string, unknown>) => void = (line) =>
+    private readonly log: (line: Record<string, JsonValue>) => void = (line) =>
       console.log(JSON.stringify(line)),
     /** How long a card waits for its deployment before QA reports a blocker; kept under the dispatcher's 60s timeout. */
     private readonly deployWait: Pick<
@@ -984,15 +1112,16 @@ export class QaStarter {
         ? boardInstallation
         : await this.app.installationFor(owner);
     let testable = false;
-    for (const number of pulls) {
-      // Only the first 100 files of a PR are read; enough for real PRs.
-      const files = await this.app.request<Array<{ filename: string }>>(
+    const get: RepoGet = (path) =>
+      this.app.request(
         installationId,
         "GET",
-        `/repos/${repository}/pulls/${number}/files?per_page=100`,
+        `/repos/${repository}${path}`,
         undefined,
         repo,
       );
+    for (const number of pulls) {
+      const files = await pullFiles(get, number);
       if (files.some((f) => !untestable(f.filename))) {
         testable = true;
         break;

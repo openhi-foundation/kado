@@ -429,6 +429,154 @@ describe("rates from the provider's price list", () => {
     expect(reads).toBe(4);
   });
 
+  it("saves good rates and serves them after a cold start during an outage", async () => {
+    let saved: Record<string, TokenRates> | undefined;
+    const store = {
+      load: async () => saved,
+      save: async (_: string, model: string, r: TokenRates) => {
+        saved = { ...saved, [model]: r };
+      },
+    };
+    const first = bedrockRates(
+      "us-east-1",
+      async () => sonnet(),
+      () => 0,
+      store,
+    );
+    const good = await first("claude-sonnet-4-5");
+    expect(saved?.["claude-sonnet-4-5"]).toEqual(good!);
+    const cold = bedrockRates(
+      "us-east-1",
+      async () => {
+        throw new Error("down");
+      },
+      () => 0,
+      store,
+    );
+    expect(await cold("claude-sonnet-4-5")).toEqual(good);
+  });
+
+  it("restores once for lookups made at the same time", async () => {
+    let loads = 0;
+    const stored = { "claude-sonnet-4-5": SONNET };
+    const rates = bedrockRates(
+      "us-east-1",
+      async () => {
+        throw new Error("down");
+      },
+      () => 0,
+      {
+        load: async () => {
+          loads++;
+          await new Promise((r) => {
+            setTimeout(r, 5);
+          });
+          return stored;
+        },
+        save: async () => {},
+      },
+    );
+    const both = await Promise.all([
+      rates("claude-sonnet-4-5"),
+      rates("claude-sonnet-4-5"),
+    ]);
+    expect(both).toEqual([SONNET, SONNET]);
+    expect(loads).toBe(1);
+  });
+
+  it("tries the restore again after a load fails", async () => {
+    let loads = 0;
+    const rates = bedrockRates(
+      "us-east-1",
+      async () => {
+        throw new Error("down");
+      },
+      () => 0,
+      {
+        load: async () => {
+          if (++loads === 1) throw new Error("transient");
+          return { "claude-sonnet-4-5": SONNET };
+        },
+        save: async () => {},
+      },
+    );
+    expect(await rates("claude-sonnet-4-5")).toBeUndefined();
+    expect(await rates("claude-sonnet-4-5")).toEqual(SONNET);
+    expect(loads).toBe(2);
+  });
+
+  it("replaces restored rates with fresh published ones", async () => {
+    const saves: Array<TokenRates> = [];
+    const rates = bedrockRates(
+      "us-east-1",
+      async () => sonnet(),
+      () => 0,
+      {
+        load: async () => ({
+          "claude-sonnet-4-5": { ...SONNET, input: 999, output: 999 },
+        }),
+        save: async (_r, _m, r) => {
+          saves.push(r);
+        },
+      },
+    );
+    const got = await rates("claude-sonnet-4-5");
+    expect(got?.input).not.toBe(999);
+    expect(await rates("claude-sonnet-4-5")).toEqual(got);
+    await new Promise((r) => {
+      setTimeout(r, 0);
+    });
+    expect(saves).toEqual([got!]);
+  });
+
+  it("ignores restored rates that aren't four finite numbers", async () => {
+    const rates = bedrockRates(
+      "us-east-1",
+      async () => {
+        throw new Error("down");
+      },
+      () => 0,
+      {
+        load: async () =>
+          ({
+            "claude-sonnet-4-5": { input: 3, output: "x" },
+            "claude-haiku-4-5": { ...SONNET, cacheRead: NaN },
+          }) as never,
+        save: async () => {},
+      },
+    );
+    expect(await rates("claude-sonnet-4-5")).toBeUndefined();
+    expect(await rates("claude-haiku-4-5")).toBeUndefined();
+  });
+
+  it("doesn't wait for a save that never finishes", async () => {
+    const rates = bedrockRates(
+      "us-east-1",
+      async () => sonnet(),
+      () => 0,
+      {
+        load: async () => undefined,
+        save: () => new Promise<void>(() => {}),
+      },
+    );
+    expect(await rates("claude-sonnet-4-5")).toBeDefined();
+  });
+
+  it("still prices when the store can't be saved to", async () => {
+    const rates = bedrockRates(
+      "us-east-1",
+      async () => sonnet(),
+      () => 0,
+      {
+        load: async () => undefined,
+        save: async () => {
+          throw new Error("denied");
+        },
+      },
+    );
+    expect(await rates("claude-sonnet-4-5")).toBeDefined();
+  });
+
   it("reads the list once for a few hours", async () => {
     let reads = 0;
     let at = 0;

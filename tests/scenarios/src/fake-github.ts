@@ -1,12 +1,13 @@
 import { createHmac } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { z } from "zod";
 
 export interface RecordedRequest {
   readonly method: string;
   readonly path: string;
   readonly authorization?: string;
-  readonly body: unknown;
+  readonly body: z.infer<typeof RequestBody> | undefined;
 }
 
 interface Comment {
@@ -36,6 +37,9 @@ const FAKE_OPTIONS = [
   { id: "O_doing", name: "Doing" },
   { id: "O_review", name: "Review" },
 ];
+
+/** A request's body as the fake records it: any JSON. */
+const RequestBody = z.json();
 
 export class FakeGitHub {
   public readonly requests: Array<RecordedRequest> = [];
@@ -96,7 +100,7 @@ export class FakeGitHub {
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
         const raw = Buffer.concat(chunks).toString("utf8");
-        const body: unknown = raw ? JSON.parse(raw) : undefined;
+        const body = raw ? RequestBody.parse(JSON.parse(raw)) : undefined;
         const url = new URL(req.url ?? "/", "http://x");
         this.requests.push({
           method: req.method ?? "GET",
@@ -114,13 +118,21 @@ export class FakeGitHub {
         res.end(payload === undefined ? "" : JSON.stringify(payload));
       });
     });
-    await new Promise<void>((r) => this.server!.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => {
+      this.server!.listen(0, "127.0.0.1", r);
+    });
     this.url = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`;
   }
 
   public async stop(): Promise<void> {
     this.server?.closeAllConnections();
-    await new Promise<void>((r) => this.server?.close(() => r()) ?? r());
+    await new Promise<void>((r) => {
+      if (this.server) {
+        this.server.close(() => r());
+      } else {
+        r();
+      }
+    });
   }
 
   private id() {
@@ -184,6 +196,8 @@ export class FakeGitHub {
             pullRequest: pr && {
               id: `PR_${pr.number}`,
               isDraft: pr.draft,
+              mergeable: "MERGEABLE",
+              baseRefName: "main",
               state: "OPEN",
               headRefOid: sha,
               commits: {
@@ -360,14 +374,54 @@ export class FakeGitHub {
       this.refs.set(`refs/${m[1]}`, String(body.sha));
       return [200, {}];
     }
-    if (/\/pulls$/.test(p) && method === "GET") {
-      const head = url.searchParams.get("head")?.split(":")[1];
-      return [200, this.pulls.filter((pr) => pr.head === head)];
+    if (p.endsWith("/pulls") && method === "GET") {
+      const page = Number(url.searchParams.get("page") ?? "1");
+
+      if (page > 1) {
+        return [200, []];
+      }
+
+      const rawHead = url.searchParams.get("head");
+      const colon = rawHead ? rawHead.indexOf(":") : -1;
+      const head =
+        rawHead === null
+          ? undefined
+          : colon >= 0
+            ? rawHead.slice(colon + 1)
+            : rawHead;
+      const list =
+        head !== undefined
+          ? this.pulls.filter((pr) => pr.head === head)
+          : this.pulls;
+
+      return [200, list.map((pr) => this.pullWire(pr))];
     }
-    if (/\/pulls$/.test(p) && method === "POST") {
+
+    const pullMatch = /\/pulls\/(\d+)$/.exec(p);
+
+    if (pullMatch && method === "GET") {
+      const pr = this.pulls.find(
+        (entry) => entry.number === Number(pullMatch[1]),
+      );
+
+      return pr ? [200, this.pullWire(pr)] : [404, { message: "Not Found" }];
+    }
+
+    const pullFilesMatch = /\/pulls\/(\d+)\/files$/.exec(p);
+
+    if (pullFilesMatch && method === "GET") {
+      const pr = this.pulls.find(
+        (entry) => entry.number === Number(pullFilesMatch[1]),
+      );
+
+      return pr ? [200, []] : [404, { message: "Not Found" }];
+    }
+
+    if (p.endsWith("/pulls") && method === "POST") {
       if (this.pulls.some((pr) => pr.head === body.head)) {
         return [422, { message: "A pull request already exists" }];
       }
+
       const number = 100 + this.pulls.length;
       const pr: PullRequest = {
         number,
@@ -378,10 +432,24 @@ export class FakeGitHub {
         body: String(body.body),
         draft: Boolean(body.draft),
       };
+
       this.pulls.push(pr);
-      return [201, pr];
+
+      return [201, this.pullWire(pr)];
     }
+
     return [404, { message: `fake GitHub has no route for ${method} ${p}` }];
+  }
+
+  private pullWire(pr: PullRequest) {
+    const sha = this.refs.get(`refs/heads/${pr.head}`) ?? "f".repeat(40);
+
+    return {
+      ...pr,
+      state: "open",
+      head: { ref: pr.head, sha },
+      base: { ref: pr.base },
+    };
   }
 }
 

@@ -1,7 +1,7 @@
 import {
   MAX_DOCUMENT_BYTES,
   MAX_DOCUMENTS,
-  type ModelTier,
+  type ModelSize,
   type Usage,
 } from "@kado/protocol";
 import {
@@ -11,6 +11,7 @@ import {
   type SkippedFile,
 } from "../attachments";
 import type { Coordinator, StoredAttachment } from "../coordinator";
+import { CoordinatorError } from "../errors";
 import {
   asObject,
   Refused,
@@ -19,6 +20,7 @@ import {
 } from "./assistant";
 import type { ChatBlock, ChatMessage, ChatModel, ToolSpec } from "./model";
 import { usageOf } from "../models/pricing";
+import { textValue } from "../text";
 import { sumUsage } from "../models/usage";
 
 /**
@@ -235,6 +237,38 @@ export const stoppedReply = (
     .join("\n\n");
 
 /**
+ * The only tools an MCP client gets. Anything not listed, including a tool
+ * added later, is off over MCP until someone chooses to expose it. Reads,
+ * the four actions an MCP tool names (start, cancel, feedback, answer), and
+ * every propose_*, which only holds a change for a person's yes. Nothing
+ * here merges, closes, releases, comments, moves cards or opens an issue.
+ */
+export const MCP_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
+  "list_boards",
+  "board_fields",
+  "board_items",
+  "search_issues",
+  "list_repositories",
+  "repository_facts",
+  "read_file",
+  "list_roles",
+  "work_status",
+  "board_overview",
+  "item_activity",
+  "merge_readiness",
+  "ci_logs",
+  "deploy_status",
+  "start_work",
+  "cancel_work",
+  "send_feedback",
+  "answer_question",
+]);
+
+/** Whether a tool may run on an MCP turn. */
+export const mcpMayUse = (name: string) =>
+  MCP_ALLOWED_TOOLS.has(name) || name.startsWith("propose_");
+
+/**
  * A conversation turn answered with Kado's own tools, in a loop on a chat
  * model: the model calls tools until it has its reply, or calls
  * needs_machine to hand the turn to a machine. Limits on rounds, tokens and
@@ -251,10 +285,14 @@ export const runTurn = async (args: {
   readonly now?: () => number;
   readonly log?: (line: Record<string, unknown>) => void;
 }): Promise<TurnOutcome> => {
+  const tools =
+    args.context.surface === "mcp"
+      ? args.tools.filter((t) => mcpMayUse(t.spec.name))
+      : args.tools;
   const limits = args.limits ?? TURN_LIMITS;
   const now = args.now ?? Date.now;
   const started = now();
-  const specs = [...args.tools.map((t) => t.spec), needsMachine];
+  const specs = [...tools.map((t) => t.spec), needsMachine];
   let messages = alternating(args.messages);
   let usage: Usage | undefined;
   let said = "";
@@ -313,14 +351,15 @@ export const runTurn = async (args: {
       const input = (handoff.input ?? {}) as { reason?: unknown };
       return {
         kind: "machine",
-        reason: String(input.reason ?? "").trim() || "it needs a machine",
+        reason:
+          textValue.parse(input.reason ?? "").trim() || "it needs a machine",
         done: calls,
         usage,
       };
     }
     const runOne = async (use: (typeof uses)[number]): Promise<ChatBlock> => {
       done.push(use.name);
-      const tool = args.tools.find((t) => t.spec.name === use.name);
+      const tool = tools.find((t) => t.spec.name === use.name);
       let content: ReadonlyArray<{ json: unknown } | { text: string }>;
       let status: "success" | "error" = "success";
       const progress: Array<string> = [];
@@ -610,7 +649,7 @@ const pmSection = (instructions: string) =>
 
 /**
  * Conversation turns Kado answers in the coordinator, without a machine:
- * the model for the turn's organization (standard, or small once it's over
+ * the model for the turn's organization (medium, or small once it's over
  * its monthly cap), the loop, and the turn's cost counted toward that
  * organization's spend.
  */
@@ -621,7 +660,7 @@ export class CoordinatorTurns {
       readonly tools: ReadonlyArray<Tool>;
       /** The chat model for a tier, which must take tools. */
       readonly model: (
-        tier: Extract<ModelTier, "small" | "standard">,
+        tier: Extract<ModelSize, "small" | "medium">,
       ) => Promise<ChatModel>;
       /** Kado's usual instructions for this conversation. */
       readonly system: (context: AssistantContext) => Promise<string>;
@@ -669,7 +708,7 @@ export class CoordinatorTurns {
     } else {
       try {
         const over = await coordinator.budgetReached(args.owner);
-        const model = await this.deps.model(over ? "small" : "standard");
+        const model = await this.deps.model(over ? "small" : "medium");
         const { blocks, missed, reasons } = await imageBlocks(
           args.images ?? [],
           (i) => coordinator.attachmentBytes(i),
@@ -699,6 +738,10 @@ export class CoordinatorTurns {
           log: this.deps.log,
         });
       } catch (error) {
+        if (error instanceof CoordinatorError) {
+          throw error;
+        }
+
         // A model or tool that can't be reached: a machine answers.
         this.deps.log?.({
           msg: "kado.turn_here_failed",

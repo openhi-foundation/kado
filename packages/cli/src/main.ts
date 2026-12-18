@@ -3,7 +3,8 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
-import { hostname, platform } from "node:os";
+import { resolveHostAdapter } from "./platform/registry";
+import { hostname } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
 import {
@@ -19,31 +20,35 @@ import {
   FakeAgent,
   instanceMetadataAnswers,
 } from "@kado/agents";
-import { checkOwner, connectOwner } from "./app-owner";
 import {
   checkAppSetup,
   configureAppWebhook,
   createTable,
   GitHubApp,
+  type MigrationState,
   gitHubAppManifest,
   signInWithDevice,
-  nestKeyId,
-  nestKeyPrefix,
   slackAppManifest,
+  SlackAppSettings,
   slackInstallUrl,
   startDynamoDbLocal,
   startLocalCoordinator,
+  StringFields,
 } from "@kado/coordinator";
 import {
   FigmaWriteScope,
+  JsonValue,
   ModelCatalog,
-  ModelTier,
+  ModelSize,
+  OrgSettings,
   parseRoleFile,
   parseSizes,
   PROTOCOL_VERSION,
-  type Connection,
+  RepositorySettings,
+  StoredOrgSettings,
   type ContainerStatus,
   type KadoOrgView,
+  DECOY_KEY_ENV,
   type LocalModelStatus,
   type MigrationReport,
   type ModelOutcomes,
@@ -57,27 +62,44 @@ import {
   inContainerConfig,
   kadoHome,
   LAPTOP_MODEL_KEYS,
+  laptopKeyNames,
   localModelOf,
   ModelProxy,
   GuardServer,
+  googleAccessToken,
   moveOldHome,
   pauseWorker,
+  PUBLISHED_WORKER_IMAGE,
   readWorkerConfig,
   resumeWorker,
   Worker,
   WORKER_VERSION,
+  WorkerConfig,
   writeWorkerConfig,
-  type RepositoryConfig,
 } from "@kado/worker";
-import { Command } from "commander";
+import { Command, Option } from "commander";
+import { z } from "zod";
+import { checkOwner, connectOwner } from "./app-owner";
+import {
+  WORKFLOW_CHECK_KINDS,
+  checkWorkflowText,
+  compileWorkflowText,
+  type WorkflowCheckKind,
+} from "./workflow-check";
 import { attachInstallation } from "./attach";
 import {
+  mergeRepositorySettings,
   parseBoardFile,
   parseRepositoryFile,
   splitBoard,
   splitRepository,
 } from "./board-file";
-import { laptopModelCredentials, readClaudeLogin } from "./claude-login";
+import {
+  laptopModelCredentials,
+  mergeWorkerEnv,
+  readClaudeLogin,
+  readWorkerEnv,
+} from "./claude-login";
 import {
   agentEnvironment,
   agentSandbox,
@@ -93,15 +115,23 @@ import {
 import {
   addAuthCommands,
   addChatCommands,
+  addGuideCommand,
+  addInstallationSelection,
   addSignInCommands,
   addUpdateCommand,
   addWorkerCommands,
   startConfig,
+  commandPath,
 } from "./commands";
-import { runDoctor } from "./doctor";
+import { connectNest, pruneNestKeys } from "./connect-nest";
+import { runDoctor, runWorkerCheck } from "./doctor";
+import { packSkillDirectory, packMessages, pushSkill } from "./skill-pack";
 import {
+  EGRESS_IMAGE,
   egressImageHint,
   egressSidecarSettings,
+  PUBLISHED_EGRESS_IMAGE,
+  resolveMissingEgressImage,
   startEgressSidecar,
 } from "./egress-sidecar";
 import { ghOwner, ghRepository, remoteRepository } from "./gh-owner";
@@ -112,23 +142,61 @@ import {
   storeAccountSecret,
   storeGitHubSettings,
 } from "./github";
+import { GUIDE_TOPIC_IDS } from "./guide";
+import { configureKadoHelp } from "./help";
+import { readHostSettings } from "./host-settings";
 import { imageInput, saveImages } from "./images";
 import {
   AdminClient,
+  type Installation,
   readInstallation,
   writeInstallation,
 } from "./installation";
-import { laptopWorkerLaunch, runWorkerContainer } from "./laptop";
+import {
+  BOOTSTRAP_COMMANDS,
+  fetchAuthConfig,
+  refuseOperatorOnCloud,
+  requireFeature,
+  USER_COMMANDS,
+  visibleCommands,
+} from "./installation-config";
+import {
+  ensureLaptopDecoyKey,
+  laptopWorkerLaunch,
+  runWorkerContainer,
+} from "./laptop";
 import { migrateInstallation } from "./migrate";
+import { runDataMigrations } from "./migrate-run";
 import { kadoUrl } from "./openhi-config";
+import { pickProfile, readProfiles } from "./profiles";
 import { hiddenPrompt, secretValues } from "./secret";
-import { checkContainerRuntime, hasImage } from "./setup";
+import { UserClient } from "./session";
+import {
+  checkContainerRuntime,
+  ensureContainerImage,
+  parseRepoSpecs,
+  waitForContainerRuntime,
+} from "./setup";
+import { drainOnShutdown } from "./shutdown";
 import {
   loadSlackInstalls,
   loadSlackSettings,
   storeSlackSettings,
 } from "./slack";
+import { cliUi } from "./ui";
 import { CLI_VERSION, selfCommand } from "./version";
+
+/** `cdk deploy --outputs-file`: each stack's outputs by name. */
+const CdkOutputs = z.record(z.string(), z.record(z.string(), z.string()));
+
+/** A model keys file, stored as it is: the coordinator reads the keys it knows. */
+const KeysFile = z.record(z.string(), JsonValue);
+
+const ToolResponse = z.object({
+  message: z.string().optional(),
+  result: JsonValue.optional(),
+  tools: JsonValue.optional(),
+});
 
 const print = (value: unknown) =>
   console.log(
@@ -150,7 +218,12 @@ const collect = (value: string, previous: Array<string>) => [
 const program = new Command()
   .name("kado")
   .description("Operate a Kado installation and the computers that work for it")
-  .version(CLI_VERSION);
+  .version(CLI_VERSION)
+  .addHelpText("before", () => `${cliUi().banner("CLI reference")}\n`)
+  .addHelpText("after", () => {
+    const ui = cliUi();
+    return `\n${ui.bold("Built-in guides:")}\n  Run ${ui.cmd("kado guide")} for built-in topics (${ui.dim(GUIDE_TOPIC_IDS.join(", "))}).\n`;
+  });
 
 program
   .command("init")
@@ -172,6 +245,28 @@ program
       }
     }
   });
+
+/** Pending data migrations, if the coordinator can be asked. */
+const pendingMigrations = async (
+  installation?: Installation & { url: string },
+): Promise<{ ok: true; ids: Array<string> } | { ok: false }> => {
+  try {
+    const { migrations } = await (
+      installation
+        ? await AdminClient.forInstallation(installation)
+        : await AdminClient.connect()
+    ).call<{ migrations: Array<MigrationState> }>(
+      "GET",
+      "/v1/admin/migrations",
+    );
+    return {
+      ok: true,
+      ids: migrations.filter((m) => m.status !== "completed").map((m) => m.id),
+    };
+  } catch {
+    return { ok: false };
+  }
+};
 
 program
   .command("deploy")
@@ -239,15 +334,14 @@ program
     if (cdk(["deploy", "--all", "--outputs-file", outputs]).status !== 0) {
       throw new Error("cdk deploy failed");
     }
-    const stacks = JSON.parse(await readFile(outputs, "utf8")) as Record<
-      string,
-      Record<string, string>
-    >;
+    const stacks = CdkOutputs.parse(
+      JSON.parse(await readFile(outputs, "utf8")),
+    );
     const values = Object.assign({}, ...Object.values(stacks)) as Record<
       string,
       string
     >;
-    await writeInstallation({
+    const deployed = {
       ...installation,
       url: values.ApiUrl,
       adminSecretArn: values.AdminSecretArn,
@@ -259,8 +353,17 @@ program
       figmaSecretArn: values.FigmaSecretArn,
       contextNestSecretArn: values.ContextNestSecretArn,
       agentCredentialsSecretArn: values.AgentCredentialsSecretArn,
-    });
+    };
+    await writeInstallation(deployed);
     print(`deployed ${installation.name}: ${values.ApiUrl}`);
+    const pending = await pendingMigrations(deployed);
+    if (!pending.ok) {
+      print("could not check data migrations; run kado migrate status");
+    } else if (pending.ids.length) {
+      print(
+        `${pending.ids.length} data migration(s) pending (${pending.ids.join(", ")}): run kado migrate run`,
+      );
+    }
   });
 
 program
@@ -339,7 +442,22 @@ grant
 
 const worker = program
   .command("worker")
-  .description("This computer as a Kado worker");
+  .summary("Set up, check, start, pause, or manage this computer as a worker")
+  .description("This computer as a Kado worker")
+  .addHelpText("after", () => {
+    const ui = cliUi();
+
+    return [
+      "",
+      ui.bold("Common workflow:"),
+      `  ${ui.cmd("kado worker setup")}                 Guided worker setup (Docker, models, pool, service)`,
+      `  ${ui.cmd("kado worker check")}                 Verify readiness (read-only)`,
+      `  ${ui.cmd("kado worker pause")} / ${ui.cmd("resume")}       Pause or resume taking new work`,
+      resolveHostAdapter().guide.workerHelpServiceLine(ui),
+      `  ${ui.cmd("kado guide sizes")}                  Explain work sizes, models, containers, or credentials`,
+      "",
+    ].join("\n");
+  });
 
 worker
   .command("enroll")
@@ -360,14 +478,7 @@ worker
       name: string;
       repo: Array<string>;
     }) => {
-      const repositories: Record<string, RepositoryConfig> = {};
-      for (const entry of opts.repo) {
-        const [name, path] = entry.split("=");
-        if (!name || !path) {
-          throw new Error(`--repo expects name=path, got ${entry}`);
-        }
-        repositories[name] = { path: resolve(path) };
-      }
+      const repositories = await parseRepoSpecs(opts.repo);
       const registry = createRegistry();
       const adapters = Object.fromEntries(
         (await registry.discoverAll())
@@ -377,7 +488,7 @@ worker
       const enrolled = await CoordinatorClient.enroll(opts.url, {
         grant: opts.code,
         machineName: opts.name,
-        platform: platform(),
+        platform: resolveHostAdapter().os,
         versions: {
           protocol: PROTOCOL_VERSION,
           worker: WORKER_VERSION,
@@ -411,47 +522,130 @@ worker
     "--claude-login",
     "give your current claude login to the worker container's model proxy (never the agent) when no model key is set; it lasts until it expires",
   )
+  .option(
+    "--no-egress",
+    "start without Kado's egress proxy sidecar (refused when worker.json enforces egress)",
+  )
   .action(
     async (opts: {
       once?: boolean;
       fakeAgent?: boolean;
       cloud?: boolean;
       claudeLogin?: boolean;
+      egress?: boolean;
     }) => {
       // Inside Kado's worker image the agent runs as its own user. A
       // laptop never runs agents on the host: it starts that image.
       const sandbox = agentSandbox();
       if (!opts.cloud && !sandbox && !opts.fakeAgent) {
         const config = await startConfig();
-        const check = await checkContainerRuntime({
-          ...(config.container && config.container.runtime
-            ? { runtime: config.container.runtime }
-            : {}),
-          ...(config.container && config.container.image
-            ? { image: config.container.image }
-            : {}),
-        });
+        const containerConfig = config.container || undefined;
+        const { pull: allowPull } = await readHostSettings();
+        let check: Awaited<ReturnType<typeof checkContainerRuntime>>;
+        if (opts.once) {
+          check = await checkContainerRuntime({
+            ...(containerConfig?.runtime
+              ? { runtime: containerConfig.runtime }
+              : {}),
+            ...(containerConfig?.image
+              ? { image: containerConfig.image }
+              : { fallbackImage: PUBLISHED_WORKER_IMAGE }),
+          });
+        } else {
+          const waitController = new AbortController();
+          const onStop = () => {
+            waitController.abort();
+          };
+          process.on("SIGINT", onStop);
+          process.on("SIGTERM", onStop);
+          try {
+            const ready = await waitForContainerRuntime({
+              ...(containerConfig?.runtime
+                ? { runtime: containerConfig.runtime }
+                : {}),
+              ...(containerConfig?.image
+                ? { image: containerConfig.image }
+                : { fallbackImage: PUBLISHED_WORKER_IMAGE }),
+              signal: waitController.signal,
+              log: (message) => print(message),
+            });
+            if (!ready) return;
+            check = ready;
+          } finally {
+            process.off("SIGINT", onStop);
+            process.off("SIGTERM", onStop);
+          }
+        }
+        if (check.runtime && check.status.available && !check.imagePresent) {
+          const workerImg = await ensureContainerImage({
+            runtime: check.runtime,
+            image: check.image,
+            fallbackPublished: containerConfig?.image
+              ? undefined
+              : PUBLISHED_WORKER_IMAGE,
+            pull: allowPull,
+            onPullStart: (img) => print(`pulling worker image ${img}...`),
+          });
+          if (workerImg.pulled) {
+            print(`pulled worker image ${workerImg.image}`);
+          }
+          check = {
+            ...check,
+            image: workerImg.image,
+            imagePresent: workerImg.present,
+            hints: workerImg.present
+              ? []
+              : workerImg.hint
+                ? [workerImg.hint]
+                : check.hints,
+          };
+        }
         // Kado's egress proxy beside the worker container, with the Kado
         // org's allowlist, unless the config names its own proxy or turns
         // it off. Without its image the worker still starts, and says how
         // to build it.
         // The person's Claude subscription reaches only the container's
         // model proxy, by name like every key, and only when asked.
+        const savedEnv = await readWorkerEnv(
+          laptopKeyNames(config),
+          kadoHome(),
+        );
+        const mergedSaved = mergeWorkerEnv(savedEnv, process.env);
+        const effectiveEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          ...mergedSaved,
+        };
+        const useLogin = Boolean(opts.claudeLogin || config.claudeLogin);
         const models = laptopModelCredentials({
-          env: process.env,
+          env: effectiveEnv,
           names: LAPTOP_MODEL_KEYS,
-          useLogin: Boolean(opts.claudeLogin),
-          ...(opts.claudeLogin &&
-          !LAPTOP_MODEL_KEYS.some((name) => process.env[name])
+          useLogin,
+          ...(useLogin && !LAPTOP_MODEL_KEYS.some((name) => effectiveEnv[name])
             ? await readClaudeLogin().then((login) => (login ? { login } : {}))
             : {}),
         });
         if (models.notice) print(models.notice);
-        Object.assign(process.env, models.env);
-        const egress = egressSidecarSettings(config);
+        Object.assign(process.env, mergedSaved, models.env);
+        const egress = egressSidecarSettings(config, {
+          disable: opts.egress === false,
+        });
         let sidecar: Awaited<ReturnType<typeof startEgressSidecar>> | undefined;
         if (egress && check.runtime && check.status.available) {
-          if (await hasImage(check.runtime, egress.image)) {
+          const egressImg = await ensureContainerImage({
+            runtime: check.runtime,
+            image: egress.image,
+            fallbackPublished:
+              egress.image === EGRESS_IMAGE
+                ? PUBLISHED_EGRESS_IMAGE
+                : undefined,
+            pull: allowPull,
+            onPullStart: (img) => print(`pulling egress image ${img}...`),
+            hintFor: egressImageHint,
+          });
+          if (egressImg.present) {
+            if (egressImg.pulled) {
+              print(`pulled egress image ${egressImg.image}`);
+            }
             const client = new CoordinatorClient(
               config.coordinatorUrl,
               config.token,
@@ -462,25 +656,39 @@ worker
               home: kadoHome(),
               fetchHosts: async (owners) => (await client.egress(owners)).hosts,
               enforce: egress.enforce,
-              image: egress.image,
+              image: egressImg.image,
               log: (message) => print(message),
             });
           } else {
-            print(
-              `no egress proxy: ${egress.image} isn't on this computer. ${egressImageHint(egress.image)}`,
-            );
+            const missing = resolveMissingEgressImage({
+              image: egress.image,
+              enforce: egress.enforce,
+            });
+            if (missing.action === "throw") {
+              throw new Error(missing.message);
+            }
+            console.error(missing.message);
           }
         }
         try {
+          const home = kadoHome();
+          const workerEnv: NodeJS.ProcessEnv = {
+            ...process.env,
+            [DECOY_KEY_ENV]: ensureLaptopDecoyKey(home, process.env),
+          };
           const launch = laptopWorkerLaunch({
             config,
             check,
-            home: kadoHome(),
+            home,
+            env: workerEnv,
             once: opts.once,
             ...(sidecar?.proxy ? { proxy: sidecar.proxy } : {}),
           });
           print(`${config.machineName} runs in Kado's worker container`);
-          process.exitCode = await runWorkerContainer(launch);
+          process.exitCode = await runWorkerContainer({
+            ...launch,
+            env: workerEnv,
+          });
         } finally {
           await sidecar?.stop();
         }
@@ -514,7 +722,7 @@ worker
       // agent only runs it) without holding up the other agents. Off with KADO_CLAUDE_CODE_INSTALL=0.
       const claudeVersion = process.env.KADO_CLAUDE_CODE_VERSION;
       if (
-        cloud &&
+        (cloud || sandbox) &&
         !opts.fakeAgent &&
         claudeVersion &&
         process.env.KADO_CLAUDE_CODE_INSTALL !== "0" &&
@@ -551,6 +759,8 @@ worker
               modelUpstreams({
                 credentials,
                 aws: awsCredentials(),
+                // On GCP the worker's own identity mints Gemini's token.
+                ...(cloud ? { google: googleAccessToken() } : {}),
                 // A keyed local server: its key (from --api-key-env, passed
                 // into the container by name) stays here.
                 ...(() => {
@@ -624,8 +834,9 @@ worker
         ...(guard ? { guard } : {}),
         // The guard follows the installation's egress setting: a pool's
         // KADO_EGRESS_ENFORCE, or a laptop container's from its sidecar.
+        // Fails closed (enforced) unless explicitly set to "0".
         ...(process.env.KADO_EGRESS_ENFORCE
-          ? { egressEnforce: process.env.KADO_EGRESS_ENFORCE === "1" }
+          ? { egressEnforce: process.env.KADO_EGRESS_ENFORCE !== "0" }
           : {}),
         registry: opts.fakeAgent
           ? new AdapterRegistry([new FakeAgent()])
@@ -641,12 +852,7 @@ worker
         await guard?.close();
         return;
       }
-      process.on("SIGINT", () => instance.stop());
-      // Shutdown (a container replaced, a service stopped): finish or hand
-      // back the current assignment within the drain window.
-      process.on("SIGTERM", () => {
-        void instance.drain(Number(process.env.KADO_DRAIN_MS ?? 100_000));
-      });
+      drainOnShutdown(instance, print);
       print(`${config.machineName} is polling ${config.coordinatorUrl}`);
       await instance.run();
       // Exit as soon as the loop ends; idle connections must not hold the
@@ -658,48 +864,10 @@ worker
 worker
   .command("check")
   .description(
-    "Check this computer can run Kado's worker: a container runtime (Docker or OrbStack) and Kado's worker image. Exits 1 if not.",
+    "Check this computer can run Kado's worker: sign-in, enrollment, coordinator, container runtime, and images. Exits 1 if not.",
   )
   .action(async () => {
-    const config = await readWorkerConfig().catch(() => undefined);
-    const container = config?.container || undefined;
-    const check = await checkContainerRuntime({
-      ...(container?.runtime ? { runtime: container.runtime } : {}),
-      ...(container?.image ? { image: container.image } : {}),
-    });
-    const checks = [
-      {
-        name: "container runtime",
-        ok: check.status.available,
-        detail: check.status.available
-          ? `${check.runtime}${check.status.version ? ` (server ${check.status.version})` : ""}`
-          : `${check.status.detail ?? "none found"}. Kado runs agents only inside its worker container. ${check.hints.join(" ")}`,
-      },
-      ...(check.status.available
-        ? [
-            {
-              name: "worker image",
-              ok: Boolean(check.imagePresent),
-              detail: check.imagePresent ? check.image : check.hints.join(" "),
-            },
-          ]
-        : []),
-      {
-        name: "containers on",
-        ok: config?.container !== false,
-        detail:
-          config?.container === false
-            ? 'worker.json has "container": false; remove it, since Kado runs agents only in its container'
-            : "yes",
-      },
-      {
-        name: "model access",
-        ok: true,
-        detail: LAPTOP_MODEL_KEYS.some((n) => process.env[n])
-          ? `${LAPTOP_MODEL_KEYS.filter((n) => process.env[n]).join(", ")} from this shell, given only to the worker's model proxy`
-          : `none in this shell; set ${LAPTOP_MODEL_KEYS.join(" or ")} (for a Claude subscription, claude setup-token gives one), or run only local-model work`,
-      },
-    ];
+    const checks = await runWorkerCheck();
     printChecks(checks);
     if (checks.some((c) => !c.ok)) process.exitCode = 1;
   });
@@ -708,6 +876,7 @@ addAuthCommands(program);
 addSignInCommands(program);
 addChatCommands(program);
 addWorkerCommands(worker);
+addGuideCommand(program);
 addUpdateCommand(program);
 
 /** A worker as `worker list` shows it: its pool, sizes, pause, local model and containers. */
@@ -841,11 +1010,11 @@ worker
   )
   .option(
     "--models <file>",
-    'JSON of each agent\'s model per tier, e.g. {"claude":{"small":"…","standard":"…","large":"…"}}',
+    'JSON of each agent\'s model per tier, e.g. {"claude":{"small":"…","medium":"…","large":"…"}}',
   )
   .option(
     "--max-tier <tier>",
-    "the largest tier this computer runs: small, standard or large",
+    "the largest size this computer runs: tiny, small, medium, large or huge",
   )
   .action(
     async (opts: {
@@ -866,13 +1035,12 @@ worker
           : {}),
         ...(opts.models
           ? {
-              models: JSON.parse(await readFile(opts.models, "utf8")) as Record<
-                string,
-                Record<string, string>
-              >,
+              models: WorkerConfig.shape.models
+                .unwrap()
+                .parse(JSON.parse(await readFile(opts.models, "utf8"))),
             }
           : {}),
-        ...(opts.maxTier ? { maxTier: ModelTier.parse(opts.maxTier) } : {}),
+        ...(opts.maxTier ? { maxTier: ModelSize.parse(opts.maxTier) } : {}),
       };
       await writeWorkerConfig(next);
       print({
@@ -896,28 +1064,127 @@ worker
 
 const repo = program
   .command("repo")
+  .summary("Configure repository branch, PR, and check conventions")
   .description(
     "Repository conventions: target branch, branch names, when PRs go ready, notes for the agent",
   );
+
+const readWorkflowFlags = async (
+  agentLoopPath: string | undefined,
+  hookWorkflowPaths: ReadonlyArray<string> | undefined,
+) => ({
+  agentLoop:
+    agentLoopPath !== undefined
+      ? compileWorkflowText(
+          await readFile(agentLoopPath, "utf8"),
+          "loop",
+          agentLoopPath,
+        )
+      : undefined,
+  hookWorkflows: hookWorkflowPaths?.length
+    ? await Promise.all(
+        hookWorkflowPaths.map(async (file) =>
+          compileWorkflowText(await readFile(file, "utf8"), "hooks", file),
+        ),
+      )
+    : undefined,
+});
+
+const RepositoryListResponse = z.object({
+  repositories: z.array(
+    z.looseObject({
+      name: z.string(),
+      settings: z.unknown(),
+    }),
+  ),
+});
 
 repo
   .command("set <owner/repo>")
   .description(
     "Set a repository's conventions from a markdown file with frontmatter",
   )
-  .requiredOption("--file <path>", "the repository's process file (.md)")
-  .action(async (name: string, opts: { file: string }) => {
-    const settings = parseRepositoryFile(await readFile(opts.file, "utf8"));
-    const [owner, rest] = splitRepository(name);
-    const admin = await AdminClient.connect();
-    print(
-      await admin.call(
-        "PUT",
-        `/v1/admin/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(rest)}`,
-        settings,
-      ),
-    );
-  });
+  .option("--file <path>", "the repository's process file (.md)")
+  .option(
+    "--agent-loop <path>",
+    "GFL or JSON agent loop file overriding the organization default",
+  )
+  .option("--clear-agent-loop", "remove this repository's custom agent loop")
+  .option(
+    "--hook-workflow <path>",
+    "GFL or JSON central hook policy file for this repository (repeatable)",
+    collect,
+    [],
+  )
+  .option(
+    "--clear-hook-workflows",
+    "remove this repository's custom hook workflows",
+  )
+  .action(
+    async (
+      name: string,
+      opts: {
+        file?: string;
+        agentLoop?: string;
+        clearAgentLoop?: boolean;
+        hookWorkflow: Array<string>;
+        clearHookWorkflows?: boolean;
+      },
+    ) => {
+      if (
+        opts.file === undefined &&
+        opts.agentLoop === undefined &&
+        !opts.clearAgentLoop &&
+        opts.hookWorkflow.length === 0 &&
+        !opts.clearHookWorkflows
+      ) {
+        throw new Error(
+          "give --file or a workflow option (--agent-loop, --clear-agent-loop, --hook-workflow, --clear-hook-workflows)",
+        );
+      }
+      if (opts.agentLoop !== undefined && opts.clearAgentLoop) {
+        throw new Error("give --agent-loop or --clear-agent-loop, not both");
+      }
+      if (opts.hookWorkflow.length > 0 && opts.clearHookWorkflows) {
+        throw new Error(
+          "give --hook-workflow or --clear-hook-workflows, not both",
+        );
+      }
+      const parsed =
+        opts.file !== undefined
+          ? parseRepositoryFile(await readFile(opts.file, "utf8"))
+          : undefined;
+      const { agentLoop, hookWorkflows } = await readWorkflowFlags(
+        opts.agentLoop,
+        opts.hookWorkflow,
+      );
+      const [owner, rest] = splitRepository(name);
+      const admin = await AdminClient.connect();
+      const { repositories } = RepositoryListResponse.parse(
+        await admin.call("GET", "/v1/admin/repositories"),
+      );
+      const fullName = `${owner}/${rest}`.toLowerCase();
+      const found = repositories.find((r) => r.name.toLowerCase() === fullName);
+      const existing = found
+        ? RepositorySettings.parse(found.settings)
+        : undefined;
+      const settings = mergeRepositorySettings({
+        existing,
+        parsed,
+        agentLoop,
+        hookWorkflows,
+        clearAgentLoop: opts.clearAgentLoop,
+        clearHookWorkflows: opts.clearHookWorkflows,
+      });
+      print(
+        await admin.call(
+          "PUT",
+          `/v1/admin/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(rest)}`,
+          settings,
+        ),
+      );
+    },
+  );
 
 repo
   .command("list")
@@ -943,6 +1210,7 @@ repo
 
 const board = program
   .command("board")
+  .summary("Configure project boards and card movement rules")
   .description(
     "Project boards Kado follows: card moves, ticket rules and notes for the agent",
   );
@@ -997,6 +1265,7 @@ board
 
 const org = program
   .command("org")
+  .summary("Configure Kado orgs (budgets, roles, models, memory, Figma)")
   .description(
     "Kado orgs: one Slack workspace and its GitHub organizations, sharing a budget, hours, roles, models, QA logins and Figma. Every <org> is a Kado org id or one of its GitHub organizations",
   );
@@ -1106,10 +1375,12 @@ const nestSecret = async () => {
     profile: installation.profile,
   });
   const read = async () =>
-    JSON.parse(
-      (await client.send(new GetSecretValueCommand({ SecretId: arn })))
-        .SecretString ?? "{}",
-    ) as Record<string, string>;
+    StringFields.parse(
+      JSON.parse(
+        (await client.send(new GetSecretValueCommand({ SecretId: arn })))
+          .SecretString ?? "{}",
+      ),
+    );
   const write = (keys: Record<string, string>) =>
     client.send(
       new PutSecretValueCommand({
@@ -1171,20 +1442,38 @@ const nestSecret = async () => {
 org
   .command("connect <org> <provider> <account>")
   .description(
-    "Connect an account: github <login>, slack <team id>, figma <label> or contextnest <label>. A GitHub organization or Slack workspace in another Kado org is refused; one Slack workspace per Kado org. A ContextNest nest is read-only memory: give its MCP endpoint with --url and pipe its key in with --key-stdin (kado org connect <org> contextnest main --url https://<server>/nests/<id>/mcp --key-stdin < key.txt). Kado opens the nest and reads its structure right away, and marks the connection failed with the reason if it can't. An organization on ContextNest doesn't get Kado's learned notes",
+    "Connect an account: github <login>, slack <team id>, figma <label>, contextnest <label>, mcp <name> or openhi <label>. A GitHub organization or Slack workspace in another Kado org is refused; one Slack workspace per Kado org. A ContextNest nest is read-only memory unless connected with --capability memory --capability memory-write, which also lets Kado write its own notes into the nest's kado/ folder (the key then needs write access there): give its MCP endpoint with --url and pipe its key in with --key-stdin (kado org connect <org> contextnest main --url https://<server>/nests/<id>/mcp --key-stdin < key.txt). Kado opens the nest and reads its structure right away, and marks the connection failed with the reason if it can't. An organization on ContextNest doesn't get Kado's learned notes. An mcp connector is an HTTP MCP server of your own that Kado's assistant may call from the coordinator: kado org connect <org> mcp crm --url https://<server>/mcp --key-stdin --tool search:read --tool create_ticket:write < key.txt. Only the listed tools are ever called; a write tool runs only after a person approves it, and the key never leaves the coordinator. openhi syncs the org's durable OHIR records to an OpenHI API, hosted or your own, in the background, after Kado's outbound secret scan: kado org connect <org> openhi main --url https://api.openhi.org --key-stdin < key.txt",
   )
   .option("--capability <name>", "what it's used for (repeatable)", collect, [])
-  .option("--url <url>", "contextnest: the nest's MCP endpoint")
-  .option("--key-stdin", "contextnest: read the nest key from stdin")
+  .option(
+    "--url <url>",
+    "contextnest: the nest's MCP endpoint; mcp: the server's; openhi: the OpenHI API's base URL",
+  )
+  .option("--key-stdin", "contextnest, mcp, openhi: read the key from stdin")
+  .option(
+    "--tool <name:read|write>",
+    "mcp: a tool Kado may call, as read or write (repeatable; at least one)",
+    collect,
+    [],
+  )
   .action(
     async (
       ref: string,
       provider: string,
       account: string,
-      opts: { capability: Array<string>; url?: string; keyStdin?: boolean },
+      opts: {
+        capability: Array<string>;
+        url?: string;
+        keyStdin?: boolean;
+        tool: Array<string>;
+      },
     ) => {
       const admin = await AdminClient.connect();
-      if (provider !== "contextnest") {
+      if (
+        provider !== "contextnest" &&
+        provider !== "mcp" &&
+        provider !== "openhi"
+      ) {
         print(
           await admin.call("PUT", kadoOrgPath(ref, "/connections"), {
             provider,
@@ -1196,123 +1485,46 @@ org
         );
         return;
       }
-      if (!opts.url) throw new Error("give the nest's MCP endpoint with --url");
+      if (!opts.url) throw new Error("give the MCP endpoint with --url");
+      const mcpTools =
+        provider === "mcp"
+          ? opts.tool.map((t) => {
+              const [name, access, ...rest] = t.split(":");
+              if (!name || rest.length || !["read", "write"].includes(access)) {
+                throw new Error(`--tool ${t}: use <name>:read or <name>:write`);
+              }
+              return { name, access };
+            })
+          : undefined;
+      if (provider === "mcp" && !mcpTools?.length) {
+        throw new Error(
+          "list the tools Kado may call with --tool <name>:read or <name>:write",
+        );
+      }
       if (!opts.keyStdin) {
-        throw new Error("give the nest key on stdin with --key-stdin");
+        throw new Error("give the key on stdin with --key-stdin");
       }
       if (process.stdin.isTTY) {
         throw new Error(
-          "pipe the nest key in: kado org connect ... --key-stdin < key.txt",
+          "pipe the key in: kado org connect ... --key-stdin < key.txt",
         );
       }
       let key = "";
       for await (const chunk of process.stdin) key += String(chunk);
       key = key.trim();
-      if (!key) throw new Error("the nest key on stdin was empty");
-      const view = await admin.call<KadoOrgView>("GET", kadoOrgPath(ref));
-      if (!view.seeded) {
-        throw new Error(
-          `${ref} isn't a Kado org yet; create one first: kado org create <id> <name>`,
-        );
-      }
-      // The key goes to the secret store, never to the coordinator's
-      // records or back out of it; the connection only says one is kept.
-      // The coordinator tests the connection with the key when it's saved,
-      // so the key goes in first and is taken back out (or the one it
-      // replaced restored) if the nest or the URL isn't accepted.
-      const secret = await nestSecret();
-      // The key is stored for this URL only; one kept for another URL is
-      // never sent here, and this one never goes there.
-      const keyId = nestKeyId(view.id, account, opts.url);
-      const nestOf = (v: KadoOrgView) =>
-        v.connections.find(
-          (n) =>
-            n.provider === "contextnest" &&
-            n.accountId.toLowerCase() === account.toLowerCase(),
-        );
-      // What was connected before, to put back if the new one doesn't work.
-      const before = nestOf(view);
-      const started = new Date().toISOString();
-      const previous = await secret.change(keyId, key);
-      // A failed reconnect: this key goes, and a nest that worked at another
-      // URL is connected there again (its key is still kept for that URL).
-      const undo = async () => {
-        await secret.change(keyId, previous);
-        if (before?.url && before.url !== opts.url) {
-          const back = await admin
-            .call<Connection>("PUT", kadoOrgPath(ref, "/connections"), {
-              provider,
-              accountId: account,
-              url: before.url,
-              hasSecret: true,
-              capabilities: before.capabilities,
-            })
-            .catch(() => undefined);
-          print(
-            back?.status === "active"
-              ? `The nest is connected at ${before.url} again.`
-              : `Couldn't connect the nest at ${before.url} again; run kado org connect with that URL and its key.`,
-          );
-        }
-      };
-      let connection: Connection;
-      try {
-        connection = await admin.call<Connection>(
-          "PUT",
-          kadoOrgPath(ref, "/connections"),
-          {
-            provider,
-            accountId: account,
-            url: opts.url,
-            hasSecret: true,
-            ...(opts.capability.length
-              ? { capabilities: opts.capability }
-              : {}),
-          },
-        );
-      } catch (error) {
-        // Only a request cut off in flight may have saved and tested the
-        // connection; then a test made since this command started shows it
-        // worked. Anything else, or an older record, rolls back.
-        const message = error instanceof Error ? error.message : "";
-        const cutOff =
-          error instanceof TypeError || /timed out|timeout/i.test(message);
-        const saved = cutOff
-          ? await admin
-              .call<KadoOrgView>("GET", kadoOrgPath(ref))
-              .then(nestOf)
-              .catch(() => undefined)
-          : undefined;
-        if (
-          !saved ||
-          saved.url !== opts.url ||
-          saved.status !== "active" ||
-          saved.lastError ||
-          !saved.lastUsedAt ||
-          saved.lastUsedAt < started
-        ) {
-          await undo();
-          throw error;
-        }
-        connection = saved;
-      }
-      print(connection);
-      if (connection.status === "failed") {
-        process.exitCode = 1;
-        print(
-          `Kado couldn't read the nest: ${connection.lastError ?? "no reason given"}`,
-        );
-        await undo();
-        return;
-      }
-      // Keys kept for the nest's earlier URLs aren't needed any more, unless
-      // another admin has pointed it elsewhere since.
-      const now = nestOf(
-        await admin.call<KadoOrgView>("GET", kadoOrgPath(ref)),
+      if (!key) throw new Error("the key on stdin was empty");
+      await connectNest(
+        { admin, secret: await nestSecret(), print, path: kadoOrgPath },
+        {
+          ref,
+          provider,
+          account,
+          url: opts.url,
+          key,
+          mcpTools,
+          capabilities: opts.capability,
+        },
       );
-      if (now?.url === opts.url) {
-        await secret.prune(nestKeyPrefix(view.id, account), keyId);
-      }
     },
   );
 
@@ -1328,12 +1540,19 @@ org
         `/connections/${encodeURIComponent(provider)}/${encodeURIComponent(account)}`,
       ),
     );
-    if (provider === "contextnest") {
+    if (
+      provider === "contextnest" ||
+      provider === "mcp" ||
+      provider === "openhi"
+    ) {
       // The nest key goes with the connection; the coordinator has put an
       // org with no nest left back on Kado's own notes.
-      const view = await admin.call<KadoOrgView>("GET", kadoOrgPath(ref));
-      const secret = await nestSecret();
-      await secret.prune(nestKeyPrefix(view.id, account));
+      await pruneNestKeys(
+        { admin, secret: await nestSecret(), print, path: kadoOrgPath },
+        ref,
+        provider,
+        account,
+      );
     }
     print(`disconnected ${provider} ${account}`);
   });
@@ -1459,10 +1678,12 @@ org
       region: installation.region,
       profile: installation.profile,
     });
-    const current = JSON.parse(
-      (await client.send(new GetSecretValueCommand({ SecretId: arn })))
-        .SecretString ?? "{}",
-    ) as Record<string, string>;
+    const current = StringFields.parse(
+      JSON.parse(
+        (await client.send(new GetSecretValueCommand({ SecretId: arn })))
+          .SecretString ?? "{}",
+      ),
+    );
     // Kept under the Kado org's id; Kado reads that first, then the GitHub
     // organization's login, where tokens were kept before Kado orgs.
     const admin = await AdminClient.connect();
@@ -1649,6 +1870,25 @@ org
     "--memory-selector <selector>",
     "contextnest: the selector for the notes every run reads, such as '#engineering' (published documents when unset); a repository's own is set in its settings file as memorySelector",
   )
+  .option(
+    "--ooda-default <on|off>",
+    "enable the built-in OODA agent loop by default for unconfigured code runs (off by default)",
+  )
+  .option(
+    "--agent-loop <path>",
+    "default GFL or JSON agent loop file for runs in this organization",
+  )
+  .option("--clear-agent-loop", "remove the organization's default agent loop")
+  .option(
+    "--hook-workflow <path>",
+    "default GFL or JSON central hook policy file applied across this organization (repeatable)",
+    collect,
+    [],
+  )
+  .option(
+    "--clear-hook-workflows",
+    "remove the organization's default hook workflows",
+  )
   .action(
     async (
       owner: string,
@@ -1657,6 +1897,11 @@ org
         memoryProvider?: string;
         memorySelector?: string;
         clearMemorySelector?: boolean;
+        oodaDefault?: string;
+        agentLoop?: string;
+        clearAgentLoop?: boolean;
+        hookWorkflow: Array<string>;
+        clearHookWorkflows?: boolean;
       },
     ) => {
       if (opts.memorySelector !== undefined && opts.clearMemorySelector) {
@@ -1664,32 +1909,153 @@ org
           "give --memory-selector or --clear-memory-selector, not both",
         );
       }
+      if (opts.agentLoop !== undefined && opts.clearAgentLoop) {
+        throw new Error("give --agent-loop or --clear-agent-loop, not both");
+      }
+      if (opts.hookWorkflow.length > 0 && opts.clearHookWorkflows) {
+        throw new Error(
+          "give --hook-workflow or --clear-hook-workflows, not both",
+        );
+      }
+      const enableOodaDefault =
+        opts.oodaDefault !== undefined
+          ? onOff(opts.oodaDefault, "--ooda-default")
+          : undefined;
+      const {
+        agentLoop: defaultAgentLoop,
+        hookWorkflows: defaultHookWorkflows,
+      } = await readWorkflowFlags(opts.agentLoop, opts.hookWorkflow);
       const admin = await AdminClient.connect();
       const path = `/v1/admin/orgs/${encodeURIComponent(owner)}/settings`;
-      const current = (await admin.call("GET", path)) as Record<
-        string,
-        unknown
-      >;
-      if (opts.clearMemorySelector) delete current.memorySelector;
-      print(
-        await admin.call("PUT", path, {
-          ...current,
-          ...(opts.qaPeopleCards !== undefined
-            ? { qaPeopleCards: onOff(opts.qaPeopleCards, "--qa-people-cards") }
-            : {}),
-          ...(opts.memoryProvider !== undefined
-            ? { memoryProvider: opts.memoryProvider }
-            : {}),
-          ...(opts.memorySelector !== undefined
-            ? { memorySelector: opts.memorySelector }
-            : {}),
-        }),
-      );
+      const current = StoredOrgSettings.parse(await admin.call("GET", path));
+      const {
+        memorySelector: _ms,
+        defaultAgentLoop: _al,
+        defaultHookWorkflows: _hw,
+        ...rest
+      } = current;
+      const next = OrgSettings.parse({
+        ...rest,
+        ...(!opts.clearMemorySelector && current.memorySelector !== undefined
+          ? { memorySelector: current.memorySelector }
+          : {}),
+        ...(!opts.clearAgentLoop && current.defaultAgentLoop !== undefined
+          ? { defaultAgentLoop: current.defaultAgentLoop }
+          : {}),
+        ...(!opts.clearHookWorkflows &&
+        current.defaultHookWorkflows !== undefined
+          ? { defaultHookWorkflows: current.defaultHookWorkflows }
+          : {}),
+        ...(opts.qaPeopleCards !== undefined
+          ? { qaPeopleCards: onOff(opts.qaPeopleCards, "--qa-people-cards") }
+          : {}),
+        ...(opts.memoryProvider !== undefined
+          ? { memoryProvider: opts.memoryProvider }
+          : {}),
+        ...(opts.memorySelector !== undefined
+          ? { memorySelector: opts.memorySelector }
+          : {}),
+        ...(enableOodaDefault !== undefined ? { enableOodaDefault } : {}),
+        ...(defaultAgentLoop ? { defaultAgentLoop } : {}),
+        ...(defaultHookWorkflows ? { defaultHookWorkflows } : {}),
+      });
+      print(await admin.call("PUT", path, next));
     },
   );
 
 const orgPath = (owner: string, rest = "") =>
   `/v1/admin/orgs/${encodeURIComponent(owner)}${rest}`;
+
+/** The person-facing skill library route (owners write; members read). */
+const orgSkillsPath = (owner: string, name?: string) =>
+  `/v1/me/orgs/${encodeURIComponent(owner)}/skills${
+    name === undefined ? "" : `/${encodeURIComponent(name)}`
+  }`;
+
+const orgSkills = org
+  .command("skills")
+  .alias("skill")
+  .summary("Pack and publish an org's Agent Skills")
+  .description(
+    "An org's skill library: pack a local Agent Skill folder (SKILL.md plus scripts/, references/, assets/) and publish it, or read and remove what is there. Anyone in the org reads; its owners write",
+  );
+
+orgSkills
+  .command("add <owner> <folder>")
+  .alias("push")
+  .summary("Pack a skill folder and put it in an org's library")
+  .description(
+    "Packs a local Agent Skill folder, normalizes what is lossless (BOM, CRLF, ./ paths, OS junk), warns about quality and budget, refuses secrets, symlinks, harness escape hatches and collisions, then puts it in the org's library. owner is a Kado org id or one of its GitHub organizations",
+  )
+  .option(
+    "--name <name>",
+    "the skill's name (else its SKILL.md frontmatter name)",
+  )
+  .option("--json", "print the packed skill and the stored reply")
+  .action(
+    async (
+      owner: string,
+      folder: string,
+      opts: {
+        name?: string;
+        json?: boolean;
+      },
+    ) => {
+      const packed = await packSkillDirectory(folder, {
+        ...(opts.name !== undefined ? { name: opts.name } : {}),
+      });
+      if (!packed.ok) throw new Error(packed.reason);
+      const client = await UserClient.connect();
+      const stored = await pushSkill(client, owner, packed.skill);
+      if (opts.json) {
+        print({
+          ...packed.skill,
+          fixes: packed.fixes,
+          warnings: packed.warnings,
+          stored,
+        });
+        return;
+      }
+      for (const message of packMessages(packed)) print(message);
+      print(
+        `stored ${packed.skill.name} in ${owner}'s skill library (${packed.skill.source.files.length} files)`,
+      );
+    },
+  );
+
+orgSkills
+  .command("list <owner>")
+  .description("List an org's skills")
+  .option("--json", "every field")
+  .action(async (owner: string, opts: { json?: boolean }) => {
+    const client = await UserClient.connect();
+    const listing = await client.call<{
+      owner: string;
+      skills: Array<{ name: string; description: string }>;
+    }>("GET", orgSkillsPath(owner));
+    if (opts.json) return print(listing);
+    if (!listing.skills.length) return print(`${owner} has no skills`);
+    for (const skill of listing.skills) {
+      print(`${skill.name}  ${skill.description}`);
+    }
+  });
+
+orgSkills
+  .command("show <owner> <name>")
+  .description("Show one org skill, including its bundle")
+  .action(async (owner: string, name: string) => {
+    const client = await UserClient.connect();
+    print(await client.call("GET", orgSkillsPath(owner, name)));
+  });
+
+orgSkills
+  .command("remove <owner> <name>")
+  .alias("rm")
+  .description("Remove an org skill")
+  .action(async (owner: string, name: string) => {
+    const client = await UserClient.connect();
+    print(await client.call("DELETE", orgSkillsPath(owner, name)));
+  });
 
 const nest = org
   .command("nest")
@@ -1966,6 +2332,7 @@ const roleNameOf = (file: string) =>
 
 const roles = program
   .command("roles")
+  .summary("Inspect or customize an organization's worker roles")
   .description(
     "An organization's roles: Kado's built-ins and its own, kept by Kado. A role is markdown: frontmatter (description, size, prefer, cost, agents, needs, image, title) and the instructions added to the agent's prompt",
   );
@@ -1981,7 +2348,7 @@ roles
     if (opts.json) return print(found);
     for (const r of found.roles) {
       print(
-        `${r.name.padEnd(16)} ${r.displayName.padEnd(14)} ${(r.machine ? r.size : "no machine").padEnd(10)} ${(r.source === "org" ? "org" : "built in").padEnd(9)} ${r.description}`,
+        `${r.name.padEnd(16)} ${r.displayName.padEnd(14)} ${(r.machine ? r.size : "no machine").padEnd(10)} ${(r.source === "built-in" ? "built in" : r.source).padEnd(9)} ${r.description}`,
       );
     }
     if (found.unreadable) {
@@ -2150,11 +2517,19 @@ note
 org
   .command("accept <owner> <id>")
   .description("Accept a note an agent proposed, so agents read it")
-  .action(async (owner: string, id: string) => {
+  .option(
+    "--by <login>",
+    "the person accepting it, who is accountable for it (recorded as 'operator' when left out)",
+  )
+  .action(async (owner: string, id: string, opts: { by?: string }) => {
     print(
       await (
         await AdminClient.connect()
-      ).call("POST", orgPath(owner, `/notes/${encodeURIComponent(id)}/accept`)),
+      ).call(
+        "POST",
+        orgPath(owner, `/notes/${encodeURIComponent(id)}/accept`),
+        opts.by ? { by: opts.by.replace(/^@/, "") } : undefined,
+      ),
     );
   });
 
@@ -2166,6 +2541,57 @@ org
       await (
         await AdminClient.connect()
       ).call("POST", orgPath(owner, `/notes/${encodeURIComponent(id)}/reject`)),
+    );
+  });
+
+const memory = org
+  .command("memory")
+  .description("Move memory in and out as Open Memory Protocol objects");
+
+memory
+  .command("export <owner>")
+  .description(
+    "Write the organization's active notes as Open Memory Protocol (v0.6) JSON with a manifest (intent copy) and tombstones; credentials are left out",
+  )
+  .option("--repo <repo>", "only this repository's notes")
+  .option("--out <file>", "write to this file instead of printing")
+  .action(async (owner: string, opts: { repo?: string; out?: string }) => {
+    const exchange = await (
+      await AdminClient.connect()
+    ).call(
+      "GET",
+      orgPath(
+        owner,
+        `/memory/export${opts.repo ? `?repo=${encodeURIComponent(opts.repo)}` : ""}`,
+      ),
+    );
+    if (opts.out) {
+      await writeFile(opts.out, `${JSON.stringify(exchange, null, 2)}\n`);
+      print(`Wrote ${opts.out}`);
+    } else {
+      print(exchange);
+    }
+  });
+
+memory
+  .command("import <owner> <file>")
+  .description(
+    "Bring memories from an Open Memory Protocol file in as proposals; accept each with 'kado org accept' before any worker sees it. Importing the same origin, identifier and version again adds nothing. Prints a receipt of what was accepted, transformed or rejected",
+  )
+  .action(async (owner: string, file: string) => {
+    let exchange: unknown;
+    try {
+      exchange = JSON.parse(await readFile(file, "utf8"));
+    } catch (error) {
+      throw new Error(
+        `can't read ${file} as JSON: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
+    print(
+      await (
+        await AdminClient.connect()
+      ).call("POST", orgPath(owner, "/memory/import"), exchange),
     );
   });
 
@@ -2198,6 +2624,7 @@ org
 
 const secretCommand = program
   .command("secret")
+  .summary("Manage organization QA/staging secrets")
   .description(
     "Logins an organization's QA runs may use, such as a staging account. Values go straight to the secret store; Kado shows names and fields only.",
   );
@@ -2268,6 +2695,7 @@ secretCommand
 
 program
   .command("notes")
+  .summary("Agent helper: read organization operational notes")
   .description(
     "For agents: read the notes on the organization you're working for (needs the token your worker sets)",
   )
@@ -2309,6 +2737,7 @@ program
 
 program
   .command("github-token [gh-args...]")
+  .summary("Agent helper: print a scoped read-only GitHub token")
   .description(
     "For agents: print a read-only GitHub token for the organization a gh command reads (needs the token your worker sets)",
   )
@@ -2359,6 +2788,7 @@ program
 
 program
   .command("assistant [tool] [input]")
+  .summary("Agent helper: run Kado conversation tools")
   .description(
     "For agents answering a Kado conversation: list Kado's tools, or run one with JSON input (needs the token your worker sets)",
   )
@@ -2391,10 +2821,7 @@ program
       : await fetch(new URL("/v1/assistant/tools", url), {
           headers: { authorization: `Bearer ${token}` },
         });
-    const json = (await response.json()) as { message?: string } & Record<
-      string,
-      unknown
-    >;
+    const json = ToolResponse.parse(await response.json());
     if (!response.ok) throw new Error(json.message ?? response.statusText);
     print(
       tool === "image"
@@ -2407,6 +2834,7 @@ program
 
 const models = program
   .command("models")
+  .summary("Configure the installation's model router and defaults")
   .description(
     "The installation's models: the router that picks each request's tier, from any provider",
   );
@@ -2421,7 +2849,7 @@ models
 models
   .command("set")
   .description(
-    'Set the model catalog from a JSON file, e.g. {"router":{"provider":"bedrock","model":"us.anthropic.claude-haiku-5-5"}}; provider is bedrock, anthropic or openai (any OpenAI-compatible server, with baseUrl). Optional "assistant":{"small":"…","standard":"…"} names the Bedrock models for turns Kado answers without a machine',
+    'Set the model catalog from a JSON file, e.g. {"router":{"provider":"bedrock","model":"us.anthropic.claude-haiku-5-5"}}; provider is bedrock, anthropic or openai (any OpenAI-compatible server, with baseUrl). Optional "assistant":{"small":"…","medium":"…"} names the Bedrock models for turns Kado answers without a machine',
   )
   .requiredOption("--file <file>", "the catalog as JSON")
   .action(async (opts: { file: string }) => {
@@ -2448,10 +2876,7 @@ models
         "this installation has no model keys secret; deploy (or attach) again first",
       );
     }
-    const keys = JSON.parse(await readFile(opts.file, "utf8")) as Record<
-      string,
-      unknown
-    >;
+    const keys = KeysFile.parse(JSON.parse(await readFile(opts.file, "utf8")));
     await new SecretsManagerClient({
       region: installation.region,
       profile: installation.profile,
@@ -2466,6 +2891,7 @@ models
 
 const workflows = program
   .command("workflows")
+  .summary("Inspect or validate organization GFL workflows")
   .description(
     "Organization workflow registry: inspect or edit Kado's GFL delivery lifecycle and custom workflows",
   );
@@ -2528,8 +2954,40 @@ workflows
     );
   });
 
+workflows
+  .command("check")
+  .description(
+    "Validate a local GFL or JSON file offline as a delivery workflow, agent loop, or central hook policy",
+  )
+  .requiredOption("--file <file>", "path to the GFL or JSON file to validate")
+  .addOption(
+    new Option("--kind <kind>", "schema kind: delivery, loop, or hooks")
+      .choices(WORKFLOW_CHECK_KINDS)
+      .default("delivery"),
+  )
+  .action(async (opts: { file: string; kind: WorkflowCheckKind }) => {
+    let text: string;
+    try {
+      text = await readFile(opts.file, "utf8");
+    } catch (error) {
+      print({
+        ok: false,
+        kind: opts.kind,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      process.exitCode = 1;
+      return;
+    }
+    const result = checkWorkflowText(text, opts.kind, opts.file);
+    print(result);
+    if (!result.ok) {
+      process.exitCode = 1;
+    }
+  });
+
 const pool = program
   .command("pool")
+  .summary("Manage cloud and self-hosted worker pools")
   .description(
     "Worker pools: isolated containers per organization; changes apply without a deploy",
   );
@@ -2770,11 +3228,9 @@ slack
   .action(async (opts: { secretFile: string }) => {
     const installation = await readInstallation();
     if (!installation?.url) throw new Error("deploy or attach first");
-    const parsed = JSON.parse(await readFile(opts.secretFile, "utf8")) as {
-      signingSecret?: string;
-      clientId?: string;
-      clientSecret?: string;
-    };
+    const parsed = SlackAppSettings.partial().parse(
+      JSON.parse(await readFile(opts.secretFile, "utf8")),
+    );
     if (!parsed.signingSecret || !parsed.clientId || !parsed.clientSecret) {
       throw new Error(
         "the file needs signingSecret, clientId and clientSecret",
@@ -3129,14 +3585,15 @@ cloud
     );
   });
 
-program
+const migrate = program
   .command("migrate")
+  .summary("Run versioned data migrations or copy an installation")
   .description(
-    "Copy an installation's table and secrets into another one in the same account, such as kanbot into kado",
+    "Versioned data migrations (status, run), or with --from and --to copy an installation's table and secrets into another one in the same account, such as kanbot into kado",
   )
-  .requiredOption("--from <installation>", "the old installation's name")
-  .requiredOption("--to <installation>", "the new installation's name")
-  .requiredOption("--profile <profile>", "AWS profile for the account")
+  .option("--from <installation>", "the old installation's name")
+  .option("--to <installation>", "the new installation's name")
+  .option("--profile <profile>", "AWS profile for the account")
   .option("--region <region>", "AWS region", "us-east-1")
   .option(
     "--github-login <login>",
@@ -3144,18 +3601,72 @@ program
   )
   .action(
     async (opts: {
-      from: string;
-      to: string;
-      profile: string;
+      from?: string;
+      to?: string;
+      profile?: string;
       region: string;
       githubLogin?: string;
     }) => {
-      const done = await migrateInstallation({ ...opts, log: print });
+      if (!opts.from || !opts.to || !opts.profile) {
+        throw new Error(
+          "use kado migrate status or kado migrate run; to copy an installation, give --from, --to and --profile",
+        );
+      }
+      const done = await migrateInstallation({
+        ...opts,
+        from: opts.from,
+        to: opts.to,
+        profile: opts.profile,
+        log: print,
+      });
       print(
         `done: ${done.records} records and ${done.secrets} secrets copied. Copy the artifact bucket with aws s3 sync.`,
       );
     },
   );
+
+migrate
+  .command("status")
+  .description("List data migrations and whether each has run")
+  .option("--json", "every field")
+  .action(async (opts: { json?: boolean }) => {
+    const { migrations } = await (
+      await AdminClient.connect()
+    ).call<{ migrations: Array<MigrationState> }>(
+      "GET",
+      "/v1/admin/migrations",
+    );
+    if (opts.json) return print({ migrations });
+    if (!migrations.length) return print("no data migrations");
+    for (const m of migrations) {
+      print(
+        `${m.status.padEnd(9)} ${m.id}: ${m.migrated} migrated, ${m.skipped} skipped of ${m.scanned} scanned${m.completedAt ? `, completed ${m.completedAt}` : ""}`,
+      );
+    }
+    const pending = migrations.filter((m) => m.status !== "completed");
+    if (pending.length) print(`${pending.length} pending: kado migrate run`);
+  });
+
+migrate
+  .command("run")
+  .description(
+    "Run pending data migrations in order. Safe to repeat and to resume after an interruption; old data is never deleted",
+  )
+  .option("--dry-run", "count what would change and write nothing")
+  .option("--id <id>", "only this migration")
+  .action(async (opts: { dryRun?: boolean; id?: string }) => {
+    const admin = await AdminClient.connect();
+    const totals = await runDataMigrations(
+      (m, p, b) => admin.call(m, p, b),
+      opts,
+    );
+    if (!totals.size) print("no data migrations");
+    for (const [id, t] of totals) {
+      print(
+        `${opts.dryRun ? "would migrate" : "migrated"} ${id}: ${t.migrated} changed, ${t.skipped} already current, ${t.scanned} scanned`,
+      );
+    }
+  });
 
 const github = program.command("github").description("The Kado GitHub App");
 
@@ -3174,10 +3685,17 @@ github
   });
 
 const printChecks = (
-  checks: ReadonlyArray<{ name: string; ok: boolean; detail: string }>,
+  checks: ReadonlyArray<{
+    name: string;
+    ok: boolean;
+    warn?: boolean;
+    detail: string;
+  }>,
 ) => {
+  const ui = cliUi();
   for (const c of checks) {
-    print(`${c.ok ? "ok  " : "TODO"} ${c.name}: ${c.detail}`);
+    const kind = !c.ok ? "fail" : c.warn ? "warn" : "ok";
+    print(ui.status(kind, c.name, c.detail));
   }
 };
 
@@ -3435,19 +3953,79 @@ program
 
 program
   .command("doctor")
+  .summary("Diagnose this computer's Kado setup without printing secrets")
   .description("Diagnose this computer's setup without printing secrets")
   .action(async () => {
+    const ui = cliUi();
     const checks = await runDoctor();
     for (const c of checks) {
-      print(`${c.ok ? "ok  " : "FAIL"} ${c.name}: ${c.detail}`);
+      print(ui.status(c.ok ? "ok" : "fail", c.name, c.detail));
+    }
+    const installation = await readInstallation();
+    if (installation?.url) {
+      // Pending migrations are a warning, not a failure: doctor still exits 0.
+      const pending = await pendingMigrations({
+        ...installation,
+        url: installation.url,
+      });
+      print(
+        !pending.ok
+          ? ui.status(
+              "warn",
+              "data migrations",
+              "could not check; run kado migrate status",
+            )
+          : pending.ids.length
+            ? ui.status(
+                "warn",
+                "data migrations",
+                `${pending.ids.length} pending (${pending.ids.join(", ")}); run kado migrate run`,
+              )
+            : ui.status("ok", "data migrations", "up to date"),
+      );
     }
     if (checks.some((c) => !c.ok)) process.exitCode = 1;
   });
 
+addInstallationSelection(program);
+
+// Operator commands manage an installation with its operator token: Kado
+// Cloud refuses them, and an installation without a feature says so.
+program.hook("preAction", async (_command, action) => {
+  const path = commandPath(action);
+  if (USER_COMMANDS.has(path[0]) || BOOTSTRAP_COMMANDS.has(path[0])) return;
+  if (path[0] === "workflows" && path[1] === "check") return;
+  const installation = await readInstallation();
+  if (!installation?.url) return;
+  const config = await fetchAuthConfig(installation.url, fetch, 2_000).catch(
+    () => undefined,
+  );
+  refuseOperatorOnCloud(path.join(" "), installation.url, config);
+  if (path[0] === "org" && path[1] === "nest") {
+    requireFeature(config, "builtin-contextnest");
+  }
+  if (path[0] === "workflows") requireFeature(config, "gfl-workflows");
+});
+
+/** `--help` lists grouped commands that apply to who is signed in where. */
+const limitHelp = async () => {
+  const session = await readProfiles()
+    .then((store) => pickProfile(store)?.session)
+    .catch(() => undefined);
+  const show = visibleCommands({
+    signedInTo: session,
+    operates: Boolean((await readInstallation())?.url),
+  });
+  configureKadoHelp(program, show);
+};
+
 moveOldHome()
   .then((moved) => {
     if (moved) console.error(`kado: moved ~/.kanbot to ${kadoHome()}`);
+
+    return moved;
   })
+  .then(limitHelp)
   .then(() => program.parseAsync())
   .catch((error: unknown) => {
     console.error(

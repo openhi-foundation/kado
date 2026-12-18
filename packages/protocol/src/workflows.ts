@@ -1,4 +1,12 @@
 import { z } from "zod";
+import { Artifact } from "./artifacts";
+import {
+  GflBoolean,
+  gflKeyword,
+  normalizeGflVars,
+  unquoteGflLiteral,
+} from "./gfl-values";
+import { JsonValue } from "./json";
 
 /**
  * Bring-your-own workflows. An organization registers named, versioned
@@ -20,7 +28,11 @@ export const WORKFLOW_RESULTS = ["code", "artifact"] as const;
 export const WorkflowResult = z.enum(WORKFLOW_RESULTS);
 export type WorkflowResult = z.infer<typeof WorkflowResult>;
 
-const Slug = z.string().regex(/^[a-z][a-z0-9._-]{0,63}$/i, "a short name");
+export const Slug = z
+  .string()
+  .regex(/^[a-z][a-z0-9._-]{0,63}$/i, "a short name");
+
+const GflScalarValue = z.union([z.string(), z.number(), z.boolean()]);
 
 /** The inputs a workflow is started with; plain values only. */
 export const WorkflowInputs = z
@@ -37,14 +49,12 @@ export type WorkflowInputs = z.infer<typeof WorkflowInputs>;
  * and never leads to a branch or a pull request.
  */
 export const ExpectedResult = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("code") }).strict(),
-  z
-    .object({
-      kind: z.literal("artifact"),
-      artifact: Slug,
-      format: z.enum(["markdown", "text", "json"]).default("markdown"),
-    })
-    .strict(),
+  z.strictObject({ kind: z.literal("code") }),
+  z.strictObject({
+    kind: z.literal("artifact"),
+    artifact: Slug,
+    format: z.enum(["markdown", "text", "json"]).default("markdown"),
+  }),
 ]);
 export type ExpectedResult = z.infer<typeof ExpectedResult>;
 
@@ -73,68 +83,86 @@ export const GFL_PORTS = ["yes", "no", "maybe"] as const;
 export type GflPort = (typeof GFL_PORTS)[number];
 
 /** An edge of a GFL node: its target and, out of a decision, its port. */
-export const GflEdge = z
-  .object({
-    target: StepId,
-    label: z.enum(GFL_PORTS).optional(),
-  })
-  .loose();
+export const GflEdge = z.looseObject({
+  target: StepId,
+  label: z.enum(GFL_PORTS).optional(),
+});
 export type GflEdge = z.infer<typeof GflEdge>;
 
 /**
  * A GFL swimlane: a role, by name. Who holds it is Kado's own config beside
  * the stored workflow (`WorkflowDefinition.holders`), never in the object.
  */
-export const GflSwimlane = z
-  .object({
-    name: z.string().min(1).max(100),
-  })
-  .loose();
+export const GflSwimlane = z.looseObject({
+  name: z.string().min(1).max(100),
+});
 export type GflSwimlane = z.infer<typeof GflSwimlane>;
 
+/** A bounded list of GFL contract expressions (`requires`, `ensures`, `properties`). */
+export const ContractList = z.array(z.string().max(1000)).max(20);
+
+/** A GFL node action: what runs when a step executes, with optional contracts. */
+export const GflNodeAction = z.looseObject({
+  title: z.string().max(200).optional(),
+  on: z.string().max(40).optional(),
+  status: z.string().max(40).optional(),
+  calls: z.string().max(2000).optional(),
+  assigns: z.string().max(200).optional(),
+  requires: ContractList.optional(),
+  ensures: ContractList.optional(),
+});
+export type GflNodeAction = z.infer<typeof GflNodeAction>;
+
 /** A GFL model node: a step. Decision ports may be renamed with `<port>-label`. */
-export const GflNode = z
-  .object({
-    id: StepId,
-    type: z.string().min(1).max(40),
-    title: z.string().min(1).max(200),
-    lane: z.string().min(1).max(100).optional(),
-    edges: z.array(GflEdge).max(10).optional(),
-    "yes-label": z.string().min(1).max(40).optional(),
-    "no-label": z.string().min(1).max(40).optional(),
-    "maybe-label": z.string().min(1).max(40).optional(),
-  })
-  .loose();
+export const GflNode = z.looseObject({
+  id: StepId,
+  type: z.string().min(1).max(40),
+  title: z.string().min(1).max(200),
+  description: z.string().max(4000).optional(),
+  swimlane: z.string().min(1).max(100).optional(),
+  edges: z.array(GflEdge).max(10).optional(),
+  variables: z.record(z.string(), JsonValue).optional(),
+  action: GflNodeAction.optional(),
+  actions: z.array(GflNodeAction).max(16).optional(),
+  requires: ContractList.optional(),
+  ensures: ContractList.optional(),
+  properties: ContractList.optional(),
+  diagram: z.string().min(1).max(100).optional(),
+  "yes-label": z.string().min(1).max(40).optional(),
+  "no-label": z.string().min(1).max(40).optional(),
+  "maybe-label": z.string().min(1).max(40).optional(),
+});
 export type GflNode = z.infer<typeof GflNode>;
 
 /** A GFL workflow object (`DiagramDef`), trimmed to what a workflow needs. */
-export const GflWorkflow = z
-  .object({
-    type: z.enum(["blueprint", "instance"]).default("blueprint"),
-    key: z.string().min(1).max(100),
-    title: z.string().max(200).optional(),
-    description: z.string().max(10_000).optional(),
-    swimlanes: z.array(GflSwimlane).max(30).optional(),
-    inputs: z.record(z.string(), z.string()).optional(),
-    outputs: z.record(z.string(), z.string()).optional(),
-    variables: z.record(z.string(), z.unknown()).optional(),
-    model: z.array(GflNode).min(1).max(100),
-  })
-  .loose();
+export const GflWorkflow = z.looseObject({
+  type: z.enum(["blueprint", "instance"]).default("blueprint"),
+  key: z.string().min(1).max(100),
+  title: z.string().max(200).optional(),
+  description: z.string().max(10_000).optional(),
+  swimlanes: z.array(GflSwimlane).max(30).optional(),
+  inputs: z.record(z.string(), z.string()).optional(),
+  outputs: z.record(z.string(), z.string()).optional(),
+  variables: z.record(z.string(), JsonValue).optional(),
+  requires: ContractList.optional(),
+  ensures: ContractList.optional(),
+  properties: ContractList.optional(),
+  model: z.array(GflNode).min(1).max(100),
+});
 export type GflWorkflow = z.infer<typeof GflWorkflow>;
 
 /** GFL writes names as `.name` and keywords as `:word`; Kado takes either form. */
 export const gflName = (s: string): string => s.replace(/^[.:]/, "");
 
-/** The key a lane is looked up by: the name as an author would type it. */
-export const laneKey = (name: string): string =>
+/** The key a swimlane is looked up by: the name as an author would type it. */
+export const swimlaneKey = (name: string): string =>
   name
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "-")
     .replace(/^-/, "")
     .replace(/-$/, "");
 
-/** A lane: the role, its name as written, and who holds it. */
+/** A swimlane: the role, its name as written, and who holds it. */
 export interface Lane {
   readonly role: string;
   readonly name: string;
@@ -152,26 +180,32 @@ export interface WorkflowEdge {
 export interface WorkflowStep {
   readonly id: string;
   readonly title: string;
+  readonly description?: string;
   readonly kind: StepKind;
-  /** The lane: a role, never a login. */
+  /** The swimlane: a role, never a login. */
   readonly role?: string;
+  readonly variables?: Readonly<Record<string, JsonValue>>;
+  readonly action?: GflNodeAction;
+  readonly actions?: ReadonlyArray<GflNodeAction>;
+  readonly requires?: ReadonlyArray<string>;
+  readonly ensures?: ReadonlyArray<string>;
+  readonly properties?: ReadonlyArray<string>;
+  readonly diagram?: string;
   readonly next: ReadonlyArray<WorkflowEdge>;
 }
 
 /** Who runs a workflow's diagram. */
 export const WorkflowEngine = z.discriminatedUnion("kind", [
   /** Kado's own task lifecycle: the existing coding path. */
-  z.object({ kind: z.literal("kado") }).strict(),
+  z.strictObject({ kind: z.literal("kado") }),
   /** A provider outside Kado, through the contract below. */
-  z
-    .object({
-      kind: z.literal("provider"),
-      provider: Slug,
-      /** The provider's id for it; the workflow's name when left out. */
-      workflow: Slug.optional(),
-      inputs: WorkflowInputs,
-    })
-    .strict(),
+  z.strictObject({
+    kind: z.literal("provider"),
+    provider: Slug,
+    /** The provider's id for it; the workflow's name when left out. */
+    workflow: Slug.optional(),
+    inputs: WorkflowInputs,
+  }),
 ]);
 export type WorkflowEngine = z.infer<typeof WorkflowEngine>;
 
@@ -190,40 +224,155 @@ export const ENGINE_VARIABLES = {
 /** The artifact formats an output may name. */
 const ARTIFACT_FORMATS = ["markdown", "text", "json"] as const;
 
-/** A GFL workflow object read into the shape Kado runs. */
-export interface ReadWorkflow {
-  readonly engine: WorkflowEngine;
+/** Structural fields of a GFL workflow object, without delivery outputs or engine. */
+export interface ReadGflStructure {
   readonly lanes: ReadonlyArray<Lane>;
-  readonly expected: ExpectedResult;
   readonly start: string;
   readonly steps: ReadonlyArray<WorkflowStep>;
   /** Raw GFL variables from the diagram, for workflow-specific policy knobs. */
-  readonly variables?: Readonly<Record<string, unknown>>;
+  readonly variables?: Readonly<Record<string, JsonValue>>;
+  readonly requires?: ReadonlyArray<string>;
+  readonly ensures?: ReadonlyArray<string>;
+  readonly properties?: ReadonlyArray<string>;
 }
 
-const variable = (w: GflWorkflow, key: string): string | undefined => {
-  for (const [k, v] of Object.entries(w.variables ?? {})) {
-    if (gflName(k) === gflName(key) && v !== undefined && v !== null) {
-      return gflName(String(v));
-    }
+/** A GFL workflow object read into the shape Kado runs. */
+export interface ReadWorkflow extends ReadGflStructure {
+  readonly engine: WorkflowEngine;
+  readonly expected: ExpectedResult;
+}
+
+type GflScalar = z.infer<typeof GflScalarValue>;
+
+const decodeScalar = (
+  name: string,
+  value: JsonValue,
+): { value: GflScalar } | { error: string } => {
+  const parsed = GflScalarValue.safeParse(value);
+
+  if (!parsed.success) {
+    return {
+      error: `variable "${name}" must be a string, number, or boolean`,
+    };
   }
-  return undefined;
+
+  const text = z.string().safeParse(parsed.data);
+
+  return {
+    value: text.success
+      ? gflKeyword(unquoteGflLiteral(text.data))
+      : parsed.data,
+  };
+};
+
+const readVariable = (
+  vars: Readonly<Record<string, JsonValue>>,
+  key: string,
+): { value: string | undefined } | { error: string } => {
+  const target = gflName(key);
+
+  if (!Object.hasOwn(vars, target) || vars[target] === undefined) {
+    return { value: undefined };
+  }
+
+  const decoded = decodeScalar(target, vars[target]);
+
+  return "error" in decoded ? decoded : { value: String(decoded.value) };
+};
+
+const readProviderInputs = (
+  vars: Readonly<Record<string, JsonValue>>,
+): { inputs: WorkflowInputs } | { error: string } => {
+  const prefix = gflName(ENGINE_VARIABLES.inputPrefix);
+  const raw: Record<string, GflScalar> = {};
+
+  const error = Object.entries(vars)
+    .filter(([name]) => name.startsWith(prefix))
+    .map(([name, value]) => {
+      const decoded = decodeScalar(name, value);
+
+      if ("error" in decoded) {
+        return decoded.error;
+      }
+
+      raw[name.slice(prefix.length)] = decoded.value;
+
+      return undefined;
+    })
+    .find((message) => message !== undefined);
+
+  if (error !== undefined) {
+    return { error };
+  }
+
+  const validated = WorkflowInputs.safeParse(raw);
+
+  return validated.success
+    ? { inputs: validated.data }
+    : {
+        error: `invalid workflow inputs: ${validated.error.issues[0]?.message ?? "invalid"}`,
+      };
+};
+
+const validProviderName = (provider: string | undefined): string | undefined =>
+  provider && Slug.safeParse(provider).success ? provider : undefined;
+
+const readProviderEngine = (
+  w: GflWorkflow,
+  vars: Readonly<Record<string, JsonValue>>,
+  provider: string | undefined,
+): WorkflowEngine | { error: string } => {
+  const validProvider = validProviderName(provider);
+
+  if (!validProvider) {
+    return {
+      error: `"${w.key}" runs on a provider, so it needs a .provider`,
+    };
+  }
+
+  const parsedInputs = readProviderInputs(vars);
+
+  if ("error" in parsedInputs) {
+    return parsedInputs;
+  }
+
+  const pwVar = readVariable(vars, ENGINE_VARIABLES.providerWorkflow);
+
+  if ("error" in pwVar) {
+    return pwVar;
+  }
+
+  return pwVar.value
+    ? {
+        kind: "provider",
+        provider: validProvider,
+        workflow: pwVar.value,
+        inputs: parsedInputs.inputs,
+      }
+    : {
+        kind: "provider",
+        provider: validProvider,
+        inputs: parsedInputs.inputs,
+      };
 };
 
 /**
- * Read a GFL workflow object: its lanes, steps, expected result and engine.
- * Returns what's wrong with it when Kado can't run it, naming the node.
+ * Read the structural part of a GFL workflow object: its swimlanes, steps, edges,
+ * start step, and diagram-level variables/contracts, without requiring delivery
+ * `outputs` or `.engine`.
  */
-export const readGfl = (w: GflWorkflow): ReadWorkflow | { error: string } => {
+export const readGflStructure = (
+  w: GflWorkflow,
+): ReadGflStructure | { error: string } => {
   for (const l of w.swimlanes ?? []) {
     if ("contact" in l || "contacts" in l) {
       return {
-        error: `lane "${l.name}" names people; a lane is a role, and who holds it is set in the registry's holders`,
+        error: `swimlane "${l.name}" names people; a swimlane is a role, and who holds it is set in the registry's holders`,
       };
     }
   }
   const lanes: Lane[] = (w.swimlanes ?? []).map((l) => ({
-    role: laneKey(l.name),
+    role: swimlaneKey(l.name),
     name: l.name,
     people: [],
   }));
@@ -238,10 +387,16 @@ export const readGfl = (w: GflWorkflow): ReadWorkflow | { error: string } => {
         error: `step "${n.id}" is a [${n.type}], which Kado can't run (it runs ${STEP_KINDS.join(", ")})`,
       };
     }
-    const role = n.lane ? laneKey(n.lane) : undefined;
+    if ("lane" in n && n.lane !== undefined) {
+      return {
+        error: `step "${n.id}" uses legacy "lane"; use "swimlane" instead`,
+      };
+    }
+
+    const role = n.swimlane ? swimlaneKey(n.swimlane) : undefined;
     if (role && roles.size && !roles.has(role)) {
       return {
-        error: `step "${n.id}" is in lane "${n.lane}", which "${w.key}" doesn't declare`,
+        error: `step "${n.id}" is in swimlane "${n.swimlane}", which "${w.key}" doesn't declare`,
       };
     }
     const edges = n.edges ?? [];
@@ -275,17 +430,80 @@ export const readGfl = (w: GflWorkflow): ReadWorkflow | { error: string } => {
       }
       next.push({ label, to: e.target });
     }
-    steps.push({
+    const step: {
+      -readonly [K in keyof WorkflowStep]: WorkflowStep[K];
+    } = {
       id: n.id,
       title: n.title,
       kind: kind.data,
-      ...(role ? { role } : {}),
       next,
-    });
+    };
+    if (n.description) {
+      step.description = n.description;
+    }
+    if (role) {
+      step.role = role;
+    }
+    if (n.variables) {
+      step.variables = n.variables;
+    }
+    if (n.action) {
+      step.action = n.action;
+    }
+    if (n.actions) {
+      step.actions = n.actions;
+    }
+    if (n.requires) {
+      step.requires = n.requires;
+    }
+    if (n.ensures) {
+      step.ensures = n.ensures;
+    }
+    if (n.properties) {
+      step.properties = n.properties;
+    }
+    if (n.diagram) {
+      step.diagram = n.diagram;
+    }
+    steps.push(step);
+  }
+  if (steps.length === 0) {
+    return { error: `"${w.key}" has no steps` };
+  }
+  const result: {
+    -readonly [K in keyof ReadGflStructure]: ReadGflStructure[K];
+  } = {
+    lanes,
+    start: steps[0].id,
+    steps,
+  };
+  if (w.variables) {
+    result.variables = w.variables;
+  }
+  if (w.requires) {
+    result.requires = w.requires;
+  }
+  if (w.ensures) {
+    result.ensures = w.ensures;
+  }
+  if (w.properties) {
+    result.properties = w.properties;
+  }
+  return result;
+};
+
+/**
+ * Read a GFL workflow object: its swimlanes, steps, expected result and engine.
+ * Returns what's wrong with it when Kado can't run it, naming the node.
+ */
+export const readGfl = (w: GflWorkflow): ReadWorkflow | { error: string } => {
+  const structure = readGflStructure(w);
+  if ("error" in structure) {
+    return structure;
   }
 
   const outputs = Object.entries(w.outputs ?? {}).map(
-    ([k, v]) => [gflName(k), gflName(v)] as const,
+    ([k, v]) => [gflName(k), gflKeyword(unquoteGflLiteral(v))] as const,
   );
   if (outputs.length !== 1) {
     return {
@@ -307,41 +525,41 @@ export const readGfl = (w: GflWorkflow): ReadWorkflow | { error: string } => {
     expected = { kind: "artifact", artifact: kind, format: fmt.data };
   }
 
-  const provider = variable(w, ENGINE_VARIABLES.provider);
-  const engineName =
-    variable(w, ENGINE_VARIABLES.engine) ?? (provider ? "provider" : "kado");
+  const vars = normalizeGflVars(w.variables);
+  const providerVar = readVariable(vars, ENGINE_VARIABLES.provider);
+
+  if ("error" in providerVar) {
+    return providerVar;
+  }
+
+  const engineVar = readVariable(vars, ENGINE_VARIABLES.engine);
+
+  if ("error" in engineVar) {
+    return engineVar;
+  }
+
+  const provider = providerVar.value;
+  const engineName = engineVar.value ?? (provider ? "provider" : "kado");
   let engine: WorkflowEngine;
+
   if (engineName === "kado") {
     engine = { kind: "kado" };
   } else if (engineName === "provider") {
-    if (!provider || !Slug.safeParse(provider).success) {
-      return {
-        error: `"${w.key}" runs on a provider, so it needs a .provider`,
-      };
+    const resolved = readProviderEngine(w, vars, provider);
+
+    if ("error" in resolved) {
+      return resolved;
     }
-    const inputs: Record<string, string | number | boolean> = {};
-    for (const [k, v] of Object.entries(w.variables ?? {})) {
-      const name = gflName(k);
-      if (name.startsWith(gflName(ENGINE_VARIABLES.inputPrefix))) {
-        const value =
-          typeof v === "number" || typeof v === "boolean"
-            ? v
-            : gflName(String(v));
-        inputs[name.slice(gflName(ENGINE_VARIABLES.inputPrefix).length)] =
-          value;
-      }
-    }
-    const pw = variable(w, ENGINE_VARIABLES.providerWorkflow);
-    engine = {
-      kind: "provider",
-      provider,
-      ...(pw ? { workflow: pw } : {}),
-      inputs: WorkflowInputs.parse(inputs),
-    };
+
+    engine = resolved;
   } else {
     return { error: `engine "${engineName}" is neither kado nor provider` };
   }
-  return { engine, lanes, expected, start: steps[0].id, steps };
+  return {
+    ...structure,
+    engine,
+    expected,
+  };
 };
 
 /**
@@ -353,20 +571,31 @@ export const readGfl = (w: GflWorkflow): ReadWorkflow | { error: string } => {
 export const gflWorkflow = (input: {
   key: string;
   title?: string;
-  /** The lanes (roles), by name. */
+  /** The swimlanes (roles), by name. */
   lanes?: ReadonlyArray<string>;
-  result: ExpectedResult;
+  result?: ExpectedResult;
   engine?: WorkflowEngine;
+  requires?: ReadonlyArray<string>;
+  ensures?: ReadonlyArray<string>;
+  properties?: ReadonlyArray<string>;
   steps: ReadonlyArray<{
     id: string;
     title: string;
+    description?: string;
     kind?: StepKind;
-    /** A lane's name. */
+    /** A swimlane's name. */
     role?: string;
+    variables?: Readonly<Record<string, JsonValue>>;
+    action?: GflNodeAction;
+    actions?: ReadonlyArray<GflNodeAction>;
+    requires?: ReadonlyArray<string>;
+    ensures?: ReadonlyArray<string>;
+    properties?: ReadonlyArray<string>;
+    diagram?: string;
     next?: ReadonlyArray<{ label?: string; to: string }>;
   }>;
 }): GflWorkflow => {
-  const variables: Record<string, unknown> = {};
+  const variables: Record<string, JsonValue> = {};
   const engine = input.engine;
   if (engine?.kind === "kado") variables[ENGINE_VARIABLES.engine] = "kado";
   if (engine?.kind === "provider") {
@@ -387,17 +616,32 @@ export const gflWorkflow = (input: {
           swimlanes: input.lanes.map((name) => ({ name })),
         }
       : {}),
-    outputs:
-      input.result.kind === "code"
-        ? { ".code": ":change" }
-        : { [`.${input.result.artifact}`]: `:${input.result.format}` },
+    ...(input.result
+      ? {
+          outputs:
+            input.result.kind === "code"
+              ? { ".code": ":change" }
+              : { [`.${input.result.artifact}`]: `:${input.result.format}` },
+        }
+      : {}),
     ...(Object.keys(variables).length ? { variables } : {}),
+    ...(input.requires ? { requires: [...input.requires] } : {}),
+    ...(input.ensures ? { ensures: [...input.ensures] } : {}),
+    ...(input.properties ? { properties: [...input.properties] } : {}),
     model: input.steps.map((s) => {
       const node: GflNode = {
         id: s.id,
         type: s.kind ?? "task",
         title: s.title,
-        ...(s.role ? { lane: s.role } : {}),
+        ...(s.description ? { description: s.description } : {}),
+        ...(s.role ? { swimlane: s.role } : {}),
+        ...(s.variables ? { variables: { ...s.variables } } : {}),
+        ...(s.action ? { action: s.action } : {}),
+        ...(s.actions ? { actions: [...s.actions] } : {}),
+        ...(s.requires ? { requires: [...s.requires] } : {}),
+        ...(s.ensures ? { ensures: [...s.ensures] } : {}),
+        ...(s.properties ? { properties: [...s.properties] } : {}),
+        ...(s.diagram ? { diagram: s.diagram } : {}),
       };
       const next = s.next ?? [];
       if (next.length) {
@@ -419,7 +663,7 @@ export const gflWorkflow = (input: {
 
 /** One immutable version of a workflow: a GFL workflow object. */
 export const WorkflowVersion = z
-  .object({
+  .strictObject({
     version: z.string().min(1).max(64),
     /** The stored object. */
     workflow: GflWorkflow.optional(),
@@ -429,7 +673,6 @@ export const WorkflowVersion = z
      */
     gfl: z.string().min(1).max(500_000).optional(),
   })
-  .strict()
   .superRefine((v, ctx) => {
     if (!v.workflow === !v.gfl) {
       ctx.addIssue({
@@ -451,14 +694,14 @@ export type WorkflowVersion = z.infer<typeof WorkflowVersion>;
 
 /** A workflow in the organization's registry. */
 export const WorkflowDefinition = z
-  .object({
+  .strictObject({
     name: Slug,
     title: z.string().max(100).optional(),
     /** The version new runs pin; the last listed when left out. */
     current: z.string().min(1).optional(),
     versions: z.array(WorkflowVersion).min(1).max(100),
     /**
-     * Who holds each role, keyed by lane (its name as `laneKey` writes it).
+     * Who holds each role, keyed by swimlane (its name as `swimlaneKey` writes it).
      * Kado config beside the stored workflow: logins stay out of the GFL
      * object. A role with no entry can be filled by any org member.
      */
@@ -466,13 +709,12 @@ export const WorkflowDefinition = z
       .record(z.string().min(1).max(100), z.array(z.string().min(1)).max(100))
       .optional(),
   })
-  .strict()
   .superRefine((w, ctx) => {
     for (const role of Object.keys(w.holders ?? {})) {
-      if (role !== laneKey(role)) {
+      if (role !== swimlaneKey(role)) {
         ctx.addIssue({
           code: "custom",
-          message: `holders key "${role}" should be the lane as "${laneKey(role)}"`,
+          message: `holders key "${role}" should be the swimlane as "${swimlaneKey(role)}"`,
         });
       }
     }
@@ -493,13 +735,12 @@ export type WorkflowDefinition = z.infer<typeof WorkflowDefinition>;
 
 /**
  * An organization's workflow registry. Who holds a role is each workflow's
- * `holders`, keyed by lane, beside the stored versions.
+ * `holders`, keyed by swimlane, beside the stored versions.
  */
 export const OrgWorkflows = z
-  .object({
+  .strictObject({
     workflows: z.array(WorkflowDefinition).max(100).default([]),
   })
-  .strict()
   .superRefine((o, ctx) => {
     const names = o.workflows.map((w) => w.name.toLowerCase());
     names.forEach((n, i) => {
@@ -517,30 +758,22 @@ export type OrgWorkflows = z.infer<typeof OrgWorkflows>;
  * A board's use of the registry: the workflow it names, and which step each
  * column stands for. The board holds no definition.
  */
-const boardWorkflowObject = z.object({
+const boardWorkflowFields = {
   name: Slug,
   /** Pin a version; left out, the workflow's current one at run start. */
   version: z.string().min(1).max(64).optional(),
   /** Column name to step id. */
   columns: z.record(z.string().min(1), StepId).default({}),
-});
-export const BoardWorkflow = boardWorkflowObject.strict();
+};
+export const BoardWorkflow = z.strictObject(boardWorkflowFields);
 /** BoardWorkflow as read back from storage: unknown keys are stripped. */
-export const StoredBoardWorkflow = boardWorkflowObject.strip();
+export const StoredBoardWorkflow = z.object(boardWorkflowFields);
 export type BoardWorkflow = z.infer<typeof BoardWorkflow>;
 
 /** The workflow a version of the registry resolved to, pinned for a run. */
-export interface ResolvedWorkflow {
+export interface ResolvedWorkflow extends ReadWorkflow {
   readonly name: string;
   readonly version: string;
-  readonly engine: WorkflowEngine;
-  /** The lanes, with who holds each (empty: any member of the organization). */
-  readonly lanes: ReadonlyArray<Lane>;
-  readonly expected: ExpectedResult;
-  readonly start: string;
-  readonly steps: ReadonlyArray<WorkflowStep>;
-  /** Raw GFL variables from the diagram, for workflow-specific policy knobs. */
-  readonly variables?: Readonly<Record<string, unknown>>;
 }
 
 export const resolveVersion = (
@@ -563,7 +796,6 @@ export const resolveVersion = (
     version: v.version,
     ...read,
     lanes,
-    ...(v.workflow.variables ? { variables: v.workflow.variables } : {}),
   };
 };
 
@@ -583,7 +815,7 @@ export const outcomesOf = (
 export const hasDecision = (workflow: Pick<ResolvedWorkflow, "steps">) =>
   workflow.steps.some((s) => s.kind === "decision");
 
-/** A role's display name: its lane's, else its id in words. */
+/** A role's display name: its swimlane's, else its id in words. */
 export const roleName = (
   workflow: Pick<ResolvedWorkflow, "lanes">,
   role: string,
@@ -594,7 +826,7 @@ export const roleName = (
   return words.charAt(0).toUpperCase() + words.slice(1);
 };
 
-/** Who holds a role: the workflow's holders for its lane. Empty means any org member. */
+/** Who holds a role: the workflow's holders for its swimlane. Empty means any org member. */
 export const roleHolders = (
   workflow: Pick<ResolvedWorkflow, "lanes">,
   role: string,
@@ -637,26 +869,24 @@ export type ProviderOperation = (typeof PROVIDER_OPERATIONS)[number];
  * binding against it before starting anything, so a board naming a workflow
  * version the provider lacks is refused up front.
  */
-export const ProviderCapabilities = z
-  .object({
-    contract: z.literal(WORKFLOW_CONTRACT_VERSION),
-    provider: Slug,
-    operations: z.array(z.enum(PROVIDER_OPERATIONS)).min(1),
-    workflows: z
-      .array(
-        z.object({
-          id: Slug,
-          versions: z.array(z.string().min(1)).min(1),
-          results: z.array(WorkflowResult).min(1),
-          /** Artifact kinds it returns, when its results include artifacts. */
-          artifacts: z.array(Slug).default([]),
-          /** It can wait for a person's approval and continue (resume). */
-          resumable: z.boolean().default(false),
-        }),
-      )
-      .min(1),
-  })
-  .strict();
+export const ProviderCapabilities = z.strictObject({
+  contract: z.literal(WORKFLOW_CONTRACT_VERSION),
+  provider: Slug,
+  operations: z.array(z.enum(PROVIDER_OPERATIONS)).min(1),
+  workflows: z
+    .array(
+      z.strictObject({
+        id: Slug,
+        versions: z.array(z.string().min(1)).min(1),
+        results: z.array(WorkflowResult).min(1),
+        /** Artifact kinds it returns, when its results include artifacts. */
+        artifacts: z.array(Slug).default([]),
+        /** It can wait for a person's approval and continue (resume). */
+        resumable: z.boolean().default(false),
+      }),
+    )
+    .min(1),
+});
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilities>;
 
 /** Why a workflow can't run on its provider, or undefined when it can. */
@@ -713,20 +943,13 @@ export type RunStatus = z.infer<typeof RunStatus>;
 export const isRunFinal = (s: RunStatus): boolean =>
   s === "succeeded" || s === "failed" || s === "canceled";
 
-export const WorkflowArtifact = z
-  .object({
-    /** Stable within a run, so a repeated report replaces rather than adds. */
-    id: z.string().min(1).max(100),
-    kind: Slug,
-    title: z.string().max(200).default(""),
-    format: z.enum(["markdown", "text", "json"]).default("markdown"),
-    /** The content itself, when small. */
-    content: z.string().max(200_000).optional(),
-    /** Or where to read it. */
-    url: z.string().url().optional(),
-  })
-  .strict();
-export type WorkflowArtifact = z.infer<typeof WorkflowArtifact>;
+/**
+ * What a run returns when its result isn't a code change. This is the
+ * generic `Artifact` contract, named for the provider contract; a card
+ * expecting an artifact never leads to a branch or pull request.
+ */
+export const WorkflowArtifact = Artifact;
+export type WorkflowArtifact = Artifact;
 
 /**
  * What a run record keeps, so it stays well under DynamoDB's 400 KB item
@@ -747,72 +970,66 @@ export const clip = (text: string, max: number, note = "…(cut)"): string =>
     : `${text.slice(0, Math.max(0, max - note.length))}${note}`;
 
 /** Proof of what the run did: a log, a check, a link. */
-export const WorkflowEvidence = z
-  .object({
-    id: z.string().min(1).max(100),
-    summary: z.string().max(2_000),
-    url: z.string().url().optional(),
-  })
-  .strict();
+export const WorkflowEvidence = z.strictObject({
+  id: z.string().min(1).max(100),
+  summary: z.string().max(2_000),
+  url: z.url().optional(),
+});
 export type WorkflowEvidence = z.infer<typeof WorkflowEvidence>;
 
 /** A code result: where the change is, for the existing pull request path. */
-export const WorkflowChange = z
-  .object({ branch: z.string().min(1), commit: z.string().min(7) })
-  .strict();
+export const WorkflowChange = z.strictObject({
+  /** The branch the change is on; absent when the result names no branch. */
+  branch: z.string().min(1).optional(),
+  commit: z.string().min(7),
+});
 export type WorkflowChange = z.infer<typeof WorkflowChange>;
 
 /** What `inspect` returns, and what a provider pushes when it reports. */
-export const RunReport = z
-  .object({
-    runId: z.string().min(1).max(200),
-    status: RunStatus,
-    /** The workflow version that actually ran. */
-    version: z.string().min(1),
-    /** Counts up with each report, so an old one can't undo a newer one. */
-    sequence: z.number().int().min(0),
-    /**
-     * The diagram step the run is at. A run waiting for approval is at a
-     * decision step, and the decision's outcomes are that step's edge labels.
-     */
-    step: StepId.optional(),
-    artifacts: z.array(WorkflowArtifact).default([]),
-    evidence: z.array(WorkflowEvidence).default([]),
-    change: WorkflowChange.optional(),
-    message: z.string().max(2_000).optional(),
-  })
-  .strict();
+export const RunReport = z.strictObject({
+  runId: z.string().min(1).max(200),
+  status: RunStatus,
+  /** The workflow version that actually ran. */
+  version: z.string().min(1),
+  /** Counts up with each report, so an old one can't undo a newer one. */
+  sequence: z.int().min(0),
+  /**
+   * The diagram step the run is at. A run waiting for approval is at a
+   * decision step, and the decision's outcomes are that step's edge labels.
+   */
+  step: StepId.optional(),
+  artifacts: z.array(WorkflowArtifact).default([]),
+  evidence: z.array(WorkflowEvidence).default([]),
+  change: WorkflowChange.optional(),
+  message: z.string().max(2_000).optional(),
+});
 export type RunReport = z.infer<typeof RunReport>;
 
-export const ProviderStartRequest = z
-  .object({
-    /** The same key always starts the same run: a retry returns it. */
-    idempotencyKey: z.string().min(1).max(200),
-    workflow: Slug,
-    /** The version pinned for this run. */
-    version: z.string().min(1),
-    inputs: WorkflowInputs,
-    /** The lane of the step the run starts at. */
-    role: z.string().min(1).max(100).optional(),
-    /** The step to start at. */
-    step: StepId.optional(),
-    expected: ExpectedResult,
-    /** The card: its stable id on its board. */
-    card: z.string().min(1),
-  })
-  .strict();
+export const ProviderStartRequest = z.strictObject({
+  /** The same key always starts the same run: a retry returns it. */
+  idempotencyKey: z.string().min(1).max(200),
+  workflow: Slug,
+  /** The version pinned for this run. */
+  version: z.string().min(1),
+  inputs: WorkflowInputs,
+  /** The swimlane of the step the run starts at. */
+  role: z.string().min(1).max(100).optional(),
+  /** The step to start at. */
+  step: StepId.optional(),
+  expected: ExpectedResult,
+  /** The card: its stable id on its board. */
+  card: z.string().min(1),
+});
 export type ProviderStartRequest = z.infer<typeof ProviderStartRequest>;
 
-export const ProviderResumeRequest = z
-  .object({
-    runId: z.string().min(1),
-    /** The same key resumes once. */
-    idempotencyKey: z.string().min(1).max(200),
-    /** The label of the diagram edge the person chose. */
-    outcome: z.string().min(1).max(40),
-    feedback: z.string().max(10_000).optional(),
-  })
-  .strict();
+export const ProviderResumeRequest = z.strictObject({
+  runId: z.string().min(1),
+  /** The same key resumes once. */
+  idempotencyKey: z.string().min(1).max(200),
+  /** The label of the diagram edge the person chose. */
+  outcome: z.string().min(1).max(40),
+  feedback: z.string().max(10_000).optional(),
+});
 export type ProviderResumeRequest = z.infer<typeof ProviderResumeRequest>;
 
 /**
@@ -857,30 +1074,28 @@ export const RUN_EVENT_TYPES = [
 export const RunEventType = z.enum(RUN_EVENT_TYPES);
 export type RunEventType = z.infer<typeof RunEventType>;
 
-export const WorkflowRunEvent = z
-  .object({
-    /** Stable for the same fact, so a duplicate report adds nothing. */
-    id: z.string().min(1).max(300),
-    type: RunEventType,
-    /** The run's key. */
-    run: z.string().min(1),
-    workflow: z.string().min(1),
-    /** The workflow version the run is pinned to. */
-    version: z.string().min(1),
-    step: z.string().optional(),
-    /** The lane that acted: the step's role. */
-    role: z.string().optional(),
-    /** Who acted: a login for a decision, else `provider:<name>`. */
-    actor: z.string().min(1),
-    /** The edge label chosen, on `decision.made`. */
-    outcome: z.string().optional(),
-    /** The artifact's id, on `artifact.produced`. */
-    artifact: z.string().optional(),
-    /** The run's status, on `run.finished`. */
-    status: RunStatus.optional(),
-    at: z.string().min(1),
-  })
-  .strict();
+export const WorkflowRunEvent = z.strictObject({
+  /** Stable for the same fact, so a duplicate report adds nothing. */
+  id: z.string().min(1).max(300),
+  type: RunEventType,
+  /** The run's key. */
+  run: z.string().min(1),
+  workflow: z.string().min(1),
+  /** The workflow version the run is pinned to. */
+  version: z.string().min(1),
+  step: z.string().optional(),
+  /** The swimlane that acted: the step's role. */
+  role: z.string().optional(),
+  /** Who acted: a login for a decision, else `provider:<name>`. */
+  actor: z.string().min(1),
+  /** The edge label chosen, on `decision.made`. */
+  outcome: z.string().optional(),
+  /** The artifact's id, on `artifact.produced`. */
+  artifact: z.string().optional(),
+  /** The run's status, on `run.finished`. */
+  status: RunStatus.optional(),
+  at: z.string().min(1),
+});
 export type WorkflowRunEvent = z.infer<typeof WorkflowRunEvent>;
 
 /** What Kado keeps about a run on a card. */
@@ -952,7 +1167,7 @@ const actorOf = (record: WorkflowRunRecord) =>
     ? `provider:${record.workflow.engine.provider}`
     : "kado";
 
-/** An event for a run at a step, with the step's lane as its role. */
+/** An event for a run at a step, with the step's swimlane as its role. */
 export const runEvent = (
   record: WorkflowRunRecord,
   type: RunEventType,
@@ -1122,3 +1337,177 @@ export const resultProblem = (
     ? undefined
     : `the workflow returned no ${expected.artifact}`;
 };
+
+/** The trigger and schedule types Kado reads from GFL trigger resources. */
+export const TRIGGER_TYPES = ["diagram"] as const;
+export const SCHEDULE_TYPES = ["interval"] as const;
+
+/** A GFL `trigger` resource, read: when to start which diagram. */
+export interface TriggerDefinition {
+  readonly id: string;
+  readonly name: string;
+  readonly triggerType: (typeof TRIGGER_TYPES)[number];
+  readonly active: boolean;
+  readonly autoStart: boolean;
+  readonly schedule: {
+    readonly scheduleType: (typeof SCHEDULE_TYPES)[number];
+    /** The interval as written, such as `daily` or `4h`. */
+    readonly interval: string;
+    readonly timezone?: string;
+  };
+  /** The id of the diagram the trigger starts. */
+  readonly calls: string;
+}
+
+/** A trigger Kado didn't take: skipped (unsupported) or an error (bad target). */
+export interface TriggerProblem {
+  readonly trigger: string;
+  readonly severity: "warning" | "error";
+  readonly message: string;
+}
+
+/** A flag as GFL writes it: `true`, `"true"`, `:true`, or a bare line (read as null). */
+const gflFlag = (o: Record<string, unknown>, key: string): boolean => {
+  if (!(key in o)) return false;
+  const v = o[key];
+  if (v === null) {
+    return true;
+  }
+  const parsed = GflBoolean.safeParse(v);
+
+  return parsed.success ? parsed.data : false;
+};
+
+const validTimezone = (tz: string): boolean => {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const gflText = (v: unknown): string | undefined => {
+  if (typeof v === "string") {
+    const cleaned = gflKeyword(unquoteGflLiteral(v));
+
+    return cleaned || undefined;
+  }
+
+  return typeof v === "number" ? String(v) : undefined;
+};
+
+/**
+ * Read GFL trigger resources (as `@graphlabshq/gfl` parses them) into typed
+ * definitions. `diagrams` are the ids of the diagrams in the same registry.
+ * A trigger with an unsupported trigger-type or schedule-type, or one that is
+ * malformed, is skipped with a warning; one that calls a diagram that isn't
+ * there is skipped with an error, as is a repeat of an earlier accepted
+ * trigger id (a skipped trigger doesn't reserve its id).
+ * Neither stops the others being read.
+ *
+ * Raw shape, checked against `@graphlabshq/gfl` 0.1.0 (the card calls it
+ * `@graphflow/gfl`): `key`, `title`, `trigger-type`, `active`, `auto-start`,
+ * `schedule` and `calls`, with `:word` values left as written. That parser
+ * only keeps a trigger's body when each flag is written `active: true`; a bare
+ * `active` line ends the body, so the trigger arrives as just `key` and
+ * `title` and is skipped here with a warning.
+ */
+export const readGflTriggers = (
+  raw: ReadonlyArray<unknown>,
+  diagrams: Iterable<string>,
+): { triggers: TriggerDefinition[]; problems: TriggerProblem[] } => {
+  const known = new Set(diagrams);
+  const triggers: TriggerDefinition[] = [];
+  const problems: TriggerProblem[] = [];
+  const seen = new Set<string>();
+  for (const [i, item] of raw.entries()) {
+    const o = (item && typeof item === "object" ? item : {}) as Record<
+      string,
+      unknown
+    >;
+    const id = gflText(o.key) ?? `#${i + 1}`;
+    const skip = (message: string, severity: "warning" | "error" = "warning") =>
+      problems.push({ trigger: id, severity, message });
+    if (!gflText(o.key)) {
+      skip("a trigger has no id; skipped");
+      continue;
+    }
+    if (seen.has(id)) {
+      skip(`trigger id ${id} is already used by an earlier trigger`, "error");
+      continue;
+    }
+    const type = gflText(o["trigger-type"]);
+    if (!(TRIGGER_TYPES as readonly string[]).includes(type ?? "")) {
+      skip(
+        `trigger-type ${type ? `:${type}` : "(none)"} isn't supported (Kado reads ${TRIGGER_TYPES.join(", ")}); skipped`,
+      );
+      continue;
+    }
+    const s =
+      o.schedule && typeof o.schedule === "object"
+        ? (o.schedule as Record<string, unknown>)
+        : undefined;
+    const scheduleType = gflText(s?.["schedule-type"]);
+    if (!(SCHEDULE_TYPES as readonly string[]).includes(scheduleType ?? "")) {
+      skip(
+        `schedule-type ${scheduleType ? `:${scheduleType}` : "(none)"} isn't supported (Kado reads ${SCHEDULE_TYPES.join(", ")}); skipped`,
+      );
+      continue;
+    }
+    const interval = gflText(s?.interval);
+    if (!interval) {
+      skip("the schedule has no interval; skipped");
+      continue;
+    }
+    const calls = gflText(o.calls);
+    if (!calls) {
+      skip("the trigger has no calls; skipped");
+      continue;
+    }
+    if (!known.has(calls)) {
+      skip(`calls :${calls}, which isn't a diagram in this registry`, "error");
+      continue;
+    }
+    const timezone = gflText(s?.timezone);
+    if (timezone && !validTimezone(timezone)) {
+      skip(`timezone ${timezone} isn't a known time zone; skipped`);
+      continue;
+    }
+    seen.add(id);
+    triggers.push({
+      id,
+      name: typeof o.title === "string" ? o.title : id,
+      triggerType: type as TriggerDefinition["triggerType"],
+      active: gflFlag(o, "active"),
+      autoStart: gflFlag(o, "auto-start"),
+      schedule: {
+        scheduleType:
+          scheduleType as TriggerDefinition["schedule"]["scheduleType"],
+        interval,
+        ...(timezone ? { timezone } : {}),
+      },
+      calls,
+    });
+  }
+  return { triggers, problems };
+};
+
+/** What `parseGfl` returns that matters here: diagrams and triggers. */
+export interface GflRegistryLike {
+  readonly diagrams?: ReadonlyArray<{ readonly key?: unknown }>;
+  readonly triggers?: ReadonlyArray<unknown>;
+}
+
+/**
+ * Read the triggers of a parsed GFL registry (the result of `parseGfl`),
+ * checking each `calls` against the registry's own diagrams. The diagrams
+ * themselves are read by `readGfl`, unchanged.
+ */
+export const readGflRegistryTriggers = (registry: GflRegistryLike) =>
+  readGflTriggers(
+    registry.triggers ?? [],
+    (registry.diagrams ?? []).flatMap((d) =>
+      typeof d.key === "string" ? [gflKeyword(unquoteGflLiteral(d.key))] : [],
+    ),
+  );

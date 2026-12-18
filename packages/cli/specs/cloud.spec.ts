@@ -69,6 +69,29 @@ describe("cloud worker setup", () => {
     ).toThrow(/KADO_SLOT/);
   });
 
+  it("defaults egressEnforce to true when KADO_EGRESS_PROXY is set unless explicitly 0", () => {
+    const base = {
+      KADO_COORDINATOR_URL: "https://x",
+      KADO_WORKER_TOKEN_SECRET_ARN: "arn:t",
+    };
+    const withProxy = { ...base, KADO_EGRESS_PROXY: "http://proxy:3128" };
+
+    expect(cloudEnvironment(base).egressEnforce).toBeUndefined();
+    expect(cloudEnvironment(withProxy).egressEnforce).toBe(true);
+    expect(
+      cloudEnvironment({ ...withProxy, KADO_EGRESS_ENFORCE: "1" })
+        .egressEnforce,
+    ).toBe(true);
+    expect(
+      cloudEnvironment({ ...withProxy, KADO_EGRESS_ENFORCE: "true" })
+        .egressEnforce,
+    ).toBe(true);
+    expect(
+      cloudEnvironment({ ...withProxy, KADO_EGRESS_ENFORCE: "0" })
+        .egressEnforce,
+    ).toBe(false);
+  });
+
   it("takes only its own slot's identity from the pool secret", async () => {
     const client = {
       send: async () => ({
@@ -214,6 +237,34 @@ describe("the cloud worker's model access", () => {
         aws,
       }),
     ).toEqual({ anthropic: { oauthToken: "t" } });
+  });
+
+  it("wires Gemini on Vertex from GOOGLE_CLOUD_PROJECT, defaulting to the global location", async () => {
+    const { modelUpstreams } = await import("../src/cloud");
+    const google = async () => "t";
+    expect(
+      modelUpstreams({ credentials: {}, env: {}, google }).vertex,
+    ).toBeUndefined();
+    expect(
+      modelUpstreams({
+        credentials: {},
+        env: { GOOGLE_CLOUD_PROJECT: "p" },
+      }).vertex,
+    ).toBeUndefined();
+    expect(
+      modelUpstreams({
+        credentials: {},
+        env: { GOOGLE_CLOUD_PROJECT: "p" },
+        google,
+      }).vertex,
+    ).toEqual({ project: "p", location: "global", token: google });
+    expect(
+      modelUpstreams({
+        credentials: {},
+        env: { GOOGLE_CLOUD_PROJECT: "p", GOOGLE_CLOUD_LOCATION: "us-east5" },
+        google,
+      }).vertex?.location,
+    ).toBe("us-east5");
   });
 
   it("runs agents as the image's agent user only inside the image", async () => {

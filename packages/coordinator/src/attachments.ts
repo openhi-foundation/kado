@@ -8,6 +8,7 @@ import {
 } from "@kado/protocol";
 import type { ArtifactStore } from "./artifacts";
 import type { StoredAttachment } from "./coordinator";
+import { StreamChunk } from "./stream-chunk";
 
 /** Images an agent can look at; anything else is left out. */
 export const IMAGE_TYPES: ReadonlySet<string> = new Set(IMAGE_MIME_TYPES);
@@ -267,8 +268,10 @@ const boundedBody = async (
   let total = 0;
   const reader = response.body.getReader();
   for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
+    const chunk = StreamChunk.parse(await reader.read());
+    if (chunk.done) break;
+    const { value } = chunk;
+
     total += value.length;
     if (total > limit) {
       await reader.cancel();

@@ -10,7 +10,7 @@ import {
 } from "@kado/protocol";
 import { describe, expect, it } from "bun:test";
 import { parseOrgWorkflows } from "../src/roles";
-import { artifactTexts } from "../src/workflows";
+import { artifactTexts, parseOutcome } from "../src/workflows";
 import {
   MemoryWorkflowRunStore,
   ReferenceProvider,
@@ -437,5 +437,37 @@ describe("artifact text in a comment", () => {
     expect(
       artifactTexts({ artifacts: [{ ...art("c"), content: "short" }] }, 60_000),
     ).toEqual(["short"]);
+  });
+});
+
+describe("parseOutcome", () => {
+  const outcomes = ["yes", "revise", "needs-work"];
+
+  it("accepts exact outcome labels and colon-delimited feedback", () => {
+    expect(parseOutcome("yes", outcomes)).toEqual({ outcome: "yes" });
+    expect(parseOutcome("Yes.", outcomes)).toEqual({ outcome: "yes" });
+    expect(parseOutcome("yes!", outcomes)).toEqual({ outcome: "yes" });
+    expect(parseOutcome("revise: tighten the copy", outcomes)).toEqual({
+      outcome: "revise",
+      feedback: "tighten the copy",
+    });
+    expect(parseOutcome("needs-work : add tests", outcomes)).toEqual({
+      outcome: "needs-work",
+      feedback: "add tests",
+    });
+    expect(parseOutcome("revise:", outcomes)).toEqual({ outcome: "revise" });
+  });
+
+  it("rejects questions and trailing prose without a colon", () => {
+    for (const ambiguous of [
+      "yes?",
+      "yes but please wait",
+      "yes, hold off for now",
+      "yes please wait until tomorrow",
+      "revise or cancel?",
+      "not yes",
+    ]) {
+      expect(parseOutcome(ambiguous, outcomes)).toBeUndefined();
+    }
   });
 });

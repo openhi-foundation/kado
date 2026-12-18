@@ -138,11 +138,11 @@ describe("conversation turns", () => {
     tick(6 * 60_000);
     expect(await coordinator.runtimeFor(["acme"])).toBeUndefined();
 
-    await coordinator.putPool(
+    await coordinator.pools.put(
       "acme",
       PoolSettings.parse({ mode: "on-demand" }),
     );
-    await coordinator.assignOwner("acme", "acme");
+    await coordinator.pools.assignOwner("acme", "acme");
     expect(await coordinator.runtimeFor(["acme"])).toEqual({
       kind: "pool",
       owner: "acme",

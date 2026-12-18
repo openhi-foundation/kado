@@ -12,22 +12,57 @@ import type { EgressProxy, WorkerConfig } from "@kado/worker";
 /** The egress proxy's image on a laptop, built from infra/egress. */
 export const EGRESS_IMAGE = "kado-egress:local";
 
+/** The published multi-arch egress proxy image on GHCR. */
+export const PUBLISHED_EGRESS_IMAGE =
+  "ghcr.io/openhi-foundation/kado-egress:latest";
+
 /** How to put the egress proxy's image on this computer. */
 export const egressImageHint = (image: string): string =>
   image === EGRESS_IMAGE
-    ? `Build Kado's egress proxy from a kado checkout with: docker build -t ${image} infra/egress`
+    ? `Pull Kado's egress proxy (docker pull ${PUBLISHED_EGRESS_IMAGE}) or build it from a kado checkout with: docker build -t ${image} infra/egress`
     : `Pull Kado's egress proxy: docker pull ${image}`;
+
+/**
+ * What `kado worker start` does when the egress sidecar image is missing:
+ * fail closed when egress is enforced, or emit a loud warning otherwise.
+ */
+export const resolveMissingEgressImage = (args: {
+  readonly image: string;
+  readonly enforce: boolean;
+}): { readonly action: "throw" | "warn"; readonly message: string } => {
+  const hint = egressImageHint(args.image);
+  if (args.enforce) {
+    return {
+      action: "throw",
+      message: `egress proxy is enforced, but ${args.image} isn't on this computer. ${hint}`,
+    };
+  }
+  return {
+    action: "warn",
+    message: `WARNING: starting without egress proxy because ${args.image} isn't on this computer (off-list traffic will not be logged). ${hint} Pass --no-egress or set "container": { "egress": false } in worker.json to opt out explicitly.`,
+  };
+};
 
 /** The sidecar's settings from the worker's config; undefined when it's off. */
 export const egressSidecarSettings = (
-  config: WorkerConfig,
+  config: Pick<WorkerConfig, "container">,
+  options?: { readonly disable?: boolean },
 ): { enforce: boolean; image: string } | undefined => {
   const container = config.container;
   if (container === false || container?.proxy || container?.egress === false) {
     return undefined;
   }
+  const enforce = container?.egress?.enforce ?? false;
+  if (options?.disable) {
+    if (enforce) {
+      throw new Error(
+        "--no-egress cannot be used when worker.json enforces egress",
+      );
+    }
+    return undefined;
+  }
   return {
-    enforce: container?.egress?.enforce ?? false,
+    enforce,
     image: container?.egress?.image ?? EGRESS_IMAGE,
   };
 };
@@ -133,13 +168,13 @@ export const egressSidecarPlan = (args: {
 };
 
 const run = (bin: string, argv: ReadonlyArray<string>): Promise<string> =>
-  new Promise((resolve, reject) =>
+  new Promise((resolve, reject) => {
     execFile(bin, [...argv], { timeout: 60_000 }, (error, stdout, stderr) =>
       error
         ? reject(new Error((stderr || error.message).trim().split("\n")[0]))
         : resolve(stdout),
-    ),
-  );
+    );
+  });
 
 /** The repositories' owners, for a worker in no pool. */
 const ownersOf = (config: WorkerConfig): Array<string> => [
@@ -212,7 +247,9 @@ export const startEgressSidecar = async (args: {
         !/already exists|No such container|is already connected/i.test(message)
       ) {
         if (args.enforce) {
-          throw new Error(`could not start Kado's egress proxy: ${message}`);
+          throw new Error(`could not start Kado's egress proxy: ${message}`, {
+            cause: error,
+          });
         }
         args.log?.(
           `egress proxy not started (${message}); egress only logs, so the worker goes without it`,

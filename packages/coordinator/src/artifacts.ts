@@ -16,6 +16,11 @@ export interface ArtifactStore {
   put(key: string, body: Buffer): Promise<string>;
   get(ref: string): Promise<Buffer>;
   /**
+   * The reference prefix of every upload `uploadSlot` issues for an
+   * assignment, ending in a slash: an upload's ref is this and a file name.
+   */
+  uploadPrefix(assignmentId: string): string;
+  /**
    * A short-lived link to put an object at `key` or get it, for bodies too
    * big to pass through the API. Stores without one send everything inline.
    */
@@ -37,6 +42,10 @@ export class S3ArtifactStore implements ArtifactStore {
       new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body }),
     );
     return `s3://${this.bucket}/${key}`;
+  }
+
+  public uploadPrefix(assignmentId: string): string {
+    return `s3://${this.bucket}/uploads/${assignmentId}/`;
   }
 
   public async presign(
@@ -75,6 +84,10 @@ export class FileArtifactStore implements ArtifactStore {
     await mkdir(dirname(target), { recursive: true });
     await writeFile(target, body);
     return target;
+  }
+
+  public uploadPrefix(assignmentId: string): string {
+    return `${join(this.root, "uploads", assignmentId)}/`;
   }
 
   public async get(ref: string): Promise<Buffer> {

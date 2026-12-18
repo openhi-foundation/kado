@@ -9,6 +9,7 @@ import {
   type Permission,
   type RepositoryAccess,
 } from "../github/oauth";
+import { textValue } from "../text";
 
 const LIST_BOARDS = `query($login: String!) {
   repositoryOwner(login: $login) {
@@ -311,6 +312,27 @@ export class AssistantGitHub {
     }
   }
 
+  /** An active member of an organization, or the person whose account it is. */
+  public async isOrgMember(org: string, login: string): Promise<boolean> {
+    if (org.toLowerCase() === login.toLowerCase()) return true;
+    try {
+      const m = await this.app.request<{ state?: string }>(
+        await this.app.installationFor(org),
+        "GET",
+        `/orgs/${encodeURIComponent(org)}/memberships/${encodeURIComponent(login)}`,
+      );
+      return m.state === "active";
+    } catch {
+      return false;
+    }
+  }
+
+  public async requireOrgMember(org: string, login: string | undefined) {
+    if (!login || !(await this.isOrgMember(org, login))) {
+      throw new Refused(`only a member of ${org} can do that`);
+    }
+  }
+
   /**
    * An owner of an organization, or the person whose personal account it
    * is: either can change Kado's settings for it.
@@ -581,7 +603,7 @@ export class AssistantGitHub {
         (v.field as { name?: string } | undefined)?.name ?? "",
       );
       if (v.__typename === "ProjectV2ItemFieldSingleSelectValue" && v.name) {
-        columns[field] = String(v.name);
+        columns[field] = textValue.parse(v.name);
       } else if (
         v.__typename === "ProjectV2ItemFieldIterationValue" &&
         iterationFields.has(field)
@@ -594,14 +616,14 @@ export class AssistantGitHub {
     )?.nameWithOwner;
     return {
       itemId: String(node.id),
-      ...(content.id ? { contentId: String(content.id) } : {}),
+      ...(content.id ? { contentId: textValue.parse(content.id) } : {}),
       ...(repository && content.number
-        ? { issue: `${repository}#${String(content.number)}` }
+        ? { issue: `${repository}#${textValue.parse(content.number)}` }
         : {}),
-      title: String(content.title ?? "(draft)"),
-      ...(content.url ? { url: String(content.url) } : {}),
-      kind: String(content.__typename ?? "DraftIssue"),
-      ...(content.state ? { state: String(content.state) } : {}),
+      title: textValue.parse(content.title ?? "(draft)"),
+      ...(content.url ? { url: textValue.parse(content.url) } : {}),
+      kind: textValue.parse(content.__typename ?? "DraftIssue"),
+      ...(content.state ? { state: textValue.parse(content.state) } : {}),
       ...(repository ? { repository } : {}),
       columns,
       ...(sprint ? { sprint } : {}),
@@ -618,7 +640,7 @@ export class AssistantGitHub {
         ? { author: (content.author as { login: string }).login }
         : {}),
       ...mergedPullsOf(content),
-      updatedAt: String(content.updatedAt ?? node.updatedAt ?? ""),
+      updatedAt: textValue.parse(content.updatedAt ?? node.updatedAt ?? ""),
       archived: Boolean(node.isArchived),
     };
   }
@@ -1083,14 +1105,14 @@ export class AssistantGitHub {
     );
   }
 
-  public async issueRequest(
+  public async issueRequest<T = Awaited<ReturnType<GitHubApp["request"]>>>(
     owner: string,
     repo: string,
     method: string,
     path: string,
     body?: unknown,
-  ) {
-    return this.app.request(
+  ): Promise<T> {
+    return this.app.request<T>(
       await this.app.installationFor(owner),
       method,
       `/repos/${owner}/${repo}${path}`,

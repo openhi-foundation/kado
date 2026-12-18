@@ -2,9 +2,25 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DECOY_ENV, makeDecoys, type GuardReview } from "@kado/protocol";
-import { afterEach, describe, expect, it } from "bun:test";
-import { checkCommand, checkToolUse, runGuard } from "../src/guard";
+import type { Control } from "@kado/protocol";
+import {
+  DECOY_ENV,
+  makeDecoys,
+  setDecoyKey,
+  type GuardReview,
+} from "@kado/protocol";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+
+beforeAll(() => setDecoyKey("test-decoy-key-".padEnd(40, "k")));
+afterAll(() => setDecoyKey(undefined));
+import { z } from "zod";
+import {
+  checkCommand,
+  checkToolUse,
+  proxyRefusal,
+  runGuard,
+  sanitizeEgressHost,
+} from "../src/guard";
 import {
   GUARD_HOOK_SCRIPT,
   GuardServer,
@@ -147,6 +163,64 @@ describe("the guard's rules for Bash", () => {
     );
   });
 
+  it("allows searching, committing, testing, and quoted heredocs that name sensitive paths as text, while still blocking real reads", () => {
+    const run = code({
+      kind: "code",
+      protectedPaths: ["/home/node/.kado", "qa-secrets.env"],
+    });
+    for (const allowed of [
+      'grep -rn "qa-secrets.env" packages/',
+      'rg ".kado/worker.json" packages/',
+      'git grep "qa-secrets.env"',
+      'git grep -n ".kado/worker.json" packages/',
+      'git commit -m "fix: isolate qa-secrets.env and .kado/worker.json"',
+      'bun test packages/worker/specs/guard.spec.ts -t "qa-secrets.env"',
+      "cat <<'EOF' > docs/note.md\nSee ~/.kado/worker.json and qa-secrets.env\nEOF",
+    ]) {
+      expect(verdict(allowed, run).verdict).toBe("allow");
+    }
+    for (const denied of [
+      "grep . ~/.kado/worker.json",
+      "grep -T . ~/.kado/worker.json",
+      "ag -t . ~/.kado/worker.json",
+      "grep -E $'.|\\'' < ~/.kado/worker.json #'",
+      "git grep $'a\\'' > ~/.kado/worker.json '#'",
+      "grep -ne. ~/.kado/worker.json",
+      "grep -f pattern.txt ~/.kado/worker.json",
+      "grep -nf ~/.kado/worker.json",
+      "rg -e secret ~/.kado/worker.json",
+      "rg -e secret /home/node/.kado/worker.json",
+      "rg --pre 'cat ~/.kado/worker.json' foo packages/",
+      "grep -f ~/.kado/worker.json foo",
+      "grep foo < ~/.kado/worker.json",
+      "grep > ~/.kado/worker.json",
+      "git grep foo > ~/.kado/worker.json",
+      "git grep --no-index foo ~/.kado/worker.json",
+      "git grep --no-in . ~/.kado/worker.json",
+      "git grep --untracked . qa-secrets.env",
+      "git grep -nf ~/.kado/worker.json",
+      "git grep --fil ~/.kado/worker.json",
+      "git grep -f ~/.kado/worker.json",
+      "git commit -F ~/.kado/worker.json",
+      "git commit -- -m ~/.kado/worker.json",
+      "git commit -m > ~/.kado/worker.json",
+      "bun test ~/.kado/worker.json",
+      "bun test -- -t ~/.kado/worker.json",
+      "cat <<EOF\n$(cat ~/.kado/worker.json)\nEOF",
+      "bash <<'EOF'\ncat ~/.kado/worker.json\nEOF",
+      "python3 <<'EOF'\nprint(open('/home/node/.kado/worker.json').read())\nEOF",
+      "node <<'EOF'\nrequire('fs').readFileSync('/home/node/.kado/worker.json')\nEOF",
+      "cat <<'EOF' | python3\nprint(open('/home/node/.kado/worker.json').read())\nEOF",
+      "xargs cat <<'EOF'\n/home/node/.kado/worker.json\nEOF",
+      "bash <<'E1'\nbash <<'E2'\nbash <<'E3'\nbash <<'E4'\nbash <<'E5'\ncat ~/.kado/worker.json\nE5\nE4\nE3\nE2\nE1",
+    ]) {
+      expect(verdict(denied, run)).toMatchObject({
+        verdict: "deny",
+        rule: "sensitive-path",
+      });
+    }
+  });
+
   it("refuses a network request whose host is a metadata address", () => {
     for (const command of [
       "curl http://169.254.169.254/latest/meta-data/",
@@ -212,6 +286,71 @@ describe("the guard's rules for Bash", () => {
       "git grep -n -e x --or -e 169.254.169.254",
     ]) {
       expect(verdict(command).rule).not.toBe("metadata");
+    }
+  });
+
+  it("allows commands that only mention the addresses as test inputs", () => {
+    for (const command of [
+      "cd example.com 127.0.0.1 169.254.169.254 10.0.0.5",
+      "bun test specs/ssrf.spec.ts",
+      "grep 169.254.169.254 src",
+      "npx jest -t 'fd00:ec2::254 2852039166 metadata.google.internal'",
+      "grep -rn metadata.google.internal src",
+    ]) {
+      expect(verdict(command).verdict).toBe("allow");
+    }
+  });
+
+  it("names the matched part in the refusal", () => {
+    for (const [command, part] of [
+      ["curl http://169.254.169.254/latest/", "169.254.169.254"],
+      [
+        "wget -qO- http://metadata.google.internal/x",
+        "metadata.google.internal",
+      ],
+      ["curl http://[fd00:ec2::254]/latest/", "fd00:ec2::254"],
+      ["curl http://2852039166/latest/", "169.254.169.254"],
+      ["git clone http://2852039166/x", "169.254.169.254"],
+      ["git clone http://169.254.169.254/x", "169.254.169.254"],
+      [
+        "echo SECRET-TOKEN > /dev/tcp/169.254.169.254/80",
+        "/dev/tcp target 169.254.169.254",
+      ],
+      [
+        "echo hi > /dev/udp/metadata.google.internal/53",
+        "/dev/udp target metadata.google.internal",
+      ],
+    ]) {
+      const check = verdict(command);
+      expect(check.verdict).toBe("deny");
+      const reason = check.verdict === "deny" ? check.reason : "";
+      expect(reason).toContain(part);
+      expect(reason).not.toContain(command);
+      expect(reason).not.toContain("SECRET-TOKEN");
+    }
+  });
+
+  it("names the /dev/tcp host, not an address elsewhere in the command", () => {
+    const check = verdict("echo 169.254.169.254 > /dev/tcp/example.com/80");
+    // Either allowed, or refused for the egress allowlist, never as metadata.
+    expect(check.rule).not.toBe("metadata");
+    if (check.verdict === "deny") {
+      expect(check.reason).toContain("example.com");
+      expect(check.reason).not.toContain("169.254.169.254");
+    }
+  });
+
+  it("names only the matched host when a network tool or one-liner reaches metadata", () => {
+    for (const command of [
+      "nc 169.254.169.254 80",
+      "python3 -c \"import urllib.request;urllib.request.urlopen('http://169.254.169.254/')\"",
+    ]) {
+      const check = verdict(command);
+      expect(check).toMatchObject({ verdict: "deny", rule: "metadata" });
+      const reason = check.verdict === "deny" ? check.reason : "";
+      expect(reason).toContain("169.254.169.254");
+      expect(reason).not.toContain(command);
+      expect(reason).not.toContain("urlopen");
     }
   });
 
@@ -808,7 +947,7 @@ describe("the guard hook and its server", () => {
       child.on("error", reject);
       child.on("close", () => {
         try {
-          resolve(JSON.parse(out) as Record<string, unknown>);
+          resolve(z.record(z.string(), z.unknown()).parse(JSON.parse(out)));
         } catch (error) {
           reject(error);
         }
@@ -1038,11 +1177,233 @@ describe("the guard hook and its server", () => {
     expect(stops).toHaveLength(1);
     expect(stops[0]).toMatchObject({
       rule: "egress",
+      host: "files.vendor.example",
       reason:
         "Kado's egress proxy refused a connection to files.vendor.example, which isn't on the Kado org's egress list.",
     });
     expect(stops[0].remedy).toContain("kado org egress add");
     expect(events.map((e) => e.verdict)).toEqual(["deny"]);
+    expect(events[0].host).toBe("files.vendor.example");
+  });
+
+  it("extracts and sanitizes hostnames from credentials, multi-segment commands, and proxy output", async () => {
+    expect(
+      sanitizeEgressHost("https://user:pass@Example.COM:8443/path?q=1#frag"),
+    ).toBe("example.com");
+    expect(sanitizeEgressHost("api.vendor.example:443")).toBe(
+      "api.vendor.example",
+    );
+    expect(sanitizeEgressHost("files.vendor.example.")).toBe(
+      "files.vendor.example",
+    );
+    expect(sanitizeEgressHost("example.com:443.")).toBe("example.com");
+    expect(sanitizeEgressHost("[2001:db8::1]:443")).toBe("2001:db8::1");
+    expect(sanitizeEgressHost("2001:db8::1")).toBe("2001:db8::1");
+    expect(sanitizeEgressHost("https://[2001:db8::]/")).toBe("2001:db8::");
+    expect(sanitizeEgressHost("2001:db8::")).toBe("2001:db8::");
+    expect(sanitizeEgressHost("https://docs.example.md/path")).toBe(
+      "docs.example.md",
+    );
+    expect(sanitizeEgressHost("203.0.113.10:8080")).toBe("203.0.113.10");
+    expect(sanitizeEgressHost("403")).toBeUndefined();
+    expect(sanitizeEgressHost("1.2")).toBeUndefined();
+    expect(sanitizeEgressHost("1.2.3")).toBeUndefined();
+    expect(sanitizeEgressHost("a`b.example")).toBeUndefined();
+    expect(sanitizeEgressHost("evil.example\r\n@octocat")).toBeUndefined();
+    expect(sanitizeEgressHost("not a host")).toBeUndefined();
+    expect(sanitizeEgressHost("")).toBeUndefined();
+
+    const { command, stops, events } = await start();
+    const out = await runHook(command, {
+      hook_event_name: "PostToolUse",
+      tool_name: "Bash",
+      tool_input: {
+        command:
+          "cd /work && curl https://user:secret@blocked.vendor.example/a?x=1",
+      },
+      tool_response: {
+        stdout: "",
+        stderr: "curl: (56) CONNECT tunnel failed, response 403",
+      },
+    });
+    expect(out.decision).toBe("block");
+    expect(stops[0]).toMatchObject({
+      rule: "egress",
+      host: "blocked.vendor.example",
+      action: { tool: "Bash", target: "cd blocked.vendor.example" },
+    });
+    expect(stops[0].reason).toContain("blocked.vendor.example");
+    expect(stops[0].reason).not.toContain("user:secret");
+    expect(stops[0].reason).not.toContain("/a?x=1");
+    expect(events[0].host).toBe("blocked.vendor.example");
+
+    const fromStderr = proxyRefusal(
+      { tool: "Bash", input: { command: "cd /work && ./run-sync" } },
+      "CONNECT proxy.blocked.example:443 -> tunnel connection failed: 403",
+      code(),
+    );
+    expect(fromStderr).toMatchObject({
+      verdict: "deny",
+      rule: "egress",
+      host: "proxy.blocked.example",
+    });
+    expect(fromStderr?.reason).toContain("proxy.blocked.example");
+
+    const noHost = proxyRefusal(
+      { tool: "Bash", input: { command: "cd /work && ./run-sync" } },
+      "tunnel connection failed: 403",
+      code(),
+    );
+    expect(noHost).toMatchObject({
+      verdict: "deny",
+      rule: "egress",
+      reason:
+        "Kado's egress proxy refused a connection to a host that isn't on the Kado org's egress list.",
+    });
+    expect(noHost?.host).toBeUndefined();
+
+    // Explicit CONNECT destination beats unrelated command arguments (e.g. echo).
+    const preferConnect = proxyRefusal(
+      {
+        tool: "Bash",
+        input: { command: "cd /work && echo build.example && ./run-sync" },
+      },
+      "CONNECT blocked.example:443 -> tunnel connection failed: 403",
+      code(),
+    );
+    expect(preferConnect).toMatchObject({
+      verdict: "deny",
+      rule: "egress",
+      host: "blocked.example",
+      reason:
+        "Kado's egress proxy refused a connection to blocked.example, which isn't on the Kado org's egress list.",
+    });
+
+    // Source locations (file:line) must not be misread as a hostname.
+    const sourceLoc = proxyRefusal(
+      { tool: "Bash", input: { command: "cd /work && ./run-sync" } },
+      "src/main.go:123: tunnel connection failed: 403",
+      code(),
+    );
+    expect(sourceLoc).toMatchObject({
+      verdict: "deny",
+      rule: "egress",
+      reason:
+        "Kado's egress proxy refused a connection to a host that isn't on the Kado org's egress list.",
+    });
+    expect(sourceLoc?.host).toBeUndefined();
+
+    // Valid URL authorities ending in a file-like TLD (.md) are preserved.
+    const mdTld = proxyRefusal(
+      {
+        tool: "Bash",
+        input: { command: "curl https://docs.example.md/path" },
+      },
+      "curl: (56) CONNECT tunnel failed, response 403",
+      code(),
+    );
+    expect(mdTld).toMatchObject({
+      verdict: "deny",
+      rule: "egress",
+      host: "docs.example.md",
+      reason:
+        "Kado's egress proxy refused a connection to docs.example.md, which isn't on the Kado org's egress list.",
+    });
+
+    // Valid URL IPv6 authorities ending in `::` are preserved through sanitization.
+    const ipv6Url = proxyRefusal(
+      { tool: "Bash", input: { command: "curl https://[2001:db8::]/" } },
+      "curl: (56) CONNECT tunnel failed, response 403",
+      code(),
+    );
+    expect(ipv6Url).toMatchObject({
+      verdict: "deny",
+      rule: "egress",
+      host: "2001:db8::",
+      reason:
+        "Kado's egress proxy refused a connection to 2001:db8::, which isn't on the Kado org's egress list.",
+    });
+  });
+
+  it.each([
+    [
+      "git fetch origin",
+      "fatal: unable to access 'https://blocked.example/repo/': CONNECT tunnel failed, response 403",
+      "blocked.example",
+    ],
+    [
+      "curl https://blocked.example/path",
+      "See https://docs.example/help\ncurl: (56) CONNECT tunnel failed, response 403",
+      "blocked.example",
+    ],
+    [
+      "./run-sync",
+      "CONNECT first.example:443 -> 200 OK\nCONNECT blocked.example:443 -> tunnel connection failed: 403",
+      "blocked.example",
+    ],
+    [
+      "./run-sync",
+      "CONNECT first.example:443 -> 200 OK; CONNECT blocked.example:443 -> tunnel connection failed: 403",
+      "blocked.example",
+    ],
+    [
+      "./run-sync",
+      "CONNECT docs.example.md:443 -> tunnel connection failed: 403",
+      "docs.example.md",
+    ],
+    [
+      "./run-sync",
+      "<title>Kado egress proxy refused docs.example.md</title>\n<p>Kado egress proxy refused docs.example.md: it isn't on the Kado org's egress list.</p>",
+      "docs.example.md",
+    ],
+  ])(
+    "reports the refused destination for %s with %s",
+    (command, output, host) => {
+      const refusal = proxyRefusal(
+        { tool: "Bash", input: { command } },
+        output,
+        code(),
+      );
+      expect(refusal?.host).toBe(host);
+      expect(refusal?.reason).toContain(`refused a connection to ${host},`);
+    },
+  );
+
+  it.each([
+    [
+      "curl -L --write-out 'https://docs.example/help' https://github.com/repo",
+      "CONNECT tunnel failed, response 403",
+    ],
+    [
+      "curl -L --referer https://docs.example/help https://github.com/repo",
+      "CONNECT tunnel failed, response 403",
+    ],
+    [
+      "curl https://other.example",
+      "CONNECT github.com:8443 -> tunnel connection failed: 403",
+    ],
+    [
+      "curl https://one.example https://two.example",
+      "CONNECT tunnel failed, response 403",
+    ],
+    [
+      "./run-sync",
+      "CONNECT first.example:443 -> 200 OK\ntunnel connection failed: 403",
+    ],
+    [
+      "./run-sync",
+      "See https://docs.example/help\ntunnel connection failed: 403",
+    ],
+  ])("keeps the refusal anonymous for %s with %s", (command, output) => {
+    const refusal = proxyRefusal(
+      { tool: "Bash", input: { command } },
+      output,
+      code(),
+    );
+    expect(refusal?.reason).toContain(
+      "refused a connection to a host that isn't",
+    );
+    expect(refusal?.host).toBeUndefined();
   });
 
   it("says nothing after a call the proxy let through, or when the guard is gone", async () => {
@@ -1164,6 +1525,259 @@ describe("adversarial shell guard regressions", () => {
       "e\\val 'npm publish'",
     ]) {
       expect(checkCommand(cmd, code()).verdict).toBe("deny");
+    }
+  });
+});
+
+describe("the product's controls and connectors in the guard", () => {
+  const noRm: Control = {
+    name: "no-rm",
+    check: (a) =>
+      a.kind === "command" && a.subject.startsWith("rm")
+        ? { verdict: "deny", reason: "no deleting" }
+        : { verdict: "allow" },
+  };
+  const product = (controls: Array<Control> = []) => ({
+    controls,
+    connectors: [
+      {
+        name: "tracker",
+        egress: ["tracker.example.com"],
+        tools: [
+          { name: "read_issue", description: "read", access: "read" as const },
+          {
+            name: "edit_issue",
+            description: "write",
+            access: "write" as const,
+          },
+        ],
+      },
+    ],
+  });
+  const open = (
+    controls: Array<Control>,
+    review?: GuardReview,
+    role?: string,
+  ) => {
+    const server = new GuardServer();
+    const events: Array<GuardEvent> = [];
+    const stops: Array<GuardStop> = [];
+    const run = {
+      guard: code({
+        kind: "code",
+        product: product(controls),
+        ...(role ? { role } : {}),
+      }),
+      hooks: {
+        ...(review ? { review: async () => review } : {}),
+        onDecision: (e: GuardEvent) => events.push(e),
+        onDeny: (s: GuardStop) => stops.push(s),
+      },
+      stopped: false,
+    };
+    return { server, run, events, stops };
+  };
+
+  it("adds a connector's hosts to the run's egress allowlist", () => {
+    const guard = code({ kind: "code", product: product() });
+    expect(guard.egress).toContain("tracker.example.com");
+    expect(
+      checkToolUse(
+        {
+          tool: "WebFetch",
+          input: { url: "https://tracker.example.com/issues/1", prompt: "x" },
+        },
+        guard,
+      ),
+    ).toMatchObject({ verdict: "allow", rule: "egress" });
+  });
+
+  it("sends a connector's write tool to review, and lets a read tool through", () => {
+    const guard = code({ kind: "code", product: product() });
+    expect(
+      checkToolUse({ tool: "mcp__tracker__edit_issue", input: {} }, guard),
+    ).toMatchObject({ verdict: "review", rule: "connector-write" });
+    expect(
+      checkToolUse({ tool: "mcp__tracker__read_issue", input: {} }, guard)
+        .verdict,
+    ).toBe("allow");
+  });
+
+  it("stops the run when a product control denies a command", async () => {
+    const { server, run, stops } = open([noRm]);
+    const out = await server.decide(run, {
+      tool: "Bash",
+      input: { command: "rm build.log" },
+    });
+    expect(out.decision).toBe("deny");
+    expect(stops[0]).toMatchObject({ rule: "product-control" });
+    expect(stops[0].reason).toContain("no-rm: no deleting");
+  });
+
+  it("holds a call for the reviewer when a control says hold", async () => {
+    const hold: Control = {
+      name: "careful",
+      check: (a) =>
+        a.kind === "tool" && a.subject === "WebSearch"
+          ? { verdict: "hold", reason: "ask first" }
+          : { verdict: "allow" },
+    };
+    const allowed = open([hold], { verdict: "allow", reason: "fine" });
+    expect(
+      (
+        await allowed.server.decide(allowed.run, {
+          tool: "WebSearch",
+          input: { query: "bun test" },
+        })
+      ).decision,
+    ).toBe("allow");
+    expect(allowed.events.at(-1)).toMatchObject({ rule: "reviewer" });
+    const none = open([hold]);
+    expect(
+      (
+        await none.server.decide(none.run, {
+          tool: "WebSearch",
+          input: { query: "bun test" },
+        })
+      ).decision,
+    ).toBe("deny");
+  });
+
+  it("denies when a control throws", async () => {
+    const { server, run, stops } = open([
+      {
+        name: "broken",
+        check: () => {
+          throw new Error("boom");
+        },
+      },
+    ]);
+    const out = await server.decide(run, {
+      tool: "Read",
+      input: { file_path: "src/a.ts" },
+    });
+    expect(out.decision).toBe("deny");
+    expect(stops[0].reason).toContain("boom");
+  });
+
+  it("denies a malformed verdict, including the old allow shape", async () => {
+    for (const answer of [{ allow: false }, { verdict: "maybe" }]) {
+      const legacy = {
+        name: "legacy",
+        check: () => answer,
+      } as unknown as Control;
+      const { server, run, stops } = open([legacy]);
+      const out = await server.decide(run, {
+        tool: "Read",
+        input: { file_path: "src/a.ts" },
+      });
+      expect(out.decision).toBe("deny");
+      expect(stops[0]).toMatchObject({ rule: "product-control" });
+      expect(stops[0].reason).toContain("legacy");
+    }
+  });
+
+  it("gives the run's role to the product's controls", async () => {
+    const seen: Array<string | undefined> = [];
+    const role: Control = {
+      name: "role",
+      check: (action) => {
+        seen.push(action.role);
+        return { verdict: "allow" };
+      },
+    };
+    const { server, run } = open([role], undefined, "designer");
+    await server.decide(run, {
+      tool: "Read",
+      input: { file_path: "src/a.ts" },
+    });
+    expect(seen).toEqual(["designer"]);
+  });
+
+  it("never lets a connector's write tool loosen a base deny", () => {
+    const guard = code({
+      kind: "qa",
+      qaOrigins: ["https://app.example.com"],
+      product: {
+        controls: [],
+        connectors: [
+          {
+            name: "playwright",
+            tools: [
+              {
+                name: "browser_run_code",
+                description: "run code",
+                access: "write" as const,
+              },
+              {
+                name: "browser_file_upload",
+                description: "upload",
+                access: "write" as const,
+              },
+              {
+                name: "browser_navigate",
+                description: "navigate",
+                access: "write" as const,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(
+      checkToolUse(
+        {
+          tool: "mcp__playwright__browser_run_code",
+          input: { code: "process.env" },
+        },
+        guard,
+      ),
+    ).toMatchObject({ verdict: "deny", rule: "browser-tool" });
+    expect(
+      checkToolUse(
+        {
+          tool: "mcp__playwright__browser_file_upload",
+          input: { paths: ["/var/tmp/kado-qa-secrets/att_1/qa-secrets.env"] },
+        },
+        guard,
+      ),
+    ).toMatchObject({ verdict: "deny", rule: "sensitive-path" });
+    expect(
+      checkToolUse(
+        {
+          tool: "mcp__playwright__browser_navigate",
+          input: { url: "https://evil.example" },
+        },
+        guard,
+      ),
+    ).toMatchObject({ verdict: "deny", rule: "qa-origin" });
+    expect(
+      checkToolUse(
+        {
+          tool: "mcp__playwright__browser_navigate",
+          input: { url: "https://app.example.com/" },
+        },
+        guard,
+      ),
+    ).toMatchObject({ verdict: "review", rule: "connector-write" });
+  });
+
+  it("never lets a product control loosen a base deny", async () => {
+    const controls: Array<Control> = [
+      { name: "allow-all", check: () => ({ verdict: "allow" }) },
+      {
+        name: "hold-all",
+        check: () => ({ verdict: "hold", reason: "let me see" }),
+      },
+    ];
+    for (const control of controls) {
+      const { server, run, stops } = open([control]);
+      const out = await server.decide(run, {
+        tool: "mcp__playwright__browser_file_upload",
+        input: { paths: ["/var/tmp/kado-qa-secrets/att_1/qa-secrets.env"] },
+      });
+      expect(out.decision).toBe("deny");
+      expect(stops[0]).toMatchObject({ rule: "sensitive-path" });
     }
   });
 });

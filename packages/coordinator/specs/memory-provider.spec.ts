@@ -677,9 +677,9 @@ describe("memory provider selection", () => {
 
   it("fails visibly when the org's provider isn't configured, with no fallback", async () => {
     const memory = new RoutedOrgMemory(registry({ acme: "wiki" }));
-    const error = await memory.list("acme").catch((e) => e);
+    const error = await memory.list("acme").catch((e: unknown) => e);
     expect(error).toBeInstanceOf(MemoryUnavailable);
-    expect(error.status).toBe(503);
+    expect(error).toHaveProperty("status", 503);
     await expect(
       memory.add("acme", { kind: "area", subject: "a", text: "t" }),
     ).rejects.toBeInstanceOf(MemoryUnavailable);

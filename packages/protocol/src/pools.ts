@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { ModelTier, TierModels } from "./models";
-import { PoolImage, RoleName } from "./roles";
+import { TierModels } from "./models";
+import { ModelSize, PoolImage, RoleName } from "./roles";
 
 /**
  * A worker pool: the containers that work for one or more owners, isolated
@@ -97,7 +97,7 @@ export const PoolSettings = z
      */
     orgImages: z.boolean().optional(),
     /** The largest tier this pool runs, whatever a request asks for. */
-    maxTier: ModelTier.optional(),
+    maxTier: ModelSize.optional(),
     /**
      * A container image for this pool's workers instead of Kado's, for needs
      * too heavy for setup scripts (a GPU toolkit, a large SDK). Build it FROM

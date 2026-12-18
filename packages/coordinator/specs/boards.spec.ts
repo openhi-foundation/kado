@@ -1,3 +1,4 @@
+import { ok } from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,28 +9,38 @@ import {
   PoolSettings,
 } from "@kado/protocol";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { z } from "zod";
 import {
   boardNotes,
+  BoardRecord,
   boardStateOf,
   branchName,
   branchType,
   conventionalType,
   Coordinator,
+  CoordinatorError,
   createDocumentClient,
   createTable,
   currentIteration,
+  evaluateRules,
   FileArtifactStore,
+  GitHubApp,
   GitHubBoards,
   GitHubDeliveryTarget,
+  GitHubError,
   GitHubIntegration,
+  HoldRecord,
   LOCAL_AWS_CONFIG,
   startDynamoDbLocal,
-  applyRules,
-  type ChatModel,
-  type CreateTaskInput,
-  type DynamoDbLocal,
-  type GitHubApp,
 } from "../src";
+import type {
+  ChatModel,
+  CreateTaskInput,
+  DynamoDbLocal,
+  OutboxRecord,
+} from "../src";
+import { REPLENISH_MARKER } from "../src/checkins/pm";
+import { runReplenishSweep } from "../src/lambda/recovery";
 
 let dynamo: DynamoDbLocal;
 let tableCount = 0;
@@ -66,6 +77,56 @@ const ITERATIONS = [
   { id: "I_80", startDate: "2026-11-02", duration: 14 },
 ];
 
+const isHistory = (method: string, path: string) =>
+  method === "GET" && /\/(comments|reviews|compare\/.*)(\?|$)/.test(path);
+const boardApp = () =>
+  new GitHubApp({
+    appId: "1",
+    privateKey: "unused",
+    webhookSecret: "unused",
+    accountLogin: "kado",
+    appSlug: "kado-bot",
+  });
+
+const commentBody = z.strictObject({ body: z.string() });
+
+const cardIds = z.array(z.string());
+const fieldValue = (name: string | undefined) => ({
+  node: { fieldValueByName: name ? { name } : null },
+});
+
+const boardItems = (query: string, variables: Record<string, unknown>) => {
+  if (query.includes("repositoryOwner")) {
+    return {
+      repositoryOwner:
+        variables.number === 1
+          ? { projectV2: { id: "P_1", fields: FIELDS } }
+          : { projectV2: null },
+    };
+  }
+  if (query.includes("items(first")) {
+    return {
+      node: {
+        items: {
+          // Five cards; one is on an issue this installation can't see.
+          totalCount: 5,
+          nodes: [
+            { id: "PVTI_a", content: { __typename: "Issue", id: "I_a" } },
+            {
+              id: "PVTI_b",
+              content: { __typename: "PullRequest", id: "PR_b" },
+            },
+            { id: "PVTI_c", content: { __typename: "DraftIssue" } },
+            { id: "PVTI_d", content: null },
+          ],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        },
+      },
+    };
+  }
+  throw new Error(`unexpected query ${query.slice(0, 40)}`);
+};
+
 /** The parts of the App boards use, answering GraphQL from canned data. */
 const fakeApp = (
   opts: { sprint?: string; failMoves?: boolean; refuseAccount?: boolean } = {},
@@ -76,18 +137,50 @@ const fakeApp = (
     variables: Record<string, unknown>;
   }> = [];
   /** Card columns by item id, issue assignees, and REST calls made. */
+  const rest: Array<{ method: string; path: string; body?: unknown }> = [];
+  const labels: Array<string> = [];
+  const created: Array<unknown> = [];
   const github = {
     columns: new Map<string, string>(),
     failColumns: false,
     assignees: ["kado"],
-    labels: [] as Array<string>,
+    labels,
     /** Issues the ready-column sweep reads by card id. */
     cards: new Map<string, Record<string, unknown>>(),
-    rest: [] as Array<{ method: string; path: string; body?: unknown }>,
+    rest,
     /** Labels created in the repository. */
-    created: [] as Array<unknown>,
+    created,
   };
-  const app = {
+  const app = boardApp();
+  const fieldQuery = (query: string, variables: Record<string, unknown>) => {
+    if (query.includes("configuration")) {
+      return {
+        item: {
+          fieldValueByName: opts.sprint ? { iterationId: opts.sprint } : null,
+        },
+        field: { configuration: { iterations: ITERATIONS } },
+      };
+    }
+    if (github.failColumns) {
+      throw new Error("graphql: forbidden");
+    }
+    return fieldValue(github.columns.get(String(variables.item)));
+  };
+  const projectQuery = (query: string, variables: Record<string, unknown>) => {
+    if (query.includes("node(id: $field)") && !query.includes("item:")) {
+      return { node: { options: FIELDS.nodes[0].options } };
+    }
+    if (query.includes("updateProjectV2ItemFieldValue")) {
+      if (opts.failMoves) {
+        throw new Error("graphql: forbidden");
+      }
+      return {
+        updateProjectV2ItemFieldValue: { projectV2Item: { id: "x" } },
+      };
+    }
+    return boardItems(query, variables);
+  };
+  Object.assign(app, {
     installationFor: async (owner: string) => (owner === "acme" ? 7 : 9),
     graphql: async (
       installationId: number,
@@ -97,65 +190,15 @@ const fakeApp = (
       calls.push({ installationId, query, variables });
       if (query.includes("nodes(ids")) {
         return {
-          nodes: (variables.ids as Array<string>).map(
-            (id) => github.cards.get(id) ?? null,
-          ),
+          nodes: cardIds
+            .parse(variables.ids)
+            .map((id) => github.cards.get(id) ?? null),
         };
-      }
-      if (query.includes("repositoryOwner")) {
-        return {
-          repositoryOwner:
-            variables.number === 1
-              ? { projectV2: { id: "P_1", fields: FIELDS } }
-              : { projectV2: null },
-        };
-      }
-      if (query.includes("items(first")) {
-        return {
-          node: {
-            items: {
-              // Five cards; one is on an issue this installation can't see.
-              totalCount: 5,
-              nodes: [
-                { id: "PVTI_a", content: { __typename: "Issue", id: "I_a" } },
-                {
-                  id: "PVTI_b",
-                  content: { __typename: "PullRequest", id: "PR_b" },
-                },
-                { id: "PVTI_c", content: { __typename: "DraftIssue" } },
-                { id: "PVTI_d", content: null },
-              ],
-              pageInfo: { hasNextPage: false, endCursor: null },
-            },
-          },
-        };
-      }
-      if (
-        query.includes("fieldValueByName") &&
-        !query.includes("configuration")
-      ) {
-        if (github.failColumns) throw new Error("graphql: forbidden");
-        const name = github.columns.get(String(variables.item));
-        return { node: { fieldValueByName: name ? { name } : null } };
       }
       if (query.includes("fieldValueByName")) {
-        return {
-          item: {
-            fieldValueByName: opts.sprint ? { iterationId: opts.sprint } : null,
-          },
-          field: { configuration: { iterations: ITERATIONS } },
-        };
+        return fieldQuery(query, variables);
       }
-      if (query.includes("node(id: $field)") && !query.includes("item:")) {
-        return { node: { options: FIELDS.nodes[0].options } };
-      }
-      if (query.includes("updateProjectV2ItemFieldValue")) {
-        if (opts.failMoves) throw new Error("graphql: forbidden");
-        return {
-          updateProjectV2ItemFieldValue: { projectV2Item: { id: "x" } },
-        };
-      }
-      throw new Error(`unexpected query ${query.slice(0, 40)}`);
+      return projectQuery(query, variables);
     },
     /** The account's token: calls are recorded with installation 0. */
     graphqlAs: async (
@@ -173,24 +216,20 @@ const fakeApp = (
     },
     serves: () => true,
     servesRepository: () => true,
-    botLogin: "kado-bot[bot]",
-    accountLogin: "kado",
     status: async () => 204,
     request: async (
-      _installationId: number,
-      method: string,
-      path: string,
-      body?: unknown,
+      ...[, method, path, body]: Parameters<GitHubApp["request"]>
     ) => {
       if (method === "POST" && path.endsWith("/labels")) {
         github.created.push(body);
         return {};
       }
       // Reading the conversation and branch history is not a write.
-      const history =
-        method === "GET" && /\/(comments|reviews|compare\/.*)(\?|$)/.test(path);
-      if (!history) github.rest.push({ method, path, body });
-      if (history) return [];
+      const history = isHistory(method, path);
+      if (history) {
+        return [];
+      }
+      github.rest.push({ method, path, body });
       if (method === "GET") {
         return {
           assignees: github.assignees.map((login) => ({ login })),
@@ -199,12 +238,15 @@ const fakeApp = (
       }
       return { id: 500 + github.rest.length };
     },
-  };
-  return { app: app as unknown as GitHubApp, calls, github };
+  });
+  return { app, calls, github };
 };
 
 const setup = async (
-  opts: Parameters<typeof fakeApp>[0] & { account?: boolean } = {},
+  opts: Parameters<typeof fakeApp>[0] & {
+    account?: boolean;
+    now?: () => Date;
+  } = {},
 ) => {
   const tableName = `kado-boards-${++tableCount}`;
   await createTable(dynamo.endpoint, tableName);
@@ -214,6 +256,7 @@ const setup = async (
       endpoint: dynamo.endpoint,
     }),
     tableName,
+    now: opts.now,
     artifacts: new FileArtifactStore(
       await mkdtemp(join(tmpdir(), "kado-art-")),
     ),
@@ -299,27 +342,92 @@ describe("board set", () => {
       "no project board acme/2",
     );
   });
+
+  it("validates replenish columns and resolves replenish.from options", async () => {
+    const { boards } = await setup();
+    await expect(
+      boards.set(
+        "acme/1",
+        settings({
+          replenish: { targetReadyCount: 2, from: ["Fridge"], mode: "auto" },
+        }),
+      ),
+    ).rejects.toThrow("needs at least one ready column");
+    await expect(
+      boards.set(
+        "acme/1",
+        settings({
+          ready: ["Icebox"],
+          replenish: { targetReadyCount: 2, from: ["Missing"], mode: "auto" },
+        }),
+      ),
+    ).rejects.toThrow('has no column "Missing"');
+    const saved = await boards.set(
+      "acme/1",
+      settings({
+        ready: ["Icebox"],
+        replenish: { targetReadyCount: 2, from: ["Fridge"], mode: "auto" },
+      }),
+    );
+    expect(saved.record.project.options.Fridge).toBe("O_fridge");
+    expect(saved.record.project.options.Icebox).toBe("O_ice");
+  });
+});
+
+const completedRun = async (assignmentId: string, answeredBy?: string) => {
+  const ctx = await setup();
+  const createdAt = "2026-01-01T00:00:00.000Z";
+  const taskId = "tsk_1";
+  const source = { kind: "github", deliveryId: "d1", context: {} };
+  const title = "Fix it";
+  ctx.coordinator.getAssignment = async () => ({
+    assignmentId,
+    taskId,
+    title,
+    instructions: title,
+    kind: "code",
+    repository: "acme/app",
+    baseRef: "main",
+    requiredCapabilities: [],
+    generation: 1,
+    state: "succeeded",
+    answeredBy,
+    source,
+    createdAt,
+    updatedAt: createdAt,
+  });
+  ctx.coordinator.getTask = async () => ({
+    taskId,
+    title,
+    source,
+    assignmentIds: [assignmentId],
+    createdAt,
+    statusCommentId: "5",
+  });
+  return ctx;
+};
+
+const itemEvent = (action: string, project = "P_1") => ({
+  action,
+  projects_v2_item: {
+    node_id: "PVTI_new",
+    project_node_id: project,
+    content_node_id: "I_new",
+  },
 });
 
 describe("card index", () => {
   it("follows item events on configured boards only", async () => {
     const { boards, coordinator } = await setup();
     await boards.set("acme/1", settings());
-    const event = (action: string, project = "P_1") => ({
-      action,
-      projects_v2_item: {
-        node_id: "PVTI_new",
-        project_node_id: project,
-        content_node_id: "I_new",
-      },
-    });
-    await boards.onItemEvent(event("created", "P_other"));
+
+    await boards.onItemEvent(itemEvent("created", "P_other"));
     expect(await coordinator.boardItems("I_new")).toEqual([]);
-    await boards.onItemEvent(event("created"));
+    await boards.onItemEvent(itemEvent("created"));
     expect(await coordinator.boardItems("I_new")).toMatchObject([
       { board: "acme/1", itemId: "PVTI_new" },
     ]);
-    await boards.onItemEvent(event("deleted"));
+    await boards.onItemEvent(itemEvent("deleted"));
     expect(await coordinator.boardItems("I_new")).toEqual([]);
   });
 
@@ -542,26 +650,18 @@ describe("moving cards", () => {
   it("ignores a late record for an assignment that already finished", async () => {
     const requests: Array<string> = [];
     const moved: Array<string> = [];
-    const app = {
-      servesRepository: () => true,
+    const { app, coordinator, boards } = await completedRun("asg_1");
+    Object.assign(app, {
       request: async (_id: number, method: string, path: string) => {
         requests.push(`${method} ${path}`);
         return { id: 1 };
       },
-    } as unknown as GitHubApp;
-    const coordinator = {
-      getAssignment: async () => ({
-        assignmentId: "asg_1",
-        state: "succeeded",
-      }),
-      getTask: async () => ({ statusCommentId: "5" }),
-    } as unknown as Coordinator;
-    const boards = {
-      move: async (_id: string, state: string) => {
-        moved.push(state);
-      },
-      blockedLabel: async () => undefined,
-    } as unknown as GitHubBoards;
+    });
+    boards.move = async (_id, state) => {
+      moved.push(state);
+      return [];
+    };
+    boards.blockedLabel = async () => undefined;
     const target = new GitHubDeliveryTarget(
       app,
       coordinator,
@@ -573,7 +673,9 @@ describe("moving cards", () => {
       taskId: "tsk_1",
       assignmentId: "asg_1",
       state: "running",
+      createdAt: "2026-01-01T00:00:00.000Z",
       source: {
+        deliveryId: "d1",
         kind: "github",
         context: {
           installationId: 1,
@@ -584,49 +686,35 @@ describe("moving cards", () => {
           defaultBranch: "main",
         },
       },
-    } as never);
+    });
     expect(requests).toEqual([]);
     expect(moved).toEqual([]);
   });
 
   it("replies in the thread to whoever answered, once, when the run finishes", async () => {
     const posted: Array<{ method: string; path: string; body?: unknown }> = [];
-    const app = {
-      servesRepository: () => true,
-      accountLogin: "kado",
+    const { app, coordinator } = await completedRun("asg_2", "kay");
+    Object.assign(app, {
       request: async (
-        _id: number,
-        method: string,
-        path: string,
-        body?: unknown,
+        ...[, method, path, body]: Parameters<GitHubApp["request"]>
       ) => {
         posted.push({ method, path, body });
         return { id: 1 };
       },
-    } as unknown as GitHubApp;
-    const claimed = new Set<string>();
-    const coordinator = {
-      getAssignment: async () => ({
-        assignmentId: "asg_2",
-        state: "succeeded",
-        answeredBy: "kay",
-        source: { context: {} },
-      }),
-      getTask: async () => ({ statusCommentId: "5" }),
-      claimEvent: async (_s: string, id: string) =>
-        claimed.has(id) ? false : (claimed.add(id), true),
-    } as unknown as Coordinator;
+    });
     const target = new GitHubDeliveryTarget(
       app,
       coordinator,
       new FileArtifactStore(await mkdtemp(join(tmpdir(), "kado-art-"))),
     );
-    const record = {
+    const record: OutboxRecord = {
       outboxId: "obx_2",
       taskId: "tsk_1",
       assignmentId: "asg_2",
       state: "succeeded",
+      createdAt: "2026-01-01T00:00:00.000Z",
       source: {
+        deliveryId: "d1",
         kind: "github",
         context: {
           installationId: 1,
@@ -636,7 +724,7 @@ describe("moving cards", () => {
           defaultBranch: "main",
         },
       },
-    } as never;
+    };
     await target.deliver(record);
     await target.deliver(record);
     const replies = posted.filter(
@@ -644,7 +732,7 @@ describe("moving cards", () => {
         r.method === "POST" && r.path === "/repos/acme/app/issues/3/comments",
     );
     expect(replies).toHaveLength(1);
-    const body = (replies[0].body as { body: string }).body;
+    const { body } = commentBody.parse(replies[0].body);
     expect(body).toStartWith("@kay thanks, I carried on with your answer.");
     expect(body).toContain("Done, no changes were needed.");
     expect(body).not.toContain("kado:status");
@@ -653,11 +741,18 @@ describe("moving cards", () => {
   it("maps delivery states to board states", () => {
     expect(boardStateOf("queued")).toBe("queued");
     expect(boardStateOf("running")).toBe("working");
+    // A pinned map without a Working column moves no card there.
+    expect(boardStateOf("running", undefined, { cards: { review: "5" } })).toBe(
+      undefined,
+    );
+    expect(boardStateOf("failed", undefined, { cards: { review: "5" } })).toBe(
+      undefined,
+    );
     // A new PR goes where its validation phase says.
     expect(boardStateOf("succeeded", "draft_checks")).toBe("working");
     expect(boardStateOf("succeeded", "unconfigured")).toBe("working");
     expect(boardStateOf("succeeded", "unvalidated")).toBe("review");
-    expect(boardStateOf("succeeded")).toBe("stuck");
+    expect(boardStateOf("succeeded")).toBe("testing");
     expect(boardStateOf("failed", "draft_checks")).toBe("stuck");
     expect(boardStateOf("canceled")).toBeUndefined();
   });
@@ -669,36 +764,39 @@ describe("moving cards", () => {
   });
 });
 
-describe("instructions", () => {
-  const assigned = (nodeId: string) => ({
-    source: "github",
-    deliveryId: `d-${nodeId}`,
-    receivedAt: "t",
-    payload: {
-      event: "issues",
-      body: {
-        action: "assigned",
-        installation: { id: 1 },
-        repository: {
-          id: 1,
-          name: "app",
-          full_name: "acme/app",
-          default_branch: "main",
-          owner: { login: "acme", type: "Organization" },
-        },
-        sender: { login: "dana" },
-        assignee: { login: "kado" },
-        issue: {
-          node_id: nodeId,
-          number: 3,
-          title: "Fix it",
-          body: "Details",
-          html_url: "https://github.com/acme/app/issues/3",
-        },
+const issueEvent = (action: string, deliveryId: string, nodeId = "I_a") => ({
+  source: "github",
+  deliveryId,
+  receivedAt: "t",
+  payload: {
+    event: "issues",
+    body: {
+      action,
+      installation: { id: 1 },
+      repository: {
+        id: 1,
+        name: "app",
+        full_name: "acme/app",
+        default_branch: "main",
+        owner: { login: "acme", type: "Organization" },
+      },
+      sender: { login: "dana" },
+      assignee: { login: "kado" },
+      issue: {
+        node_id: nodeId,
+        number: 3,
+        title: "Fix it",
+        body: "Details",
+        html_url: "https://github.com/acme/app/issues/3",
       },
     },
-  });
+  },
+});
 
+const assignedIssue = (nodeId: string) =>
+  issueEvent("assigned", `d-${nodeId}`, nodeId);
+
+describe("instructions", () => {
   it("adds the self-check always and each board's notes and rules", async () => {
     const { boards, coordinator, app } = await setup();
     await boards.set(
@@ -720,20 +818,22 @@ describe("instructions", () => {
     await coordinator.putBoardItem("I_a", "other/4", "PVTI_x");
     const integration = new GitHubIntegration(app, "s", () => {}, boards);
 
-    const none = await integration.normalize(assigned("I_none"));
-    expect(none?.instructions).toContain("## Before you finish");
-    expect(none?.instructions).not.toContain("## Board");
-    expect(none?.source.context?.issueNodeId).toBe("I_none");
+    const none = await integration.normalize(assignedIssue("I_none"));
+    ok(none);
+    expect(none.instructions).toContain("## Before you finish");
+    expect(none.instructions).not.toContain("## Board");
+    expect(none.source.context?.issueNodeId).toBe("I_none");
 
-    const two = await integration.normalize(assigned("I_a"));
-    expect(two?.instructions).toContain("## Board acme/1");
-    expect(two?.instructions).toContain("Branch from main.");
-    expect(two?.instructions).toContain("existing labels");
-    expect(two?.instructions).toContain(
+    const two = await integration.normalize(assignedIssue("I_a"));
+    ok(two, "Expected two-board task");
+    expect(two.instructions).toContain("## Board acme/1");
+    expect(two.instructions).toContain("Branch from main.");
+    expect(two.instructions).toContain("existing labels");
+    expect(two.instructions).toContain(
       "has an issue type when its organization defines",
     );
-    expect(two?.instructions).toContain("## Board other/4");
-    expect(two?.instructions).toContain("Second board.");
+    expect(two.instructions).toContain("## Board other/4");
+    expect(two.instructions).toContain("Second board.");
   });
 
   it("writes nothing for a board with no notes or rules beyond its heading", () => {
@@ -750,65 +850,249 @@ describe("instructions", () => {
   });
 });
 
-describe("ready columns", () => {
-  const issueEvent = (action: string, deliveryId: string) => ({
-    source: "github",
-    deliveryId,
-    receivedAt: "t",
+const reply = (text: string): ChatModel => ({
+  converse: async () => ({
+    message: { role: "assistant", content: [{ text }] },
+    stopReason: "end_turn",
+  }),
+});
+
+const assignedBy = (login: string) => ({
+  timelineItems: {
+    nodes: [
+      {
+        __typename: "AssignedEvent",
+        actor: { login, __typename: "User" },
+        assignee: { login: "kado" },
+      },
+    ],
+  },
+});
+
+/** A task on a card's issue, as an assignment makes it. */
+const forCard = (n: number): CreateTaskInput => ({
+  source: {
+    kind: "github",
+    deliveryId: `c${n}`,
+    context: {
+      owner: "acme",
+      repo: "app",
+      issueNumber: n,
+      conversation: `github:I_${n}`,
+    },
+  },
+  title: `Run ${n}`,
+  instructions: "do it",
+  repository: "acme/app",
+  baseRef: "main",
+});
+
+const qa = (n: number): CreateTaskInput => ({
+  ...forCard(n),
+  kind: "qa",
+  source: {
+    kind: "github",
+    deliveryId: `qa${n}`,
+    context: {
+      owner: "acme",
+      repo: "app",
+      issueNumber: n,
+      qaNodeId: `I_${n}`,
+    },
+  },
+});
+
+/** An issue as the sweep's card lookup returns it. */
+const readyCard = (
+  id: string,
+  number: number,
+  extra: Record<string, unknown> = {},
+) => ({
+  id,
+  number,
+  title: `Card ${number}`,
+  body: "Details",
+  url: `https://github.com/acme/app/issues/${number}`,
+  state: "OPEN",
+  author: { login: "kado-bot[bot]" },
+  labels: { nodes: [] },
+  assignees: { nodes: [{ login: "kado" }] },
+  repository: {
+    name: "app",
+    nameWithOwner: "acme/app",
+    defaultBranchRef: { name: "main" },
+    owner: { login: "acme" },
+  },
+  ...extra,
+});
+
+/** Kado's own work on another acme issue, still going. */
+const work = (
+  n: number,
+  extra: Record<string, string | number> = {},
+): CreateTaskInput => ({
+  source: {
+    kind: "github",
+    deliveryId: `w${n}`,
+    context: { owner: "acme", repo: "app", issueNumber: n, ...extra },
+  },
+  title: `Work ${n}`,
+  instructions: "do it",
+  repository: "acme/app",
+  baseRef: "main",
+});
+
+/** A member's comment on the issue that mentions Kado. */
+const mentioned = (deliveryId: string) => {
+  const event = issueEvent("created", deliveryId);
+  const { assignee: _assignee, issue, ...body } = event.payload.body;
+  return {
+    ...event,
+    payload: {
+      event: "issue_comment",
+      body: {
+        ...body,
+        issue: { ...issue, state: "open" },
+        comment: { id: 77, body: "@kado please change the label" },
+      },
+    },
+  };
+};
+
+/** An issues event with other details, as GitHub sends it. */
+const issueWith = (
+  action: string,
+  deliveryId: string,
+  extra: {
+    label?: string;
+    labels?: Array<string>;
+    assignees?: Array<string>;
+    body?: string;
+    sender?: string;
+  } = {},
+) => {
+  const event = issueEvent(action, deliveryId);
+  const { assignee: _assignee, issue, ...body } = event.payload.body;
+  const { labels, assignees, sender } = {
+    labels: [],
+    assignees: [],
+    sender: "dana",
+    ...extra,
+  };
+  return {
+    ...event,
     payload: {
       event: "issues",
       body: {
-        action,
-        installation: { id: 1 },
-        repository: {
-          id: 1,
-          name: "app",
-          full_name: "acme/app",
-          default_branch: "main",
-          owner: { login: "acme", type: "Organization" },
-        },
-        sender: { login: "dana" },
-        assignee: { login: "kado" },
+        ...body,
+        sender: { login: sender },
+        ...(extra.label && { label: { name: extra.label } }),
         issue: {
-          node_id: "I_a",
-          number: 3,
-          title: "Fix it",
-          body: "Details",
-          html_url: "https://github.com/acme/app/issues/3",
+          ...issue,
+          state: "open",
+          body: extra.body || issue.body,
+          labels: labels.map((name) => ({ name })),
+          assignees: assignees.map((login) => ({ login })),
         },
       },
     },
-  });
-  const cardMoved = (deliveryId: string) => ({
-    source: "github",
-    deliveryId,
-    receivedAt: "t",
-    payload: {
-      event: "projects_v2_item",
-      body: {
-        action: "edited",
-        organization: { login: "acme" },
-        projects_v2_item: {
-          node_id: "PVTI_a",
-          project_node_id: "P_1",
-          content_node_id: "I_a",
-        },
-      },
-    },
-  });
-
-  const gated = async () => {
-    const ctx = await setup();
-    await ctx.boards.set("acme/1", settings({ ready: ["Icebox"] }));
-    const integration = new GitHubIntegration(
-      ctx.app,
-      "s",
-      (line) => ctx.logs.push(line),
-      ctx.boards,
-    );
-    return { ...ctx, integration };
   };
+};
 
+const reopened = (assignees: Array<string>, deliveryId: string) => {
+  const event = issueEvent("reopened", deliveryId);
+  const { assignee: _assignee, issue, ...body } = event.payload.body;
+  return {
+    ...event,
+    payload: {
+      event: "issues",
+      body: {
+        ...body,
+        issue: {
+          ...issue,
+          state: "open",
+          assignees: assignees.map((login) => ({ login })),
+        },
+      },
+    },
+  };
+};
+
+const gated = async (now?: () => Date) => {
+  const ctx = await setup({ now });
+  await ctx.boards.set("acme/1", settings({ ready: ["Icebox"] }));
+  const integration = new GitHubIntegration(
+    ctx.app,
+    "s",
+    (line) => ctx.logs.push(line),
+    ctx.boards,
+  );
+  return { ...ctx, integration };
+};
+
+const cardMoved = (deliveryId: string) => ({
+  source: "github",
+  deliveryId,
+  receivedAt: "t",
+  payload: {
+    event: "projects_v2_item",
+    body: {
+      action: "edited",
+      organization: { login: "acme" },
+      projects_v2_item: {
+        node_id: "PVTI_a",
+        project_node_id: "P_1",
+        content_node_id: "I_a",
+      },
+    },
+  },
+});
+
+/** Like `gated`, with the coordinator the sweep reads tasks from. */
+const withCoordinator = async (now?: () => Date) => {
+  const ctx = await gated(now);
+  const integration = new GitHubIntegration(
+    ctx.app,
+    "s",
+    (line) => ctx.logs.push(line),
+    ctx.boards,
+    undefined,
+    undefined,
+    undefined,
+    ctx.coordinator,
+  );
+  return { ...ctx, integration };
+};
+
+const withPool = async (slots: number) => {
+  const ctx = await withCoordinator();
+  await ctx.coordinator.pools.put(
+    "p",
+    PoolSettings.parse({ mode: "on-demand", slots }),
+  );
+  await ctx.coordinator.pools.assignOwner("acme", "p");
+  return ctx;
+};
+
+/** Cards in the Icebox that the sweep reads, each with its item id. */
+const iced = async (
+  ctx: Awaited<ReturnType<typeof gated>>,
+  ...cards: Array<Record<string, unknown>>
+) => {
+  for (const card of cards) {
+    const n = String(card.number);
+    ctx.github.cards.set(String(card.id), card);
+    ctx.github.columns.set(`PVTI_${n}`, "Icebox");
+    await ctx.coordinator.putBoardItem(
+      String(card.id),
+      "acme/1",
+      `PVTI_${n}`,
+      "Icebox",
+    );
+  }
+};
+
+describe("ready columns", () => {
   it("refuses a ready column the field doesn't have", async () => {
     const { boards } = await setup();
     await expect(
@@ -828,17 +1112,7 @@ describe("ready columns", () => {
   it("starts again when an issue is reopened with Kado still assigned", async () => {
     const { integration, github } = await gated();
     github.columns.set("PVTI_a", "Icebox");
-    const reopened = (assignees: Array<string>, deliveryId: string) => {
-      const event = issueEvent("reopened", deliveryId);
-      const body = event.payload.body as Record<string, unknown>;
-      delete body.assignee;
-      body.issue = {
-        ...(body.issue as object),
-        state: "open",
-        assignees: assignees.map((login) => ({ login })),
-      };
-      return event;
-    };
+
     expect(
       await integration.normalize(reopened(["dana"], "r1")),
     ).toBeUndefined();
@@ -847,33 +1121,6 @@ describe("ready columns", () => {
     ).toBeDefined();
     expect(github.rest).toEqual([]);
   });
-
-  /** An issues event with other details, as GitHub sends it. */
-  const issueWith = (
-    action: string,
-    deliveryId: string,
-    extra: {
-      label?: string;
-      labels?: Array<string>;
-      assignees?: Array<string>;
-      body?: string;
-      sender?: string;
-    } = {},
-  ) => {
-    const event = issueEvent(action, deliveryId);
-    const body = event.payload.body as Record<string, unknown>;
-    delete body.assignee;
-    if (extra.label) body.label = { name: extra.label };
-    if (extra.sender) body.sender = { login: extra.sender };
-    body.issue = {
-      ...(body.issue as object),
-      state: "open",
-      ...(extra.body ? { body: extra.body } : {}),
-      labels: (extra.labels ?? []).map((name) => ({ name })),
-      assignees: (extra.assignees ?? []).map((login) => ({ login })),
-    };
-    return event;
-  };
 
   it("starts when the kado label is added, and makes the label once", async () => {
     const { integration, github } = await gated();
@@ -934,8 +1181,7 @@ describe("ready columns", () => {
   it("ignores and logs a label added by a non-member", async () => {
     const { integration, github, logs, app } = await gated();
     github.columns.set("PVTI_a", "Icebox");
-    (app as unknown as { status: () => Promise<number> }).status = async () =>
-      404;
+    app.status = async () => 404;
     expect(
       await integration.normalize(
         issueWith("labeled", "l1", {
@@ -986,6 +1232,29 @@ describe("ready columns", () => {
     ).toBeUndefined();
   });
 
+  it("ignores a replayed opening mention without steering or replying", async () => {
+    const { integration, github, coordinator, logs } = await withCoordinator();
+    github.columns.set("PVTI_a", "Icebox");
+    const opened = issueWith("opened", "o1", {
+      body: "@kado please fix the login",
+    });
+    const request = await integration.normalize(opened);
+    ok(request);
+    const task = await coordinator.createTask(request);
+
+    expect(await integration.normalize(opened)).toBeUndefined();
+    expect(logs).toContainEqual(
+      expect.objectContaining({
+        msg: "kado.github_ignored",
+        reason: "issue already has a task",
+      }),
+    );
+    const assignment = await coordinator.getAssignment(task.assignmentId);
+    ok(assignment);
+    expect(assignment.steering).toBeUndefined();
+    expect(github.rest).toEqual([]);
+  });
+
   it("starts one task when both the label and the assignment ask", async () => {
     const { integration, github, coordinator } = await gated();
     github.columns.set("PVTI_a", "Fridge");
@@ -1007,7 +1276,7 @@ describe("ready columns", () => {
     const opened = issueWith("opened", "o1", {
       body: "@kado please fix the login",
     });
-    (opened.payload.body.issue as { node_id: string }).node_id = "I_new";
+    opened.payload.body.issue.node_id = "I_new";
     expect(await integration.normalize(opened)).toBeUndefined();
     expect(await coordinator.getHold("I_new")).toMatchObject({
       reason: "settling",
@@ -1025,9 +1294,11 @@ describe("ready columns", () => {
     ]);
     expect(byLabel).toBeDefined();
     expect(byAssign).toBeDefined();
+    ok(byLabel);
+    ok(byAssign);
     const made = await Promise.all([
-      coordinator.createTask(byLabel!),
-      coordinator.createTask(byAssign!),
+      coordinator.createTask(byLabel),
+      coordinator.createTask(byAssign),
     ]);
     expect(made.filter((m) => !m.duplicate)).toHaveLength(1);
     expect(made[0].taskId).toBe(made[1].taskId);
@@ -1063,20 +1334,6 @@ describe("ready columns", () => {
     expect(await integration.normalize(cardMoved("m3"))).toBeUndefined();
   });
 
-  /** A member's comment on the issue that mentions Kado. */
-  const mentioned = (deliveryId: string) => {
-    const event = issueEvent("created", deliveryId);
-    const payload = event.payload as unknown as {
-      event: string;
-      body: Record<string, unknown>;
-    };
-    payload.event = "issue_comment";
-    delete payload.body.assignee;
-    payload.body.issue = { ...(payload.body.issue as object), state: "open" };
-    payload.body.comment = { id: 77, body: "@kado please change the label" };
-    return event;
-  };
-
   it("starts a mentioned card in a column that isn't ready, without moving it", async () => {
     const { integration, github, coordinator, calls } = await gated();
     for (const column of ["Testing", "Fridge"]) {
@@ -1110,7 +1367,7 @@ describe("ready columns", () => {
     const { integration, github, coordinator } = await gated();
     // Assigned before it was added to the board: no card yet.
     const assigned = issueEvent("assigned", "d1");
-    (assigned.payload.body.issue as { node_id: string }).node_id = "I_new";
+    assigned.payload.body.issue.node_id = "I_new";
     expect(await integration.normalize(assigned)).toBeUndefined();
     expect(await coordinator.getHold("I_new")).toMatchObject({
       reason: "settling",
@@ -1137,40 +1394,6 @@ describe("ready columns", () => {
     expect(await coordinator.getHold("I_a")).toBeUndefined();
   });
 
-  /** Kado's own work on another acme issue, still going. */
-  const work = (n: number, extra: Record<string, unknown> = {}) =>
-    ({
-      source: {
-        kind: "github",
-        deliveryId: `w${n}`,
-        context: { owner: "acme", repo: "app", issueNumber: n, ...extra },
-      },
-      title: `Work ${n}`,
-      instructions: "do it",
-      repository: "acme/app",
-      baseRef: "main",
-    }) as CreateTaskInput;
-
-  const withPool = async (slots: number) => {
-    const ctx = await gated();
-    await ctx.coordinator.putPool(
-      "p",
-      PoolSettings.parse({ mode: "on-demand", slots }),
-    );
-    await ctx.coordinator.assignOwner("acme", "p");
-    const integration = new GitHubIntegration(
-      ctx.app,
-      "s",
-      (line) => ctx.logs.push(line),
-      ctx.boards,
-      undefined,
-      undefined,
-      undefined,
-      ctx.coordinator,
-    );
-    return { ...ctx, integration };
-  };
-
   it("counts issue work running, queued or paused on a question, two cards for each worker", async () => {
     const { coordinator } = await withPool(2);
     await coordinator.createTask(work(1));
@@ -1184,8 +1407,11 @@ describe("ready columns", () => {
     await coordinator.createTask(work(3, { followUp: 1 }));
     await coordinator.createTask(work(4, { pullNumber: 9, review: 1 }));
     await coordinator.createTask(work(5, { owner: "other" }));
-    expect(await coordinator.drinking("acme")).toEqual({ used: 2, limit: 4 });
-    expect(await coordinator.drinking("nobody")).toBeUndefined();
+    expect(await coordinator.pools.drinking("acme")).toEqual({
+      used: 2,
+      limit: 4,
+    });
+    expect(await coordinator.pools.drinking("nobody")).toBeUndefined();
   });
 
   it("frees a paused card's place when the board moves blocked cards out", async () => {
@@ -1199,8 +1425,11 @@ describe("ready columns", () => {
       question: "Which one?",
       hasSession: false,
     });
-    expect(await coordinator.movesBlockedCards("acme")).toBe(false);
-    expect(await coordinator.drinking("acme")).toEqual({ used: 2, limit: 4 });
+    expect(await coordinator.pools.movesBlockedCards("acme")).toBe(false);
+    expect(await coordinator.pools.drinking("acme")).toEqual({
+      used: 2,
+      limit: 4,
+    });
 
     await boards.set(
       "acme/1",
@@ -1209,10 +1438,13 @@ describe("ready columns", () => {
         columns: { working: "Doing", review: "Review", blocked: "Review" },
       }),
     );
-    expect(await coordinator.movesBlockedCards("acme")).toBe(true);
-    expect(await coordinator.movesBlockedCards("other")).toBe(false);
+    expect(await coordinator.pools.movesBlockedCards("acme")).toBe(true);
+    expect(await coordinator.pools.movesBlockedCards("other")).toBe(false);
     // Only the card still being worked counts; the paused one is blocked.
-    expect(await coordinator.drinking("acme")).toEqual({ used: 1, limit: 4 });
+    expect(await coordinator.pools.drinking("acme")).toEqual({
+      used: 1,
+      limit: 4,
+    });
   });
 
   it("holds a ready card while the working column is full, and starts it once there's room", async () => {
@@ -1229,7 +1461,7 @@ describe("ready columns", () => {
     );
 
     // A second worker makes room.
-    await coordinator.putPool(
+    await coordinator.pools.put(
       "p",
       PoolSettings.parse({ mode: "on-demand", slots: 2 }),
     );
@@ -1237,83 +1469,6 @@ describe("ready columns", () => {
       title: "Fix it",
     });
   });
-
-  /** Like `gated`, with the coordinator the sweep reads tasks from. */
-  const withCoordinator = async () => {
-    const ctx = await gated();
-    const integration = new GitHubIntegration(
-      ctx.app,
-      "s",
-      (line) => ctx.logs.push(line),
-      ctx.boards,
-      undefined,
-      undefined,
-      undefined,
-      ctx.coordinator,
-    );
-    return { ...ctx, integration };
-  };
-
-  /** An issue as the sweep's card lookup returns it. */
-  const readyCard = (
-    id: string,
-    number: number,
-    extra: Record<string, unknown> = {},
-  ) => ({
-    id,
-    number,
-    title: `Card ${number}`,
-    body: "Details",
-    url: `https://github.com/acme/app/issues/${number}`,
-    state: "OPEN",
-    author: { login: "kado-bot[bot]" },
-    labels: { nodes: [] },
-    assignees: { nodes: [{ login: "kado" }] },
-    repository: {
-      name: "app",
-      nameWithOwner: "acme/app",
-      defaultBranchRef: { name: "main" },
-      owner: { login: "acme" },
-    },
-    ...extra,
-  });
-
-  /** Cards in the Icebox that the sweep reads, each with its item id. */
-  const iced = async (
-    ctx: Awaited<ReturnType<typeof gated>>,
-    ...cards: Array<Record<string, unknown>>
-  ) => {
-    for (const card of cards) {
-      const n = String(card.number);
-      ctx.github.cards.set(String(card.id), card);
-      ctx.github.columns.set(`PVTI_${n}`, "Icebox");
-      await ctx.coordinator.putBoardItem(
-        String(card.id),
-        "acme/1",
-        `PVTI_${n}`,
-        "Icebox",
-      );
-    }
-  };
-
-  /** A task on a card's issue, as an assignment makes it. */
-  const forCard = (n: number) =>
-    ({
-      source: {
-        kind: "github",
-        deliveryId: `c${n}`,
-        context: {
-          owner: "acme",
-          repo: "app",
-          issueNumber: n,
-          conversation: `github:I_${n}`,
-        },
-      },
-      title: `Run ${n}`,
-      instructions: "do it",
-      repository: "acme/app",
-      baseRef: "main",
-    }) as CreateTaskInput;
 
   it("queues an open card assigned to Kado in a ready column that nothing started, whoever filed it", async () => {
     const ctx = await withCoordinator();
@@ -1327,7 +1482,9 @@ describe("ready columns", () => {
       }),
     );
     const tasks = await ctx.integration.sweepReadyColumns();
-    expect(tasks.map((t) => t.title).sort()).toEqual(["Card 1", "Card 2"]);
+    expect(
+      tasks.map((t) => t.title).toSorted((a, b) => a.localeCompare(b)),
+    ).toEqual(["Card 1", "Card 2"]);
     expect(tasks[0].source.context).toMatchObject({
       owner: "acme",
       repo: "app",
@@ -1386,25 +1543,29 @@ describe("ready columns", () => {
   });
 
   it("queues a card moved back after its earlier run ended", async () => {
-    const ctx = await withCoordinator();
+    let now = Date.now();
+    const ctx = await withCoordinator(() => new Date(now));
     await iced(ctx, readyCard("I_1", 1));
+    now += 1000;
     const first = await ctx.coordinator.createTask(forCard(1));
     await ctx.coordinator.requestCancel(first.assignmentId);
     // Cancelled and left in the Icebox: not started again every sweep.
     expect(await ctx.integration.sweepReadyColumns()).toEqual([]);
     // Moved back in after the run ended.
-    await new Promise((r) => setTimeout(r, 5));
+    now += 1000;
     await ctx.coordinator.putBoardItem("I_1", "acme/1", "PVTI_1", "Fridge");
     await ctx.coordinator.putBoardItem("I_1", "acme/1", "PVTI_1", "Icebox");
     expect(await ctx.integration.sweepReadyColumns()).toHaveLength(1);
   });
 
   it("skips a cancelled card whose fields were edited without moving it", async () => {
-    const ctx = await withCoordinator();
+    let now = Date.now();
+    const ctx = await withCoordinator(() => new Date(now));
     await iced(ctx, readyCard("I_1", 1));
+    now += 1000;
     const first = await ctx.coordinator.createTask(forCard(1));
     await ctx.coordinator.requestCancel(first.assignmentId);
-    await new Promise((r) => setTimeout(r, 5));
+    now += 1000;
     // An edit event with no column change, and one that repeats the column.
     await ctx.coordinator.putBoardItem("I_1", "acme/1", "PVTI_1");
     await ctx.coordinator.putBoardItem("I_1", "acme/1", "PVTI_1", "Icebox");
@@ -1412,16 +1573,18 @@ describe("ready columns", () => {
   });
 
   it("goes by the newest move across a card's boards", async () => {
-    const ctx = await withCoordinator();
+    let now = Date.now();
+    const ctx = await withCoordinator(() => new Date(now));
     await iced(ctx, readyCard("I_1", 1));
     // A second board with the same card, its record older than the run.
     const [one] = await ctx.coordinator.listBoards();
     await ctx.coordinator.putBoard("acme/2", one.settings, one.project);
     await ctx.coordinator.putBoardItem("I_1", "acme/2", "PVTI_1b", "Icebox");
+    now += 1000;
     const first = await ctx.coordinator.createTask(forCard(1));
     await ctx.coordinator.requestCancel(first.assignmentId);
     expect(await ctx.integration.sweepReadyColumns()).toEqual([]);
-    await new Promise((r) => setTimeout(r, 5));
+    now += 1000;
     // Moved back on the first board only; acme/2's record is still the older.
     await ctx.coordinator.putBoardItem("I_1", "acme/1", "PVTI_1", "Fridge");
     await ctx.coordinator.putBoardItem("I_1", "acme/1", "PVTI_1", "Icebox");
@@ -1431,9 +1594,7 @@ describe("ready columns", () => {
   it("queues nothing for an organization at its monthly cap", async () => {
     const ctx = await withCoordinator();
     await iced(ctx, readyCard("I_1", 1));
-    (
-      ctx.coordinator as unknown as { budgetReached: () => unknown }
-    ).budgetReached = async () => ({ capped: true });
+    await ctx.coordinator.setMonthlyCap("acme", 0);
     expect(await ctx.integration.sweepReadyColumns()).toEqual([]);
   });
 
@@ -1451,21 +1612,7 @@ describe("ready columns", () => {
   it("skips a card with a QA run going or stopped on it", async () => {
     const ctx = await withCoordinator();
     await iced(ctx, readyCard("I_1", 1), readyCard("I_2", 2));
-    const qa = (n: number) =>
-      ({
-        ...forCard(n),
-        kind: "qa",
-        source: {
-          kind: "github",
-          deliveryId: `qa${n}`,
-          context: {
-            owner: "acme",
-            repo: "app",
-            issueNumber: n,
-            qaNodeId: `I_${n}`,
-          },
-        },
-      }) as CreateTaskInput;
+
     await ctx.coordinator.createTask(qa(1));
     const stopped = await ctx.coordinator.createTask(qa(2));
     await ctx.coordinator.requestCancel(stopped.assignmentId);
@@ -1480,45 +1627,33 @@ describe("ready columns", () => {
   it("runs a card for whoever assigned it, and skips one only a stranger filed", async () => {
     const ctx = await withCoordinator();
     const strangers = new Set(["mallory"]);
-    (
-      ctx.app as unknown as {
-        status: (...a: Array<unknown>) => Promise<number>;
-      }
-    ).status = async (...args) =>
-      strangers.has(String(args[2]).split("/").pop()!) ? 404 : 204;
-    const assigned = (login: string) => ({
-      timelineItems: {
-        nodes: [
-          {
-            __typename: "AssignedEvent",
-            actor: { login, __typename: "User" },
-            assignee: { login: "kado" },
-          },
-        ],
-      },
-    });
+    ctx.app.status = async (_id, _method, path) =>
+      strangers.has(path.split("/").pop() ?? "") ? 404 : 204;
+
     await iced(
       ctx,
       // Filed by an outsider, assigned by a member: the member's run.
       readyCard("I_1", 1, {
         author: { login: "mallory" },
         authorAssociation: "NONE",
-        ...assigned("dana"),
+        ...assignedBy("dana"),
       }),
       // Filed and assigned by an outsider: nobody to answer for it.
       readyCard("I_2", 2, {
         author: { login: "mallory" },
         authorAssociation: "NONE",
-        ...assigned("mallory"),
+        ...assignedBy("mallory"),
       }),
       // Filed by an outsider, no human on record: skipped.
       readyCard("I_3", 3, { author: { login: "mallory" } }),
       // Assigned by Kado's own bot on its own issue: Kado's.
-      readyCard("I_4", 4, assigned("kado-bot")),
+      readyCard("I_4", 4, assignedBy("kado-bot")),
     );
     const tasks = await ctx.integration.sweepReadyColumns();
     expect(
-      tasks.map((t) => [t.title, t.source.context?.requestedBy]).sort(),
+      tasks
+        .toSorted((a, b) => a.title.localeCompare(b.title))
+        .map((t) => [t.title, t.source.context?.requestedBy]),
     ).toEqual([
       ["Card 1", "dana"],
       ["Card 4", "kado"],
@@ -1548,7 +1683,7 @@ describe("ready columns", () => {
     const lookups = ctx.calls
       .slice(before)
       .filter((c) => c.query.includes("nodes(ids"))
-      .map((c) => (c.variables.ids as Array<string>).length);
+      .map((c) => cardIds.parse(c.variables.ids).length);
     expect(lookups.length).toBeGreaterThan(1);
     expect(Math.max(...lookups)).toBeLessThanOrEqual(100);
     // It stops looking once the room is full.
@@ -1589,10 +1724,13 @@ describe("ready columns", () => {
     const model: ChatModel = {
       converse: async ({ messages }) => {
         seen.push(JSON.stringify(messages));
-        if (answer instanceof Error) throw answer;
+        if (answer instanceof Error) {
+          throw answer;
+        }
         return {
           message: { role: "assistant", content: [{ text: answer }] },
-        } as never;
+          stopReason: "end_turn",
+        };
       },
     };
     const integration = new GitHubIntegration(
@@ -1628,35 +1766,51 @@ describe("ready columns", () => {
     });
     expect(seen.at(-1)).toContain("Labels: go");
 
-    // No answer: the ready columns decide.
+    // Model failure fails closed to unverified so board rules cannot be bypassed.
     answer = new Error("throttled");
     expect(
       await integration.normalize(issueEvent("assigned", "d2")),
     ).toBeUndefined();
     expect(await ctx.coordinator.getHold("I_a")).toMatchObject({
-      reason: "column",
+      reason: "unverified",
     });
   });
 
-  it("reads a rules answer, or gives none to fall back on", async () => {
-    const reply = (text: string): ChatModel => ({
-      converse: async () =>
-        ({ message: { role: "assistant", content: [{ text }] } }) as never,
-    });
+  it("reads a strict single JSON rules answer and rejects malformed replies", async () => {
     const c = {
       event: "assigned" as const,
       issue: { ref: "acme/app#3", title: "Fix it", labels: [] },
       boards: [{ name: "acme/1", ready: ["Icebox"], rules: "x" }],
     };
     expect(
-      await applyRules(reply('{"start": true, "reason": "ok"}'), c),
-    ).toEqual({ start: true, reason: "ok" });
-    expect(await applyRules(reply('{"start": false}'), c)).toMatchObject({
-      start: false,
-      say: "The board's rules say to wait, so I'm holding this.",
+      await evaluateRules(reply('{"start": true, "reason": "ok"}'), c),
+    ).toEqual({ ok: true, call: { start: true, reason: "ok" } });
+    expect(
+      await evaluateRules(
+        reply('```json\n{"start": true, "plan": true}\n```'),
+        c,
+      ),
+    ).toEqual({ ok: true, call: { start: true, reason: "", plan: true } });
+    expect(await evaluateRules(reply('{"start": false}'), c)).toMatchObject({
+      ok: true,
+      call: {
+        start: false,
+        say: "The board's rules say to wait, so I'm holding this.",
+      },
     });
-    expect(await applyRules(reply("sure, go ahead"), c)).toBeUndefined();
-    expect(await applyRules(undefined, c)).toBeUndefined();
+    expect(await evaluateRules(reply("sure, go ahead"), c)).toMatchObject({
+      ok: false,
+    });
+    expect(
+      await evaluateRules(reply('{"start": false}\n{"start": true}'), c),
+    ).toMatchObject({ ok: false });
+    expect(
+      await evaluateRules(reply('{"start": true, "plan": "true"}'), c),
+    ).toMatchObject({ ok: false });
+    expect(await evaluateRules(undefined, c)).toEqual({
+      ok: false,
+      error: "no_model",
+    });
   });
 
   it("holds when the board can't be read, and a later check releases it", async () => {
@@ -1713,13 +1867,13 @@ describe("ready columns", () => {
   });
 });
 
-describe("branch names", () => {
-  const vars = (title: string) => ({
-    title,
-    taskId: "tsk_0247c531d046a87b25c1",
-    attemptId: "att_fdb863eb209424afd24f",
-  });
+const vars = (title: string) => ({
+  title,
+  taskId: "tsk_0247c531d046a87b25c1",
+  attemptId: "att_fdb863eb209424afd24f",
+});
 
+describe("branch names", () => {
   it("takes the type and subject from a conventional title", () => {
     expect(
       branchName(
@@ -1753,6 +1907,48 @@ describe("branch names", () => {
   });
 });
 
+const repositoryEvent = (
+  id: string,
+  extra: {
+    labels?: Array<{ name: string }>;
+    title?: string;
+    body?: string;
+  } = {},
+) => ({
+  source: "github" as const,
+  deliveryId: id,
+  receivedAt: "t",
+  payload: {
+    event: "issues",
+    body: {
+      action: "assigned",
+      installation: { id: 1 },
+      repository: {
+        id: 1,
+        name: "app",
+        full_name: "acme/app",
+        default_branch: "main",
+        owner: { login: "acme", type: "Organization" },
+      },
+      sender: { login: "dana" },
+      assignee: { login: "kado" },
+      issue: {
+        number: 3,
+        title: "Fix it",
+        html_url: "https://github.com/acme/app/issues/3",
+        ...extra,
+      },
+    },
+  },
+});
+
+const designEvent = (id: string, body: string, labels: Array<string>) =>
+  repositoryEvent(id, {
+    title: "New pricing page",
+    body,
+    labels: labels.map((name) => ({ name })),
+  });
+
 describe("repository conventions", () => {
   it("targets the repository's base branch and passes on its notes", async () => {
     const { boards, coordinator, app } = await setup();
@@ -1764,40 +1960,18 @@ describe("repository conventions", () => {
       notes: "Use pnpm.",
     });
     const integration = new GitHubIntegration(app, "s", () => {}, boards);
-    const task = await integration.normalize({
-      source: "github",
-      deliveryId: "d1",
-      receivedAt: "t",
-      payload: {
-        event: "issues",
-        body: {
-          action: "assigned",
-          installation: { id: 1 },
-          repository: {
-            id: 1,
-            name: "app",
-            full_name: "acme/app",
-            default_branch: "main",
-            owner: { login: "acme", type: "Organization" },
-          },
-          sender: { login: "dana" },
-          assignee: { login: "kado" },
-          issue: {
-            number: 3,
-            title: "Fix it",
-            html_url: "https://github.com/acme/app/issues/3",
-          },
-        },
-      },
-    });
-    expect(task?.baseRef).toBe("develop");
-    expect(task?.source.context).toMatchObject({
+    const task = await integration.normalize(repositoryEvent("d1"));
+    ok(task, "Expected repository task");
+    expect(task.baseRef).toBe("develop");
+    expect(task.source.context).toMatchObject({
       defaultBranch: "develop",
       branchTemplate: "{type}/{slug}-{id}",
-      branchTypes: JSON.stringify({ fix: "fix", "*": "feat" }),
-      checks: JSON.stringify({ ready: [], draft: ["build"] }),
     });
-    expect(task?.instructions).toContain(
+    expect(task.source.branchTypes).toEqual({ fix: "fix", "*": "feat" });
+    expect(task.source.checks).toEqual({ ready: [], draft: ["build"] });
+    expect(task.source.context).not.toHaveProperty("checks");
+    expect(task.source.context).not.toHaveProperty("branchTypes");
+    expect(task.instructions).toContain(
       "## Repository conventions\n\nUse pnpm.",
     );
   });
@@ -1810,40 +1984,16 @@ describe("repository conventions", () => {
       plans: { labels: ["security"] },
     });
     const integration = new GitHubIntegration(app, "s", () => {}, boards);
-    const event = (id: string, labels: Array<{ name: string }>) => ({
-      source: "github" as const,
-      deliveryId: id,
-      receivedAt: "t",
-      payload: {
-        event: "issues",
-        body: {
-          action: "assigned",
-          installation: { id: 1 },
-          repository: {
-            id: 1,
-            name: "app",
-            full_name: "acme/app",
-            default_branch: "main",
-            owner: { login: "acme", type: "Organization" },
-          },
-          sender: { login: "dana" },
-          assignee: { login: "kado" },
-          issue: {
-            number: 3,
-            title: "Fix it",
-            html_url: "https://github.com/acme/app/issues/3",
-            labels,
-          },
-        },
-      },
-    });
+
     const stops = await integration.normalize(
-      event("d1", [{ name: "Security" }]),
+      repositoryEvent("d1", { labels: [{ name: "Security" }] }),
     );
     expect(stops?.instructions).toContain(PLAN_MARKER);
     expect(stops?.instructions).toContain("Plan for approval:");
     // Cards that don't match run as today.
-    const runs = await integration.normalize(event("d2", [{ name: "docs" }]));
+    const runs = await integration.normalize(
+      repositoryEvent("d2", { labels: [{ name: "docs" }] }),
+    );
     expect(runs?.instructions).not.toContain(PLAN_MARKER);
   });
 
@@ -1864,42 +2014,14 @@ describe("repository conventions", () => {
       undefined,
       coordinator,
     );
-    const event = (id: string, body: string, labels: Array<string>) => ({
-      source: "github" as const,
-      deliveryId: id,
-      receivedAt: "t",
-      payload: {
-        event: "issues",
-        body: {
-          action: "assigned",
-          installation: { id: 1 },
-          repository: {
-            id: 1,
-            name: "app",
-            full_name: "acme/app",
-            default_branch: "main",
-            owner: { login: "acme", type: "Organization" },
-          },
-          sender: { login: "dana" },
-          assignee: { login: "kado" },
-          issue: {
-            number: 3,
-            title: "New pricing page",
-            body,
-            html_url: "https://github.com/acme/app/issues/3",
-            labels: labels.map((name) => ({ name })),
-          },
-        },
-      },
-    });
     const options = await integration.normalize(
-      event("d1", "Make a pricing page.", ["role:designer"]),
+      designEvent("d1", "Make a pricing page.", ["role:designer"]),
     );
     expect(options?.instructions).toContain(PLAN_MARKER);
     expect(options?.instructions).toContain(DESIGN_MARKER);
     // A design on the ticket is built as it is, and so is any other role.
     const designed = await integration.normalize(
-      event(
+      designEvent(
         "d2",
         "Build https://www.figma.com/design/BqceeCQCkDBFmgdJsuhsLM/Pricing?node-id=1-2",
         ["role:designer"],
@@ -1907,34 +2029,828 @@ describe("repository conventions", () => {
     );
     expect(designed?.instructions).not.toContain(PLAN_MARKER);
     const engineer = await integration.normalize(
-      event("d3", "Make a pricing page.", []),
+      designEvent("d3", "Make a pricing page.", []),
     );
     expect(engineer?.instructions).not.toContain(DESIGN_MARKER);
   });
 
   it("asks for an approved plan when the board's rules say so", async () => {
-    const reply = (plan: boolean): ChatModel => ({
-      converse: async () =>
-        ({
-          message: {
-            role: "assistant",
-            content: [{ text: `{"start": true, "plan": ${plan}}` }],
-          },
-        }) as never,
-    });
     const c = {
       event: "assigned" as const,
       issue: { ref: "acme/app#3", title: "Fix it", labels: ["infra"] },
       boards: [{ name: "acme/1", ready: [], rules: "infra needs a plan" }],
     };
-    expect(await applyRules(reply(true), c)).toEqual({
-      start: true,
-      reason: "",
-      plan: true,
+    expect(
+      await evaluateRules(reply('{"start": true, "plan": true}'), c),
+    ).toEqual({
+      ok: true,
+      call: { start: true, reason: "", plan: true },
     });
-    expect(await applyRules(reply(false), c)).toEqual({
-      start: true,
-      reason: "",
+    expect(
+      await evaluateRules(reply('{"start": true, "plan": false}'), c),
+    ).toEqual({
+      ok: true,
+      call: { start: true, reason: "" },
+    });
+  });
+});
+
+describe("board replenishment sweep", () => {
+  const REPLENISH_FIELDS = {
+    nodes: [
+      {
+        __typename: "ProjectV2SingleSelectField",
+        id: "F_status",
+        name: "Status",
+        options: [
+          { id: "O_backlog", name: "Backlog" },
+          { id: "O_ready", name: "Ready" },
+          { id: "O_doing", name: "Doing" },
+          { id: "O_review", name: "Review" },
+          { id: "O_blocked", name: "Blocked" },
+        ],
+      },
+    ],
+  };
+
+  const setupReplenish = async (opts: {
+    replenish?: Record<string, unknown>;
+    slots?: number;
+    blockedBy?: Record<number, unknown>;
+    failStatus?: Record<string, number>;
+    failGraphql?: boolean;
+    account?: boolean;
+  }) => {
+    const tableName = `kado-replenish-${++tableCount}`;
+    await createTable(dynamo.endpoint, tableName);
+    const coordinator = new Coordinator({
+      client: createDocumentClient({
+        ...LOCAL_AWS_CONFIG,
+        endpoint: dynamo.endpoint,
+      }),
+      tableName,
+      artifacts: new FileArtifactStore(
+        await mkdtemp(join(tmpdir(), "kado-art-")),
+      ),
+    });
+    if (opts.slots !== undefined) {
+      await coordinator.pools.put(
+        "p",
+        PoolSettings.parse({ mode: "on-demand", slots: opts.slots }),
+      );
+      await coordinator.pools.assignOwner("acme", "p");
+    }
+    const columns = new Map<string, string>();
+    const cards = new Map<string, Record<string, unknown>>();
+    const mutations: Array<{ item: string; optionId: string }> = [];
+    const comments: Array<{ path: string; body: string }> = [];
+    const assignments: Array<{ path: string; assignees: Array<string> }> = [];
+    const logs: Array<Record<string, unknown>> = [];
+
+    const app = boardApp();
+    const cardQuery = (query: string, variables: Record<string, unknown>) => {
+      if (query.includes("nodes(ids")) {
+        if (opts.failGraphql) {
+          throw new GitHubError(502, "graphql transient error");
+        }
+        return {
+          nodes: cardIds
+            .parse(variables.ids)
+            .map((id) => cards.get(id) ?? null),
+        };
+      }
+      if (query.includes("fieldValueByName")) {
+        return fieldValue(columns.get(String(variables.item)));
+      }
+      throw new Error(`unexpected query ${query.slice(0, 40)}`);
+    };
+    const updateColumn = (variables: Record<string, unknown>) => {
+      const item = String(variables.item);
+      const { singleSelectOptionId: optionId } = z
+        .strictObject({ singleSelectOptionId: z.string() })
+        .parse(variables.value);
+      const opt = REPLENISH_FIELDS.nodes[0].options.find(
+        (o) => o.id === optionId,
+      );
+      if (opt) {
+        columns.set(item, opt.name);
+      }
+      mutations.push({ item, optionId });
+      return {
+        updateProjectV2ItemFieldValue: { projectV2Item: { id: item } },
+      };
+    };
+    const failures = opts.failStatus ?? {};
+    const dependencies = (path: string) => {
+      const match = /\/issues\/(\d+)\/dependencies\/blocked_by/.exec(path);
+      return opts.blockedBy?.[Number(match?.[1] ?? 0)] ?? [];
+    };
+    const post = (path: string, body: unknown) => {
+      if (path.endsWith("/assignees")) {
+        assignments.push({
+          path,
+          assignees: z
+            .strictObject({ assignees: z.array(z.string()) })
+            .parse(body).assignees,
+        });
+        return {};
+      }
+      if (path.endsWith("/comments")) {
+        comments.push({
+          path,
+          body: commentBody.parse(body).body,
+        });
+        return { id: 900 + comments.length };
+      }
+      return {};
+    };
+    Object.assign(app, {
+      installationFor: async (owner: string) =>
+        owner.toLowerCase() === "other" ? 9 : 7,
+      graphql: async (
+        _installationId: number,
+        query: string,
+        variables: Record<string, unknown> = {},
+      ) => {
+        if (query.includes("repositoryOwner")) {
+          return {
+            repositoryOwner: {
+              projectV2: { id: "P_1", fields: REPLENISH_FIELDS },
+            },
+          };
+        }
+        if (query.includes("items(first")) {
+          return {
+            node: {
+              items: {
+                totalCount: 0,
+                nodes: [],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          };
+        }
+        if (query.includes("updateProjectV2ItemFieldValue")) {
+          return updateColumn(variables);
+        }
+        return cardQuery(query, variables);
+      },
+      graphqlAs: async (
+        token: string,
+        query: string,
+        variables: Record<string, unknown> = {},
+      ) => {
+        expect(token).toBe("ghu_account");
+        return app.graphql(0, query, variables);
+      },
+      request: async (
+        ...[, method, path, body]: Parameters<GitHubApp["request"]>
+      ) => {
+        const fail = failures[`${method} ${path}`];
+        if (fail) {
+          throw new GitHubError(fail, `HTTP ${fail} on ${method} ${path}`);
+        }
+        if (method === "POST") {
+          return post(path, body);
+        }
+        if (method === "GET" && path.includes("/dependencies/blocked_by")) {
+          return dependencies(path);
+        }
+        return {};
+      },
+      serves: () => true,
+      servesRepository: () => true,
+    });
+
+    const boards = new GitHubBoards(
+      app,
+      coordinator,
+      (l) => logs.push(l),
+      undefined,
+      { token: async () => (opts.account ? "ghu_account" : undefined) },
+    );
+    await boards.set(
+      "acme/1",
+      settings({
+        ready: ["Ready"],
+        columns: { working: "Doing", review: "Review", blocked: "Blocked" },
+        replenish: opts.replenish,
+      }),
+    );
+    const integration = new GitHubIntegration(
+      app,
+      "s",
+      (l) => logs.push(l),
+      boards,
+      undefined,
+      undefined,
+      undefined,
+      coordinator,
+    );
+
+    const addCard = async (
+      number: number,
+      column: string,
+      {
+        boardName = "acme/1",
+        ...extra
+      }: Record<string, unknown> & { boardName?: string } = {},
+    ) => {
+      const id = `I_${number}`;
+      const itemId = `PVTI_${number}_${boardName.replace("/", "_")}`;
+      cards.set(id, {
+        id,
+        number,
+        title: `Issue ${number}`,
+        body: "Clear scope and acceptance criteria.",
+        url: `https://github.com/acme/app/issues/${number}`,
+        state: "OPEN",
+        author: { login: "dana" },
+        labels: { nodes: [] },
+        assignees: { nodes: [] },
+        repository: {
+          name: "app",
+          nameWithOwner: "acme/app",
+          defaultBranchRef: { name: "main" },
+          owner: { login: "acme" },
+        },
+        ...extra,
+      });
+      columns.set(itemId, column);
+      await coordinator.putBoardItem(id, boardName, itemId, column);
+      return itemId;
+    };
+
+    return {
+      coordinator,
+      boards,
+      integration,
+      addCard,
+      columns,
+      mutations,
+      comments,
+      assignments,
+      logs,
+    };
+  };
+
+  it("is a complete no-op when replenish is unset", async () => {
+    const ctx = await setupReplenish({});
+    await ctx.addCard(1, "Backlog");
+    const result = await ctx.integration.replenishBoards();
+    expect(result).toEqual({ moved: [], proposed: [] });
+    expect(ctx.mutations).toEqual([]);
+    expect(ctx.comments).toEqual([]);
+  });
+
+  it("moves eligible cards to ready in priority order, assigns Kado, posts audit notes, and stays idempotent", async () => {
+    const ctx = await setupReplenish({
+      slots: 2, // limit = 4 WIP slots
+      replenish: {
+        targetReadyCount: 4,
+        from: ["Backlog"],
+        mode: "auto",
+        maxPerSweep: 2,
+      },
+      blockedBy: {
+        2: [{ number: 99, state: "open" }],
+      },
+    });
+    // 1 eligible card already in Ready, plus 2 ineligible Ready cards (closed + human-assigned) that must NOT count.
+    const ready1 = await ctx.addCard(1, "Ready");
+    await ctx.addCard(9, "Ready", { state: "CLOSED" });
+    await ctx.addCard(10, "Ready", {
+      assignees: { nodes: [{ login: "dana" }] },
+    });
+    await ctx.coordinator.createTask({
+      source: {
+        kind: "github",
+        deliveryId: "w1",
+        context: { owner: "acme", repo: "app", issueNumber: 50 },
+      },
+      title: "Active",
+      instructions: "run",
+      repository: "acme/app",
+      baseRef: "main",
+    });
+    // Eligible: #3 (unprioritized), #6 (p0), #7 (p1); Ineligible: #2 (open blocker), #4 (blocked label), #5 (human assigned), #8 (blank body)
+    await ctx.addCard(2, "Backlog");
+    const item3 = await ctx.addCard(3, "Backlog");
+    await ctx.addCard(4, "Backlog", {
+      labels: { nodes: [{ name: "blocked" }] },
+    });
+    await ctx.addCard(5, "Backlog", {
+      assignees: { nodes: [{ login: "dana" }] },
+    });
+    const item6 = await ctx.addCard(6, "Backlog", {
+      labels: { nodes: [{ name: "p0" }] },
+    });
+    const item7 = await ctx.addCard(7, "Backlog", {
+      labels: { nodes: [{ name: "priority:high" }] },
+    });
+    await ctx.addCard(8, "Backlog", { body: "   " });
+
+    const first = await ctx.integration.replenishBoards();
+    expect(first.proposed).toEqual([]);
+    expect(first.moved.map((m) => m.ref)).toEqual(["acme/app#6", "acme/app#7"]);
+    expect(ctx.mutations).toEqual([
+      { item: item6, optionId: "O_ready" },
+      { item: item7, optionId: "O_ready" },
+    ]);
+    expect(ctx.columns.get(ready1)).toBe("Ready");
+    expect(ctx.columns.get(item6)).toBe("Ready");
+    expect(ctx.columns.get(item7)).toBe("Ready");
+    expect(ctx.columns.get(item3)).toBe("Backlog");
+    expect(ctx.assignments).toEqual([
+      { path: "/repos/acme/app/issues/6/assignees", assignees: ["kado"] },
+      { path: "/repos/acme/app/issues/7/assignees", assignees: ["kado"] },
+    ]);
+    expect(ctx.comments).toHaveLength(2);
+    expect(ctx.comments[0].path).toBe("/repos/acme/app/issues/6/comments");
+    expect(ctx.comments[0].body).toContain(REPLENISH_MARKER);
+    expect(ctx.comments[0].body).toContain("Moved from `Backlog` to `Ready`");
+
+    // Ready count is now 3; second sweep moves the remaining eligible card (#3) up to targetReadyCount=4.
+    const second = await ctx.integration.replenishBoards();
+    expect(second.moved.map((m) => m.ref)).toEqual(["acme/app#3"]);
+    expect(ctx.assignments).toHaveLength(3);
+
+    // Ready count is now 4 (= targetReadyCount); third sweep is an idempotent no-op.
+    const third = await ctx.integration.replenishBoards();
+    expect(third).toEqual({ moved: [], proposed: [] });
+    expect(ctx.mutations).toHaveLength(3);
+    expect(ctx.assignments).toHaveLength(3);
+    expect(ctx.comments).toHaveLength(3);
+  });
+
+  it("respects WIP full and over-budget stops", async () => {
+    const wipFull = await setupReplenish({
+      slots: 1, // limit = 2
+      replenish: { targetReadyCount: 3, from: ["Backlog"], mode: "auto" },
+    });
+    await wipFull.addCard(1, "Backlog");
+    for (const n of [10, 11]) {
+      await wipFull.coordinator.createTask({
+        source: {
+          kind: "github",
+          deliveryId: `w${n}`,
+          context: { owner: "acme", repo: "app", issueNumber: n },
+        },
+        title: `W${n}`,
+        instructions: "run",
+        repository: "acme/app",
+        baseRef: "main",
+      });
+    }
+    expect(await wipFull.integration.replenishBoards()).toEqual({
+      moved: [],
+      proposed: [],
+    });
+    expect(wipFull.mutations).toEqual([]);
+
+    const capped = await setupReplenish({
+      slots: 2,
+      replenish: { targetReadyCount: 3, from: ["Backlog"], mode: "auto" },
+    });
+    await capped.addCard(1, "Backlog");
+    await capped.coordinator.setMonthlyCap("acme", 0);
+    expect(await capped.integration.replenishBoards()).toEqual({
+      moved: [],
+      proposed: [],
+    });
+    expect(capped.mutations).toEqual([]);
+  });
+
+  it("propose mode records and returns batch promotion without mutating the board", async () => {
+    const ctx = await setupReplenish({
+      slots: 2,
+      replenish: {
+        targetReadyCount: 3,
+        from: ["Backlog"],
+        mode: "propose",
+      },
+    });
+    await ctx.addCard(1, "Ready");
+    const item2 = await ctx.addCard(2, "Backlog");
+    const item3 = await ctx.addCard(3, "Backlog", {
+      labels: { nodes: [{ name: "p1" }] },
+    });
+
+    const first = await ctx.integration.replenishBoards();
+    expect(first.moved).toEqual([]);
+    expect(first.proposed).toHaveLength(1);
+    expect(first.proposed[0]).toMatchObject({
+      board: "acme/1",
+      targetColumn: "Ready",
+      readyCount: 1,
+      targetReadyCount: 3,
+    });
+    expect(first.proposed[0].candidates.map((c) => c.ref)).toEqual([
+      "acme/app#3",
+      "acme/app#2",
+    ]);
+    expect(ctx.mutations).toEqual([]);
+    expect(ctx.assignments).toEqual([]);
+    expect(ctx.comments).toEqual([]);
+    expect(ctx.columns.get(item2)).toBe("Backlog");
+    expect(ctx.columns.get(item3)).toBe("Backlog");
+
+    const checkin = await ctx.coordinator.checkins.getItem("acme/1");
+    expect(checkin.actions).toHaveLength(1);
+    expect(checkin.actions[0].action).toBe("replenish_propose");
+
+    // Repeat sweep does not mutate the board or duplicate the recorded proposal.
+    const second = await ctx.integration.replenishBoards();
+    expect(second.proposed).toHaveLength(1);
+    expect(
+      (await ctx.coordinator.checkins.getItem("acme/1")).actions,
+    ).toHaveLength(1);
+  });
+
+  it("isolates per-card transient failures without stranding healthy cards", async () => {
+    const ctx = await setupReplenish({
+      slots: 2,
+      replenish: { targetReadyCount: 3, from: ["Backlog"], mode: "auto" },
+      failStatus: {
+        "GET /repos/acme/app/issues/1/dependencies/blocked_by?per_page=100": 500,
+      },
+    });
+    await ctx.addCard(1, "Backlog");
+    await ctx.addCard(2, "Backlog");
+
+    const res = await ctx.integration.replenishBoards();
+    expect(res.moved.map((m) => m.ref)).toEqual(["acme/app#2"]);
+    expect(
+      ctx.logs.some(
+        (l) => l.msg === "kado.replenish_card_failed" && l.ref === "acme/app#1",
+      ),
+    ).toBe(true);
+  });
+
+  it("propagates CoordinatorError and 403 permission errors fail-closed through recovery caller", async () => {
+    const coordErr = await setupReplenish({
+      slots: 2,
+      replenish: { targetReadyCount: 2, from: ["Backlog"], mode: "auto" },
+    });
+    await coordErr.addCard(1, "Backlog");
+    coordErr.coordinator.budgetReached = async () => {
+      throw new CoordinatorError("bad_request", "dynamo failure");
+    };
+    await expect(runReplenishSweep(coordErr.integration)).rejects.toThrow(
+      CoordinatorError,
+    );
+
+    const permErr = await setupReplenish({
+      slots: 2,
+      replenish: { targetReadyCount: 2, from: ["Backlog"], mode: "auto" },
+      failStatus: {
+        "GET /repos/acme/app/issues/1/dependencies/blocked_by?per_page=100": 403,
+      },
+    });
+    await permErr.addCard(1, "Backlog");
+    await expect(runReplenishSweep(permErr.integration)).rejects.toThrow(
+      GitHubError,
+    );
+  });
+
+  it("fails closed on malformed non-array blocked_by payloads and logs replenish fetch errors with distinct msg", async () => {
+    const malformed = await setupReplenish({
+      slots: 2,
+      replenish: { targetReadyCount: 3, from: ["Backlog"], mode: "auto" },
+      blockedBy: {
+        1: { unexpected: true },
+      },
+    });
+    await malformed.addCard(1, "Backlog");
+    const res = await malformed.integration.replenishBoards();
+    expect(res.moved).toEqual([]);
+    expect(malformed.mutations).toEqual([]);
+    expect(
+      malformed.logs.some(
+        (l) => l.msg === "kado.replenish_card_failed" && l.ref === "acme/app#1",
+      ),
+    ).toBe(true);
+
+    const fetchErr = await setupReplenish({
+      slots: 2,
+      replenish: { targetReadyCount: 3, from: ["Backlog"], mode: "auto" },
+      failGraphql: true,
+    });
+    await fetchErr.addCard(1, "Backlog");
+    await fetchErr.integration.replenishBoards();
+    expect(
+      fetchErr.logs.some((l) => l.msg === "kado.replenish_fetch_failed"),
+    ).toBe(true);
+    expect(fetchErr.logs.some((l) => l.msg === "kado.ready_sweep_failed")).toBe(
+      false,
+    );
+  });
+
+  it("enforces org-wide WIP cap across multiple boards mid-batch via promotedByOwner", async () => {
+    const ctx = await setupReplenish({
+      slots: 1, // limit = 2 WIP slots total for acme
+      replenish: { targetReadyCount: 3, from: ["Backlog"], mode: "auto" },
+    });
+    const [board1] = await ctx.coordinator.listBoards();
+    await ctx.coordinator.putBoard("acme/2", board1.settings, board1.project);
+    await ctx.addCard(1, "Backlog", { boardName: "acme/1" });
+    await ctx.addCard(2, "Backlog", { boardName: "acme/1" });
+    await ctx.addCard(3, "Backlog", { boardName: "acme/2" });
+
+    const res = await ctx.integration.replenishBoards();
+    expect(res.moved.map((m) => [m.board, m.ref])).toEqual([
+      ["acme/1", "acme/app#1"],
+      ["acme/1", "acme/app#2"],
+    ]);
+  });
+
+  it("handles cross_org skips, already-in-ready moveToColumn=false, and missing ready column skips", async () => {
+    // 1. cross_org card without account token -> moveToColumn returns false -> no assignee/comment/move
+    const cross = await setupReplenish({
+      slots: 2,
+      replenish: { targetReadyCount: 3, from: ["Backlog"], mode: "auto" },
+      account: false,
+    });
+    await cross.coordinator.kadoOrgs.create({ id: "acme", name: "Acme" });
+    await cross.coordinator.connectKadoOrg(
+      "acme",
+      { provider: "github", accountId: "acme" },
+      "admin",
+    );
+    await cross.coordinator.connectKadoOrg(
+      "acme",
+      { provider: "github", accountId: "other" },
+      "admin",
+    );
+    await cross.addCard(1, "Backlog", {
+      repository: {
+        name: "ext",
+        nameWithOwner: "other/ext",
+        defaultBranchRef: { name: "main" },
+        owner: { login: "other" },
+      },
+    });
+    const crossRes = await cross.integration.replenishBoards();
+    expect(crossRes.moved).toEqual([]);
+    expect(cross.assignments).toEqual([]);
+    expect(cross.comments).toEqual([]);
+    expect(
+      cross.logs.some(
+        (l) => l.msg === "kado.board_move_skipped" && l.reason === "cross_org",
+      ),
+    ).toBe(true);
+
+    // 2. moveToColumn returns false when GitHub already shows the card in Ready
+    const already = await setupReplenish({
+      slots: 2,
+      replenish: { targetReadyCount: 3, from: ["Backlog"], mode: "auto" },
+    });
+    const itemId = await already.addCard(1, "Backlog");
+    already.columns.set(itemId, "Ready");
+    const alreadyRes = await already.integration.replenishBoards();
+    expect(alreadyRes.moved).toEqual([]);
+    expect(already.mutations).toEqual([]);
+    expect(already.assignments).toEqual([]);
+
+    // 3. Stored board with replenish but no ready column logs no_ready_column and skips cleanly
+    const [b] = await already.coordinator.listBoards();
+    await already.coordinator.putBoard(
+      "acme/noready",
+      BoardSettings.parse({
+        replenish: { targetReadyCount: 2, from: ["Backlog"], mode: "auto" },
+      }),
+      b.project,
+    );
+    await already.integration.replenishBoards();
+    expect(
+      already.logs.some(
+        (l) =>
+          l.msg === "kado.replenish_skipped" &&
+          l.board === "acme/noready" &&
+          l.reason === "no_ready_column",
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("board item pagination and move OCC", () => {
+  it("paginates boardItems across multiple DynamoDB query pages", async () => {
+    const { coordinator } = await setup();
+    const pad = "b".repeat(55_000);
+    await Promise.all(
+      Array.from({ length: 22 }, (_, idx) =>
+        coordinator.putBoardItem(
+          "I_multi",
+          `acme/${idx + 1}`,
+          `PVTI_${idx}_${pad}`,
+        ),
+      ),
+    );
+    const items = await coordinator.boardItems("I_multi");
+    expect(items).toHaveLength(22);
+  });
+
+  it("does not resurrect a removed board item if recordCardMove races with removal", async () => {
+    const { coordinator } = await setup();
+    await coordinator.putBoardItem("I_race", "acme/1", "PVTI_race", "Icebox");
+    await Promise.all([
+      coordinator.putBoardItem("I_race", "acme/1", "PVTI_race", "Doing"),
+      coordinator.removeBoardItem("I_race", "acme/1"),
+    ]);
+    await coordinator.removeBoardItem("I_race", "acme/1");
+    expect(await coordinator.boardItems("I_race")).toEqual([]);
+  });
+
+  it("updates columnChangedAt atomically when Ready -> In Progress -> Ready interleaves with duplicate Ready", async () => {
+    const tableName = `kado-boards-occ-${++tableCount}`;
+    await createTable(dynamo.endpoint, tableName);
+    let now = new Date("2026-11-21T09:00:00.000Z");
+    const client = createDocumentClient({
+      ...LOCAL_AWS_CONFIG,
+      endpoint: dynamo.endpoint,
+    });
+    const coordinator = new Coordinator({
+      client,
+      tableName,
+      artifacts: new FileArtifactStore(
+        await mkdtemp(join(tmpdir(), "kado-art-")),
+      ),
+      now: () => now,
+    });
+
+    await coordinator.putBoardItem("I_ready", "acme/1", "PVTI_ready", "Ready");
+    now = new Date("2026-11-21T09:01:00.000Z");
+    await coordinator.putBoardItem(
+      "I_ready",
+      "acme/1",
+      "PVTI_ready",
+      "In Progress",
+    );
+
+    const movedAt = "2026-11-21T09:02:00.000Z";
+    now = new Date(movedAt);
+    const origRecord = coordinator.events.record.bind(coordinator.events);
+    let dupPromise: Promise<unknown> | undefined;
+    coordinator.events.record = async (owner, event) => {
+      if (!dupPromise && event.type === "card_moved") {
+        now = new Date("2026-11-21T09:03:00.000Z");
+        dupPromise = coordinator.putBoardItem(
+          "I_ready",
+          "acme/1",
+          "PVTI_ready",
+          "Ready",
+        );
+      }
+
+      return origRecord(owner, event);
+    };
+
+    await coordinator.putBoardItem("I_ready", "acme/1", "PVTI_ready", "Ready");
+    await dupPromise;
+
+    const [item] = await coordinator.boardItems("I_ready");
+    expect(item).toMatchObject({
+      column: "Ready",
+      columnChangedAt: movedAt,
+    });
+  });
+
+  it("retries boardItem OCC when a concurrent column change lands between move and same-column updates", async () => {
+    const tableName = `kado-boards-occ-retry-${++tableCount}`;
+    await createTable(dynamo.endpoint, tableName);
+    let now = new Date("2026-11-21T09:00:00.000Z");
+    const client = createDocumentClient({
+      ...LOCAL_AWS_CONFIG,
+      endpoint: dynamo.endpoint,
+    });
+    const coordinator = new Coordinator({
+      client,
+      tableName,
+      artifacts: new FileArtifactStore(
+        await mkdtemp(join(tmpdir(), "kado-art-")),
+      ),
+      now: () => now,
+    });
+
+    await coordinator.putBoardItem("I_race2", "acme/1", "PVTI_race2", "Ready");
+
+    let injected = false;
+    client.middlewareStack.add(
+      (next, context) => async (args) => {
+        const body = JSON.stringify(args.input);
+        if (
+          !injected &&
+          (context.commandName === "UpdateCommand" ||
+            context.commandName === "UpdateItemCommand") &&
+          body.includes("attribute_exists(pk) AND #column = :column")
+        ) {
+          injected = true;
+          now = new Date("2026-11-21T09:01:00.000Z");
+          await coordinator.putBoardItem(
+            "I_race2",
+            "acme/1",
+            "PVTI_race2",
+            "In Progress",
+          );
+          now = new Date("2026-11-21T09:02:00.000Z");
+        }
+
+        return next(args);
+      },
+      { step: "initialize", name: "race-between-move-and-same-col" },
+    );
+
+    await coordinator.putBoardItem("I_race2", "acme/1", "PVTI_race2", "Ready");
+    expect(injected).toBe(true);
+
+    const [item] = await coordinator.boardItems("I_race2");
+    expect(item).toMatchObject({
+      column: "Ready",
+      columnChangedAt: "2026-11-21T09:02:00.000Z",
+    });
+  });
+
+  it("completes steady-state same-column putBoardItem in a single UpdateCommand without conditional failure", async () => {
+    const tableName = `kado-boards-steady-${++tableCount}`;
+    await createTable(dynamo.endpoint, tableName);
+    const client = createDocumentClient({
+      ...LOCAL_AWS_CONFIG,
+      endpoint: dynamo.endpoint,
+    });
+    const coordinator = new Coordinator({
+      client,
+      tableName,
+      artifacts: new FileArtifactStore(
+        await mkdtemp(join(tmpdir(), "kado-art-")),
+      ),
+      now: () => new Date("2026-11-21T10:00:00.000Z"),
+    });
+
+    await coordinator.putBoardItem("I_steady", "acme/1", "PVTI_s", "Ready");
+
+    let updateCalls = 0;
+    client.middlewareStack.add(
+      (next, context) => async (args) => {
+        if (
+          context.commandName === "UpdateCommand" ||
+          context.commandName === "UpdateItemCommand"
+        ) {
+          updateCalls += 1;
+        }
+
+        return next(args);
+      },
+      { step: "initialize", name: "count-steady-board-updates" },
+    );
+
+    await coordinator.putBoardItem("I_steady", "acme/1", "PVTI_s", "Ready");
+    expect(updateCalls).toBe(1);
+  });
+
+  it("strips unrecognized future fields inside stored BoardRecord.project and HoldRecord.task", () => {
+    const board = BoardRecord.parse({
+      board: "acme/1",
+      settings: {},
+      project: {
+        projectId: "PVT_1",
+        fieldId: "PVTSSF_1",
+        options: { Ready: "opt_1" },
+        title: "Board",
+        futureField: "from-newer-deploy",
+      },
+      updatedAt: "2026-12-18T00:00:00.000Z",
+    });
+    expect(board.project).toEqual({
+      projectId: "PVT_1",
+      fieldId: "PVTSSF_1",
+      options: { Ready: "opt_1" },
+      title: "Board",
+    });
+
+    const hold = HoldRecord.parse({
+      contentId: "PVTI_1",
+      trigger: "assigned",
+      reason: "rules",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+      task: {
+        source: { kind: "github", deliveryId: "acme/app#1" },
+        repository: "acme/app",
+        title: "Held work",
+        instructions: "Wait",
+        expectConversation: {
+          name: "github",
+          taskId: "t1",
+          futureConvField: true,
+        },
+        futureTaskField: "from-newer-deploy",
+      },
+    });
+    expect(hold.task).toEqual({
+      source: { kind: "github", deliveryId: "acme/app#1" },
+      repository: "acme/app",
+      title: "Held work",
+      instructions: "Wait",
+      expectConversation: { name: "github", taskId: "t1" },
     });
   });
 });

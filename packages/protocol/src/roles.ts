@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { type ModelTier } from "./models";
 
 /**
  * Roles are what an organization wants done in its worker queues: PM, Jr
@@ -44,22 +43,17 @@ export type ModelSize = z.infer<typeof ModelSize>;
 
 export const sizeRank = (size: ModelSize) => MODEL_SIZES.indexOf(size);
 
-/** A request's tier on the size scale: standard is medium. */
-export const sizeOfTier = (tier: ModelTier): ModelSize =>
-  tier === "standard" ? "medium" : tier;
-
-/** The tier a runtime maps a size to, for its own models. */
-export const tierOfSize = (size: ModelSize): ModelTier =>
+/** The size a runtime keeps models for: tiny and small share small, huge and large share large. */
+export const tierOfSize = (size: ModelSize): ModelSize =>
   size === "tiny" || size === "small"
     ? "small"
     : size === "medium"
-      ? "standard"
+      ? "medium"
       : "large";
 
-/** A size, or an older tier name (standard is medium). */
+/** A size name, case and spacing aside. */
 export const parseSize = (value: string): ModelSize | undefined => {
   const name = value.trim().toLowerCase();
-  if (name === "standard") return "medium";
   return ModelSize.safeParse(name).success ? (name as ModelSize) : undefined;
 };
 
@@ -90,26 +84,15 @@ const Word = z
 export const Tooling = Word;
 
 /**
- * A container image with a role's tooling: built FROM Kado's worker image
- * and pushed to an ECR repository named kado-pool-* in the pools' account,
- * which pools may pull from.
- */
-export const POOL_IMAGE =
-  /^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com\/kado-pool-[\w./-]+(?::[\w.-]+|@sha256:[0-9a-f]{64})$/;
-export const PoolImage = z
-  .string()
-  .regex(
-    POOL_IMAGE,
-    "an image in an ECR repository named kado-pool-*, like 123456789012.dkr.ecr.us-east-1.amazonaws.com/kado-pool-gpu:1",
-  );
-
-/**
  * Any image reference, as a role or an organization's settings may
  * name one. Self-hosted workers pull it; a cloud pool runs it only when
- * it's one of `POOL_IMAGE` and the pool allows organizations' images.
+ * the pool's cloud accepts it and the pool allows organizations' images.
  */
 export const IMAGE_REF =
   /^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::\d+)?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*(?::[\w.-]{1,128}|@sha256:[0-9a-f]{64})?$/;
+
+/** A container image with a role's tooling, built FROM Kado's worker image. */
+export const PoolImage = z.string().regex(IMAGE_REF, "an image reference");
 
 /** How much of a role's instructions an agent is given, at most. */
 export const MAX_ROLE_INSTRUCTIONS = 8_000;
@@ -137,7 +120,13 @@ export const RoleDefinition = z.object({
   image: z.string().max(300).optional(),
   /** The markdown body, added to the agent's prompt. */
   instructions: z.string().max(MAX_ROLE_INSTRUCTIONS),
-  source: z.enum(["built-in", "org"]),
+  /** Whether this role's notes publish as Kado's own memory instead of proposals. */
+  canWriteMemory: z.boolean().optional(),
+  /** Whether this role may call Figma write tools. */
+  canWriteFigma: z.boolean().optional(),
+  /** Whether this role may generate images by default. */
+  canGenerateImages: z.boolean().optional(),
+  source: z.enum(["built-in", "product", "org"]),
 });
 export type RoleDefinition = z.infer<typeof RoleDefinition>;
 
@@ -148,6 +137,7 @@ export const SR_ENGINEER = "sr-engineer";
 export const REVIEWER_ROLE = "reviewer";
 export const QA_ROLE = "qa";
 export const LEAD_ROLE = "lead";
+export const ARCHITECT_ROLE = "architect";
 
 /** What the Lead may spend of an organization's monthly cap, unless it sets its own. */
 export const DEFAULT_LEAD_SHARE = 0.3;
@@ -179,6 +169,18 @@ When the same kind of stall repeats (a guard false positive, a tool missing on t
 
 ## Limits
 Never merge, deploy, raise a budget, change roles or relax a security rule; those are a person's. Your spend is a share of the organization's monthly cap (about 30% by default). Near that share, do less (answer and escalate; skip sweeps and extra reviews) and say so in your note.`;
+
+/** What the Architect does: diagrams as text, kept in step with what they describe. */
+export const ARCHITECT_INSTRUCTIONS = [
+  "You draw and maintain diagrams: architecture, sequence, flow, state and entity diagrams as Mermaid (or a similar text format the repository already uses), and process diagrams as GFL.",
+  "- Document how the system or process works today first, from the code, configuration and docs, not from memory. Say what you read, and mark anything you could not confirm.",
+  "- Keep diagrams as text files beside what they describe (or where the repository already keeps them), so they are reviewed and versioned like code. Name the diagram after what it shows.",
+  "- Propose a change as a new version of the diagram (a branch or PR), never an edit that hides what it replaces. Show current and proposed side by side in the PR description when that helps.",
+  "- When code or a process changes, update the diagrams that describe it in the same change, or open a PR that does. Check each diagram still matches what it shows before you call it done.",
+  "- Check that every Mermaid diagram parses before you finish; say if you could not check.",
+  "- GFL process diagrams: a change to a process is a proposal until the process owner approves it. Ask the owner, name them in the PR, and do not publish or deploy a GFL change without that approval. GFL is hosted-only until it is open source, so where it is unavailable, draw the process in Mermaid and say so.",
+  "- Mermaid support is public and works anywhere.",
+].join("\n");
 
 const builtIn = (
   role: Omit<RoleDefinition, "source" | "instructions" | "machine"> & {
@@ -246,6 +248,7 @@ export const BUILT_IN_ROLES: ReadonlyArray<RoleDefinition> = [
     agents: [],
     needs: [],
     machine: false,
+    canWriteMemory: true,
     instructions: PM_INSTRUCTIONS,
   }),
   builtIn({
@@ -288,6 +291,16 @@ export const BUILT_IN_ROLES: ReadonlyArray<RoleDefinition> = [
     needs: ["browser"],
   }),
   builtIn({
+    name: ARCHITECT_ROLE,
+    displayName: "Architect",
+    description:
+      "Draws and maintains Mermaid and GFL diagrams: documents how a system or process works today, proposes changes as new diagram versions, and keeps diagrams in step with code",
+    size: "medium",
+    agents: ["claude", "codex"],
+    needs: [],
+    instructions: ARCHITECT_INSTRUCTIONS,
+  }),
+  builtIn({
     name: LEAD_ROLE,
     displayName: "Lead",
     description:
@@ -295,6 +308,7 @@ export const BUILT_IN_ROLES: ReadonlyArray<RoleDefinition> = [
     size: "large",
     agents: ["claude"],
     needs: [],
+    canWriteMemory: true,
     instructions: LEAD_INSTRUCTIONS,
   }),
 ];
@@ -321,6 +335,14 @@ export class RoleFileError extends Error {
   }
 }
 
+const CAPABILITY_FIELDS = [
+  "canWriteMemory",
+  "canWriteFigma",
+  "canGenerateImages",
+] as const;
+
+type CapabilityField = (typeof CAPABILITY_FIELDS)[number];
+
 const FIELDS = [
   "description",
   "size",
@@ -331,6 +353,9 @@ const FIELDS = [
   "needs",
   "image",
   "title",
+  "canwritememory",
+  "canwritefigma",
+  "cangenerateimages",
 ] as const;
 
 /** `[a, b]`, `a, b`, or a YAML list's `- a` lines, as words. */
@@ -413,6 +438,40 @@ const splitFrontmatter = (
   };
 };
 
+const STRICT_BOOL = z.stringbool({ truthy: ["true"], falsy: ["false"] });
+
+const readOptionalBool = (
+  path: string,
+  read: (key: string) => string | undefined,
+  label: CapabilityField,
+): boolean | undefined => {
+  const raw = read(label.toLowerCase());
+
+  if (raw === undefined) {
+    return undefined;
+  }
+
+  const parsed = STRICT_BOOL.safeParse(raw);
+
+  if (!parsed.success) {
+    throw new RoleFileError(path, `"${label}" must be true or false`);
+  }
+
+  return parsed.data;
+};
+
+const readRoleCapabilities = (
+  path: string,
+  read: (key: string) => string | undefined,
+): Partial<Record<CapabilityField, boolean>> =>
+  Object.fromEntries(
+    CAPABILITY_FIELDS.flatMap((field) => {
+      const value = readOptionalBool(path, read, field);
+
+      return value !== undefined ? [[field, value] as const] : [];
+    }),
+  );
+
 /**
  * A role's markdown read and checked: the name is given, the rest is its
  * frontmatter and body. A role named after a built-in replaces it,
@@ -456,7 +515,7 @@ export const parseRoleFile = (name: string, text: string): RoleDefinition => {
       '"description" must be at most 300 characters',
     );
   }
-  // `level` is the older name, with tiers: small, standard, large.
+  // `level` is the older name, with sizes.
   if (fields.size !== undefined && fields.level !== undefined) {
     throw new RoleFileError(path, 'set "size" or "level", not both');
   }
@@ -533,6 +592,7 @@ export const parseRoleFile = (name: string, text: string): RoleDefinition => {
     needs: [...new Set(needs)],
     machine,
     ...(image ? { image } : {}),
+    ...readRoleCapabilities(path, text1),
     instructions: body.slice(0, MAX_ROLE_INSTRUCTIONS),
     source: "org",
   };
@@ -541,11 +601,9 @@ export const parseRoleFile = (name: string, text: string): RoleDefinition => {
 /** The size needed to run a role's work: the role's, or the work's tier when bigger. */
 export const sizeNeeded = (
   role: Pick<RoleDefinition, "size">,
-  tier?: ModelTier,
+  tier?: ModelSize,
 ): ModelSize =>
-  tier && sizeRank(sizeOfTier(tier)) > sizeRank(role.size)
-    ? sizeOfTier(tier)
-    : role.size;
+  tier && sizeRank(tier) > sizeRank(role.size) ? tier : role.size;
 
 /** Whether one of a worker's sizes reaches the one needed. */
 export const reachesSize = (
@@ -557,7 +615,7 @@ export const reachesSize = (
 export const sizesUpTo = (size: ModelSize): Array<ModelSize> =>
   MODEL_SIZES.slice(0, sizeRank(size) + 1);
 
-/** Sizes from a comma list such as "small,medium"; tier names work too. */
+/** Sizes from a comma list such as "small,medium". */
 export const parseSizes = (value: string): Array<ModelSize> => {
   const words = value
     .split(",")

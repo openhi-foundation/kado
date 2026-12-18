@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CheckoutProvider, DynamoDbLocal } from "@kado/coordinator";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { z } from "zod";
 import {
   crashAt,
   enrollWorker,
@@ -214,12 +215,14 @@ describe("drain", () => {
 
     const { attempts } = await describeAssignment(assignmentId);
     expect(attempts[0].abandonedAt).toBeDefined();
-    const saved = JSON.parse(
-      readFileSync(attempts[0].partialChangesRef!, "utf8"),
-    ) as {
-      message: string;
-      files: Array<{ path: string; contentBase64: string }>;
-    };
+    const saved = z
+      .object({
+        message: z.string(),
+        files: z.array(
+          z.object({ path: z.string(), contentBase64: z.string() }),
+        ),
+      })
+      .parse(JSON.parse(readFileSync(attempts[0].partialChangesRef!, "utf8")));
     expect(saved.message).toContain("Work in progress");
     expect(
       saved.files.map((f) => [

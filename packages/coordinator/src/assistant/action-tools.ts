@@ -22,6 +22,41 @@ import { reviewTask } from "../github/reviews";
 import type { DependencyWaits } from "../github/waits";
 import { newId } from "../ids";
 import type { SecretStore } from "../secrets";
+import { z } from "zod";
+import { textValue } from "../text";
+
+/** GitHub's open milestones, as far as finding one by title goes. */
+const OpenMilestones = z.array(
+  z.object({ number: z.number(), title: z.string() }),
+);
+
+/** GitHub's open PRs on a base, as far as counting them goes. */
+const OpenPulls = z.array(z.object({ number: z.number() }));
+
+/** Git ref components, without applying Kado's own branch naming policy. */
+const GitHubBranch = z
+  .string()
+  .min(1)
+  .refine((name) => !/[\p{Cc} ~^:?*[\]\\]|\.\.|@\{/u.test(name))
+  .refine(
+    (name) =>
+      name !== "HEAD" &&
+      !name.startsWith("-") &&
+      !name.endsWith(".") &&
+      name
+        .split("/")
+        .every(
+          (part) => part && !part.startsWith(".") && !part.endsWith(".lock"),
+        ),
+  );
+
+/** Fields read from GitHub repository settings before a merge or release action. */
+const GitHubRepositorySettings = z.looseObject({
+  default_branch: GitHubBranch,
+  allow_merge_commit: z.boolean().optional(),
+  allow_squash_merge: z.boolean().optional(),
+  allow_rebase_merge: z.boolean().optional(),
+});
 
 /**
  * How to file cards, read with the create_issue tool in place of a cap on
@@ -96,7 +131,13 @@ export const actionTools = (deps: {
     images?: ReadonlyArray<FoundImage>;
     onto?: { pullNumber: number; headRef: string };
     role?: string;
-  }) => Promise<{ taskId: string } | { held: true } | { workflow: true }>;
+    overrideDependencies?: boolean;
+  }) => Promise<
+    | { taskId: string }
+    | { held: true }
+    | { workflow: true }
+    | { waitingOn: ReadonlyArray<string>; taskId: string }
+  >;
   /** The images shared in a Slack conversation, for the work it asks for. */
   readonly threadImages?: (
     c: AssistantContext,
@@ -112,6 +153,18 @@ export const actionTools = (deps: {
 }): Array<Tool> => {
   const { github, proposals, coordinator } = deps;
   const now = deps.now ?? (() => new Date());
+
+  const readRepositorySettings = async (owner: string, repo: string) => {
+    const settings = GitHubRepositorySettings.safeParse(
+      await github.issueRequest(owner, repo, "GET", ""),
+    );
+
+    if (!settings.success) {
+      throw new Refused("GitHub returned invalid repository settings");
+    }
+
+    return settings.data;
+  };
 
   /** Asked by a signed-in person who can write to the repository. */
   const asked = async (c: AssistantContext, ref: string) => {
@@ -178,12 +231,14 @@ export const actionTools = (deps: {
   /** A milestone's number from its title, or null to clear it. */
   const milestoneOf = async (owner: string, repo: string, wanted: string) => {
     if (wanted.toLowerCase() === "none") return null;
-    const open = (await github.issueRequest(
-      owner,
-      repo,
-      "GET",
-      "/milestones?state=open&per_page=100",
-    )) as unknown as Array<{ number: number; title: string }>;
+    const open = OpenMilestones.parse(
+      await github.issueRequest(
+        owner,
+        repo,
+        "GET",
+        "/milestones?state=open&per_page=100",
+      ),
+    );
     const found = open.find(
       (m) => m.title.toLowerCase() === wanted.toLowerCase(),
     );
@@ -347,7 +402,7 @@ export const actionTools = (deps: {
       },
       run: async (input, c) => {
         const ref = String(input.item);
-        const body = String(input.body ?? "").trim();
+        const body = textValue.parse(input.body ?? "").trim();
         if (!body) throw new Refused("say what to comment");
         const { owner, repo, number } = await asked(c, ref);
         const posted = (await github.issueRequest(
@@ -427,9 +482,11 @@ export const actionTools = (deps: {
           return {
             done,
             started:
-              "held" in started
-                ? "Not ready to start yet: Kado said on the issue why, and starts once its card is in a ready column."
-                : "Kado is on it.",
+              "waitingOn" in started
+                ? `Still waiting on ${started.waitingOn.join(", ")} to land.`
+                : "held" in started
+                  ? "Not ready to start yet: Kado said on the issue why, and starts once its card is in a ready column."
+                  : "Kado is on it.",
           };
         } catch (error) {
           return {
@@ -549,7 +606,7 @@ export const actionTools = (deps: {
         };
         const notes = [
           ...(input.duplicate_of
-            ? [`Duplicate of ${short(String(input.duplicate_of))}`]
+            ? [`Duplicate of ${short(textValue.parse(input.duplicate_of))}`]
             : []),
           ...list("related").map((r) => `Related to ${short(r)}`),
         ];
@@ -709,6 +766,9 @@ export const actionTools = (deps: {
             role: str(
               "the role to work it in, such as jr-engineer, sr-engineer or one of the organization's own, only when the person asked for one",
             ),
+            override_dependencies: bool(
+              "set true only when the person explicitly asked to proceed without waiting for open dependencies to land",
+            ),
           },
           ["item"],
         ),
@@ -721,11 +781,25 @@ export const actionTools = (deps: {
           throw new Refused(`${ref} is closed; reopen it first`);
         }
         const onto = input.pull_request
-          ? await ontoPull(String(input.pull_request), owner, repo)
+          ? await ontoPull(textValue.parse(input.pull_request), owner, repo)
           : undefined;
         const open = await coordinator.openTask(`github:${issue.node_id}`);
         if (open) {
           return { already: `Kado is already working on ${ref}` };
+        }
+        const overrideDependencies = input.override_dependencies === true;
+        const existingWait = issue.node_id
+          ? await coordinator.taskForConversation(`github:${issue.node_id}`)
+          : undefined;
+        if (
+          existingWait?.waiting?.on?.length &&
+          !overrideDependencies &&
+          !deps.startIssue
+        ) {
+          return {
+            waitingOn: existingWait.waiting.on,
+            next: `${ref} is still waiting on ${existingWait.waiting.on.join(", ")} to land. Ask the person whether to wait or explicitly override the dependency wait (pass override_dependencies: true only if they confirm).`,
+          };
         }
         const covered = await github.coveringPull(owner, repo, number);
         if (covered) {
@@ -742,19 +816,29 @@ export const actionTools = (deps: {
             already: `${covered.ref} is an open PR for the same change, so I linked it on ${ref} and didn't start a second`,
           };
         }
-        // Unassign first when Kado already is, so GitHub sends "assigned".
-        await github
-          .issueRequest(owner, repo, "DELETE", `/issues/${number}/assignees`, {
-            assignees: [github.kadoLogin],
-          })
-          .catch(() => undefined);
-        await github.issueRequest(
-          owner,
-          repo,
-          "POST",
-          `/issues/${number}/assignees`,
-          { assignees: [github.kadoLogin] },
-        );
+        // Avoid toggling GitHub assignees if the task is already waiting on
+        // open dependencies and the caller did not ask to override.
+        if (!existingWait?.waiting?.on?.length || overrideDependencies) {
+          // Unassign first when Kado already is, so GitHub sends "assigned".
+          await github
+            .issueRequest(
+              owner,
+              repo,
+              "DELETE",
+              `/issues/${number}/assignees`,
+              {
+                assignees: [github.kadoLogin],
+              },
+            )
+            .catch(() => undefined);
+          await github.issueRequest(
+            owner,
+            repo,
+            "POST",
+            `/issues/${number}/assignees`,
+            { assignees: [github.kadoLogin] },
+          );
+        }
         // This conversation hears how it goes.
         if (c.threadTs !== "dm" && (c.surface ?? "slack") === "slack") {
           await coordinator.watchIssue(issue.node_id, {
@@ -781,15 +865,23 @@ export const actionTools = (deps: {
           requestedBy: c.login!,
           ...(images.length ? { images } : {}),
           ...(onto ? { onto } : {}),
+          ...(overrideDependencies ? { overrideDependencies: true } : {}),
           // The role asked for, else the one the router picked for this work.
           ...(input.role || c.work?.role
             ? {
-                role: String(input.role || c.work!.role)
+                role: textValue
+                  .parse(input.role || c.work!.role)
                   .trim()
                   .toLowerCase(),
               }
             : {}),
         });
+        if ("waitingOn" in started) {
+          return {
+            waitingOn: started.waitingOn,
+            next: `${ref} is still waiting on ${started.waitingOn.join(", ")} to land. Ask the person whether to wait or explicitly override the dependency wait (pass override_dependencies: true only if they confirm).`,
+          };
+        }
         // Replies in this thread now reach the work: answers, status,
         // feedback and cancel. A DM stays a conversation of its own.
         if (
@@ -1303,16 +1395,8 @@ export const actionTools = (deps: {
           throw new Refused(`${ref} can't be merged yet: ${blocked}`);
         }
         // The repository's own merge style, in GitHub's order of preference.
-        const settings = (await github.issueRequest(
-          owner,
-          repo,
-          "GET",
-          "",
-        )) as {
-          allow_merge_commit?: boolean;
-          allow_squash_merge?: boolean;
-          allow_rebase_merge?: boolean;
-        };
+        const settings = await readRepositorySettings(owner, repo);
+
         const method =
           settings.allow_merge_commit !== false
             ? "merge"
@@ -1433,14 +1517,8 @@ export const actionTools = (deps: {
         // refusal never hides a close that already happened.
         const branch = pull.head.ref;
         if (input.delete_branch) {
-          const settings = (await github.issueRequest(
-            owner,
-            repo,
-            "GET",
-            "",
-          )) as {
-            default_branch: string;
-          };
+          const settings = await readRepositorySettings(owner, repo);
+
           if (pull.head.repo?.full_name !== `${owner}/${repo}`) {
             throw new Refused(
               `${ref}'s branch is in a fork, so I can't delete it`,
@@ -1452,12 +1530,14 @@ export const actionTools = (deps: {
             );
           }
           // Another open PR still building on it keeps it.
-          const others = (await github.issueRequest(
-            owner,
-            repo,
-            "GET",
-            `/pulls?state=open&base=${encodeURIComponent(branch)}`,
-          )) as unknown as Array<unknown>;
+          const others = OpenPulls.parse(
+            await github.issueRequest(
+              owner,
+              repo,
+              "GET",
+              `/pulls?state=open&base=${encodeURIComponent(branch)}`,
+            ),
+          );
           if (others.length) {
             throw new Refused(
               `${others.length} open PR${others.length === 1 ? " targets" : "s target"} ${branch}, so I left it`,
@@ -1518,11 +1598,9 @@ export const actionTools = (deps: {
         const { owner, repo, number } = await readable(c, ref);
         if (!number) throw new Refused(`${ref} isn't a PR like owner/repo#12`);
         const pull = await pullOf(owner, repo, number);
-        const get = (path: string): Promise<unknown> =>
-          github.issueRequest(owner, repo, "GET", path);
-        const { check_runs: runs = [] } = (await get(
-          `/commits/${pull.head.sha}/check-runs?per_page=100`,
-        )) as {
+        const get = <T>(path: string): Promise<T> =>
+          github.issueRequest<T>(owner, repo, "GET", path);
+        const { check_runs: runs = [] } = await get<{
           check_runs?: Array<{
             id: number;
             name: string;
@@ -1532,17 +1610,15 @@ export const actionTools = (deps: {
             app?: { slug?: string };
             output?: { title?: string | null; summary?: string | null };
           }>;
-        };
-        const { statuses = [] } = (await get(
-          `/commits/${pull.head.sha}/status`,
-        )) as {
+        }>(`/commits/${pull.head.sha}/check-runs?per_page=100`);
+        const { statuses = [] } = await get<{
           statuses?: Array<{
             context: string;
             state: string;
             description?: string | null;
             target_url?: string | null;
           }>;
-        };
+        }>(`/commits/${pull.head.sha}/status`);
         const failing = runs.filter((r) =>
           ["failure", "timed_out", "cancelled", "action_required"].includes(
             r.conclusion ?? "",
@@ -1603,10 +1679,17 @@ export const actionTools = (deps: {
       run: async (input, c) => {
         const ref = String(input.item);
         const { owner, repo, number } = await readable(c, ref);
-        const get = (path: string): Promise<unknown> =>
-          github.issueRequest(owner, repo, "GET", path);
+        const get = <T>(path: string): Promise<T> =>
+          github.issueRequest<T>(owner, repo, "GET", path);
         const pull = number ? await pullOf(owner, repo, number) : undefined;
-        const deployments = (await get(
+        const deployments = await get<
+          Array<{
+            id: number;
+            sha: string;
+            environment: string;
+            created_at: string;
+          }>
+        >(
           pull && pull.state === "open"
             ? `/deployments?sha=${pull.head.sha}&per_page=20`
             : "/deployments?per_page=50",
@@ -1617,12 +1700,7 @@ export const actionTools = (deps: {
             );
           }
           throw error;
-        })) as Array<{
-          id: number;
-          sha: string;
-          environment: string;
-          created_at: string;
-        }>;
+        });
         // Newest first: the first per environment is its latest.
         const latest = new Map<string, (typeof deployments)[number]>();
         for (const d of deployments) {
@@ -1630,18 +1708,18 @@ export const actionTools = (deps: {
         }
         const environments = [];
         for (const d of latest.values()) {
-          const [status] = (await get(
-            `/deployments/${d.id}/statuses?per_page=1`,
-          )) as Array<{
-            state: string;
-            environment_url?: string;
-            created_at: string;
-          }>;
+          const [status] = await get<
+            Array<{
+              state: string;
+              environment_url?: string;
+              created_at: string;
+            }>
+          >(`/deployments/${d.id}/statuses?per_page=1`);
           let includes: boolean | undefined;
           if (pull?.merged && pull.merge_commit_sha) {
-            const compared = (await get(
+            const compared = await get<{ status?: string }>(
               `/compare/${pull.merge_commit_sha}...${d.sha}`,
-            ).catch(() => undefined)) as { status?: string } | undefined;
+            ).catch(() => undefined);
             includes = compared
               ? ["ahead", "identical"].includes(compared.status ?? "")
               : undefined;
@@ -1659,13 +1737,13 @@ export const actionTools = (deps: {
         const posted =
           number && pull?.state === "open"
             ? (
-                (await get(
-                  `/issues/${number}/comments?per_page=100`,
-                )) as Array<{
-                  user: { type: string; login: string };
-                  body: string;
-                  html_url: string;
-                }>
+                await get<
+                  Array<{
+                    user: { type: string; login: string };
+                    body: string;
+                    html_url: string;
+                  }>
+                >(`/issues/${number}/comments?per_page=100`)
               )
                 .filter(
                   (m) => m.user.type === "Bot" && /https?:\/\//.test(m.body),
@@ -1714,7 +1792,7 @@ export const actionTools = (deps: {
         const last = (await call("GET", "/releases/latest").catch(
           () => undefined,
         )) as { tag_name?: string } | undefined;
-        let tag = input.tag ? String(input.tag).trim() : "";
+        let tag = input.tag ? textValue.parse(input.tag).trim() : "";
         if (!tag) {
           const m = /^(v?)(\d+)\.(\d+)\.(\d+)$/.exec(last?.tag_name ?? "");
           if (!m) {
@@ -1726,10 +1804,20 @@ export const actionTools = (deps: {
           }
           tag = `${m[1]}${m[2]}.${m[3]}.${Number(m[4]) + 1}`;
         }
+        const supplied = z
+          .string()
+          .regex(/^\S+$/)
+          .optional()
+          .safeParse(input.target);
+
+        if (!supplied.success) {
+          throw new Refused("Specify a branch or commit to release");
+        }
+
         const target =
-          (input.target ? String(input.target) : "") ||
-          ((await call("GET", "")) as { default_branch: string })
-            .default_branch;
+          supplied.data ??
+          (await readRepositorySettings(owner, repo)).default_branch;
+
         const notes = (await call("POST", "/releases/generate-notes", {
           tag_name: tag,
           target_commitish: target,

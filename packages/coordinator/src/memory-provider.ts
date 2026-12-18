@@ -1,4 +1,11 @@
-import type { AddNoteRequest, NoteRole, OrgNote } from "@kado/protocol";
+import type {
+  AddNoteRequest,
+  ImportReceipt,
+  NoteRole,
+  OmpExport,
+  OrgNote,
+} from "@kado/protocol";
+import { z } from "zod";
 import { CoordinatorError } from "./errors";
 import type {
   Compaction,
@@ -8,6 +15,12 @@ import type {
   Published,
 } from "./memory";
 import type { StatementResources } from "./ohir";
+import {
+  withAudit,
+  type AuditHook,
+  type ForgetEvent,
+  type RetentionHook,
+} from "./regulated";
 
 /** The provider every organization uses until it picks another. */
 export const DEFAULT_MEMORY_PROVIDER = "dynamodb";
@@ -16,9 +29,9 @@ export const DEFAULT_MEMORY_PROVIDER = "dynamodb";
  * What a provider can do. A provider that can't do one of these throws
  * `MemoryUnsupported` from its operations, never silently ignores them.
  *
- * - `retrieve`: list, get, statements, view, render, lookup.
- * - `write`: add, propose, publish, addTesting, accept, reject, learn, and the digest
- *   writes (compactions, putDigest, revertDigest).
+ * - `retrieve`: list, get, statements, view, render, lookup, exportOmp.
+ * - `write`: add, propose, publish, addTesting, accept, reject, learn, importOmp,
+ *   and the digest writes (compactions, putDigest, revertDigest).
  * - `delete`: remove, unlearn, forget.
  */
 export interface MemoryCapabilities {
@@ -28,14 +41,15 @@ export interface MemoryCapabilities {
 }
 
 /** A note a run read, and which version of it, so the run can be traced. */
-export interface MemorySource {
+export const MemorySource = z.object({
   /** The provider's id for it, such as a ContextNest node id. */
-  readonly id: string;
-  readonly version?: number | string;
-  readonly checksum?: string;
+  id: z.string(),
+  version: z.union([z.number(), z.string()]).optional(),
+  checksum: z.string().optional(),
   /** Only the start of it fit the prompt bound. */
-  readonly truncated?: boolean;
-}
+  truncated: z.boolean().optional(),
+});
+export type MemorySource = z.infer<typeof MemorySource>;
 
 /** The notes a run reads, and where each came from. */
 export interface RenderedMemory {
@@ -104,7 +118,8 @@ export interface OrgMemoryProvider {
     },
     ref: string,
   ): Promise<boolean>;
-  accept(owner: string, id: string): Promise<OrgNote>;
+  /** `by` is the person accepting, who is accountable for the note. */
+  accept(owner: string, id: string, by?: string): Promise<OrgNote>;
   reject(owner: string, id: string): Promise<void>;
   remove(owner: string, id: string): Promise<void>;
   learn(
@@ -137,6 +152,20 @@ export interface OrgMemoryProvider {
     repository: string,
     isMember?: MemberCheck,
   ): Promise<RenderedMemory>;
+  /**
+   * The owner's active notes as Open Memory Protocol objects (v0.6) in an
+   * exchange with a manifest (intent `copy`) and tombstones. A provider that
+   * keeps no Kado notes leaves it out.
+   */
+  exportOmp?(
+    owner: string,
+    filter?: { readonly repository?: string },
+  ): Promise<OmpExport>;
+  /**
+   * Take an exchange in as proposals a person accepts, never as active
+   * notes; returns the receipt. Once per origin, identifier and version.
+   */
+  importOmp?(owner: string, exchange: unknown): Promise<ImportReceipt>;
   compactions(): Promise<Array<Compaction>>;
   putDigest(
     owner: string,
@@ -155,6 +184,7 @@ const RETRIEVE = [
   "render",
   "renderSourced",
   "lookup",
+  "exportOmp",
 ] as const satisfies ReadonlyArray<keyof OrgMemoryProvider>;
 const DELETE = ["remove", "unlearn", "forget"] as const satisfies ReadonlyArray<
   keyof OrgMemoryProvider
@@ -167,6 +197,7 @@ const WRITE = [
   "accept",
   "reject",
   "learn",
+  "importOmp",
   "compactions",
   "putDigest",
   "revertDigest",
@@ -222,7 +253,51 @@ export class MemoryUnavailable extends CoordinatorError {
 export interface MemoryProviderRegistration {
   readonly name: string;
   readonly capabilities: MemoryCapabilities;
+  /**
+   * Whether the store may hold protected data. Declared, and false unless
+   * stated: an owner marked as holding protected data is never routed to a
+   * provider that doesn't say so.
+   */
+  readonly protectedData?: boolean;
   readonly provider: OrgMemoryProvider;
+}
+
+const isOperation = (prop: PropertyKey): prop is keyof OrgMemoryProvider =>
+  typeof prop === "string" && Object.hasOwn(OPERATION_CAPABILITY, prop);
+
+/** What a deployment that handles protected data adds around memory. */
+export interface MemoryPolicy {
+  /** Whether this owner's data is protected. Unset means no owner is. */
+  readonly protectedOwner?: (owner: string) => Promise<boolean>;
+  /** Called before every read, write and delete. */
+  readonly audit?: AuditHook;
+  readonly retention?: RetentionHook;
+  /**
+   * Whether the default `dynamodb` store may hold protected data. False
+   * unless an operator declares it, so a protected owner who hasn't chosen
+   * a declared store fails with `MemoryUnavailable`.
+   */
+  readonly defaultProtectedData?: boolean;
+  /** Where to report a failed `retention.forgotten`; see `forget`. */
+  readonly onForgetFollowUpError?: (error: unknown, event: ForgetEvent) => void;
+}
+
+/**
+ * `forget` removed the notes, but the retention hook's `forgotten` threw.
+ * The removal stands and a retry would find nothing; `removed` is the count.
+ */
+export class ForgetFollowUpFailed extends CoordinatorError {
+  public constructor(
+    public readonly removed: number,
+    public readonly cause: unknown,
+  ) {
+    super(
+      "unavailable",
+      `forgot ${removed} note(s), but the retention hook failed: ${
+        cause instanceof Error ? cause.message : String(cause)
+      }`,
+    );
+  }
 }
 
 /**
@@ -237,15 +312,22 @@ export const withCapabilities = (
 ): OrgMemoryProvider =>
   new Proxy(provider, {
     get(target, prop, receiver) {
-      const value = Reflect.get(target, prop, receiver);
-      const need = OPERATION_CAPABILITY[prop as keyof OrgMemoryProvider];
-      if (typeof value !== "function" || !need) return value;
+      const value: unknown = Reflect.get(target, prop, receiver);
+      if (!isOperation(prop)) return value;
+
+      const need = OPERATION_CAPABILITY[prop];
+      const method = target[prop];
+
+      if (!method) {
+        return value;
+      }
+
       if (!capabilities[need]) {
         return async () => {
-          throw new MemoryUnsupported(name, String(prop));
+          throw new MemoryUnsupported(name, prop);
         };
       }
-      return value.bind(target);
+      return method.bind(target);
     },
   });
 
@@ -256,6 +338,7 @@ export const withCapabilities = (
  */
 export class MemoryProviders {
   private readonly byName = new Map<string, OrgMemoryProvider>();
+  private readonly eligible = new Set<string>();
 
   public constructor(
     registrations: ReadonlyArray<MemoryProviderRegistration>,
@@ -263,13 +346,54 @@ export class MemoryProviders {
     private readonly choice: (
       owner: string,
     ) => Promise<string | undefined> = async () => undefined,
+    private readonly policy: MemoryPolicy = {},
   ) {
     for (const r of registrations) {
+      if (this.byName.has(r.name)) {
+        throw new CoordinatorError(
+          "bad_request",
+          `two memory providers are named ${r.name}`,
+        );
+      }
+      // Audit sits inside the capability gate: an operation the store
+      // doesn't support throws before it, and isn't recorded as an access.
+      const audited = policy.audit
+        ? withAudit(
+            r.name,
+            r.provider,
+            policy.audit,
+            OPERATION_CAPABILITY,
+            r.protectedData === true,
+          )
+        : r.provider;
       this.byName.set(
         r.name,
-        withCapabilities(r.name, r.provider, r.capabilities),
+        withCapabilities(r.name, audited, r.capabilities),
       );
+      if (r.protectedData) this.eligible.add(r.name);
     }
+  }
+
+  /** Whether a store may serve this owner: false for a protected owner on an undeclared store. */
+  public async mayServe(name: string, owner: string): Promise<boolean> {
+    return !(
+      this.policy.protectedOwner &&
+      !this.eligible.has(name) &&
+      (await this.policy.protectedOwner(owner))
+    );
+  }
+
+  /** Report a failed `forgotten` hook; the notes are already gone. */
+  public forgetFollowUpFailed(error: unknown, event: ForgetEvent): void {
+    if (!this.policy.onForgetFollowUpError) {
+      throw new ForgetFollowUpFailed(event.removed, error);
+    }
+    this.policy.onForgetFollowUpError(error, event);
+  }
+
+  /** The retention hook, for the code that forgets people. */
+  public get retention(): RetentionHook | undefined {
+    return this.policy.retention;
   }
 
   public names(): Array<string> {
@@ -291,6 +415,24 @@ export class MemoryProviders {
     const name = await this.choiceOf(owner);
     const found = this.byName.get(name);
     if (!found) throw new MemoryUnavailable(name, "it isn't configured here");
+    if (!(await this.mayServe(name, owner))) {
+      // A refused attempt is an access a regulated deployment must see. The
+      // owner is refused whether or not the audit hook is up.
+      try {
+        await this.policy.audit?.({
+          at: new Date().toISOString(),
+          action: "access",
+          outcome: "refused",
+          store: name,
+          owner,
+          operation: "route",
+          protectedData: false,
+        });
+      } catch {
+        // refused either way
+      }
+      throw new MemoryUnavailable(name, "it isn't declared for protected data");
+    }
     return found;
   }
 }
@@ -362,8 +504,8 @@ export class RoutedOrgMemory implements OrgMemoryProvider {
   ) {
     return this.call(owner, (p) => p.addTesting(owner, learned, ref));
   }
-  public accept(owner: string, id: string) {
-    return this.call(owner, (p) => p.accept(owner, id));
+  public accept(owner: string, id: string, by?: string) {
+    return this.call(owner, (p) => p.accept(owner, id, by));
   }
   public reject(owner: string, id: string) {
     return this.call(owner, (p) => p.reject(owner, id));
@@ -382,6 +524,8 @@ export class RoutedOrgMemory implements OrgMemoryProvider {
    * not only the one the organization reads now, so switching back to one
    * never brings back notes about a person who has gone. A read-only
    * provider (a nest has its own forget) is skipped; the count is the total.
+   * Forgetting reaches every store, protected owner or not: erasure must not
+   * stop at a store the owner may no longer read. Each delete is audited.
    */
   public async forget(owner: string, login: string): Promise<number> {
     let removed = 0;
@@ -400,6 +544,14 @@ export class RoutedOrgMemory implements OrgMemoryProvider {
         (await this.nameOf(owner)) ?? DEFAULT_MEMORY_PROVIDER,
         "forget",
       );
+    }
+    // The notes are gone by now. If the hook fails, the removal stands:
+    // report it apart from the removal (see `ForgetFollowUpFailed`).
+    const event = { owner, subject: login, removed };
+    try {
+      await this.providers.retention?.forgotten?.(event);
+    } catch (error) {
+      this.providers.forgetFollowUpFailed(error, event);
     }
     return removed;
   }
@@ -427,6 +579,28 @@ export class RoutedOrgMemory implements OrgMemoryProvider {
   ) {
     return this.call(owner, (p) => p.lookup(owner, filter, isMember));
   }
+  public exportOmp(owner: string, filter?: { readonly repository?: string }) {
+    return this.call(owner, async (p) => {
+      if (!p.exportOmp) {
+        throw new MemoryUnsupported(
+          (await this.nameOf(owner)) ?? DEFAULT_MEMORY_PROVIDER,
+          "exportOmp",
+        );
+      }
+      return p.exportOmp(owner, filter);
+    });
+  }
+  public importOmp(owner: string, exchange: unknown) {
+    return this.call(owner, async (p) => {
+      if (!p.importOmp) {
+        throw new MemoryUnsupported(
+          (await this.nameOf(owner)) ?? DEFAULT_MEMORY_PROVIDER,
+          "importOmp",
+        );
+      }
+      return p.importOmp(owner, exchange);
+    });
+  }
   public putDigest(
     owner: string,
     repository: string,
@@ -453,7 +627,12 @@ export class RoutedOrgMemory implements OrgMemoryProvider {
     for (const name of this.providers.names()) {
       try {
         for (const c of await this.providers.named(name).compactions()) {
-          if ((await this.providers.choiceOf(c.owner)) === name) out.push(c);
+          if (
+            (await this.providers.choiceOf(c.owner)) === name &&
+            (await this.providers.mayServe(name, c.owner))
+          ) {
+            out.push(c);
+          }
         }
       } catch (error) {
         if (!(error instanceof MemoryUnsupported)) errors.push(error);
@@ -474,6 +653,7 @@ export const routedMemory = (
   dynamodb: OrgMemoryProvider,
   choice: (owner: string) => Promise<string | undefined>,
   extra: ReadonlyArray<MemoryProviderRegistration> = [],
+  policy: MemoryPolicy = {},
 ): RoutedOrgMemory =>
   new RoutedOrgMemory(
     new MemoryProviders(
@@ -481,10 +661,39 @@ export const routedMemory = (
         {
           name: DEFAULT_MEMORY_PROVIDER,
           capabilities: { retrieve: true, write: true, delete: true },
+          protectedData: policy.defaultProtectedData === true,
           provider: dynamodb,
         },
         ...extra,
       ],
       choice,
+      policy,
     ),
   );
+
+/**
+ * Remove the owner's notes the hook says are expired. Returns the ids
+ * removed. It takes only the `routedMemory` wrapper, so the list and every
+ * removal go through the policy's audit hook; a raw provider is refused.
+ */
+export const applyRetention = async (
+  memory: RoutedOrgMemory,
+  owner: string,
+  hook: RetentionHook,
+): Promise<Array<string>> => {
+  if (!(memory instanceof RoutedOrgMemory)) {
+    throw new CoordinatorError(
+      "bad_request",
+      "retention runs on routedMemory so every removal is audited",
+    );
+  }
+  if (!hook.expired) return [];
+  const removed: Array<string> = [];
+  for (const note of await memory.list(owner)) {
+    if (await hook.expired(owner, note)) {
+      await memory.remove(owner, note.id);
+      removed.push(note.id);
+    }
+  }
+  return removed;
+};
